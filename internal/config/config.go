@@ -41,6 +41,7 @@ const (
 	KeyCostEstimateMinDelta     = "cost-estimate-min-delta"
 	KeyRunRepoAllowList         = "run-repo-allow-list"
 	KeyRepoNotAllowedMessage    = "repo-not-allowed-message"
+	KeyAutoModeEnabled          = "auto-mode-enabled"
 )
 
 type Config struct {
@@ -73,6 +74,7 @@ type Config struct {
 	CostEstimateMinDelta     int           `mapstructure:"cost-estimate-min-delta"`
 	RunRepoAllowList         []string      `mapstructure:"run-repo-allow-list"`
 	RepoNotAllowedMessage    string        `mapstructure:"repo-not-allowed-message"`
+	AutoModeEnabled          bool          `mapstructure:"auto-mode-enabled"`
 }
 
 // RepoNotAllowedRepoPlaceholder is replaced with the repository's path in
@@ -130,6 +132,7 @@ var bindings = []binding{
 	{key: KeyRunRepoAllowList, defaultValue: []string{}, description: "Comma-separated repositories TFBuddy plans and applies: GitLab project paths (`group/project`) or GitHub repository names (`owner/repo`), compared without regard to case. An entry that ends in `/` matches every repository under that group. A merge request in any other repository gets no Terraform Cloud runs and no pending `TFC/*` commit statuses: the workspaces it changes are marked skipped, `tfc` commands on it do nothing, and TFBuddy posts the `TFBUDDY_REPO_NOT_ALLOWED_MESSAGE` comment on it once, on the first `tfc` command or push that changes a workspace. Merging or closing it still releases the workspace locks it holds. When empty, TFBuddy plans and applies every repository it accepts webhooks from."},
 	{key: KeyRepoNotAllowedMessage, defaultValue: DefaultRepoNotAllowedMessage, description: "Markdown comment TFBuddy posts once on each merge request in a repository that is not on `TFBUDDY_RUN_REPO_ALLOW_LIST`. `{repo}` is replaced with the repository's path. Use it to say where Terraform should live instead and who can help."},
 	{key: KeyCostEstimateMinDelta, defaultValue: 10, description: "Show the Terraform Cloud cost estimate in the plan comment when a plan changes the estimated monthly cost by at least this many US dollars, up or down. 0 turns it off. Needs cost estimation enabled for the Terraform Cloud organization."},
+	{key: KeyAutoModeEnabled, defaultValue: false, description: "Enable Auto Mode for GitLab: merge requests whose author is listed under `autoMode` in the target branch's .tfbuddy.yaml are planned with a change class in the run message and applied through the `tfc apply` path once they are approved after their last push. When disabled, those merge requests take Manual Mode, the normal `tfc apply` flow."},
 }
 
 func init() {
