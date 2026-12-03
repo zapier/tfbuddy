@@ -7,6 +7,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 	"github.com/zapier/tfbuddy/internal/config"
+	"github.com/zapier/tfbuddy/pkg/allow_list"
 	"github.com/zapier/tfbuddy/pkg/runstream"
 	"github.com/zapier/tfbuddy/pkg/vcs"
 	"go.opentelemetry.io/otel"
@@ -14,7 +15,7 @@ import (
 
 // repoNotAllowedStatus describes the TFC/* commit statuses TFBuddy marks
 // skipped in a repository that is not on the run allow list.
-const repoNotAllowedStatus = "skipped: repository is not on the TFBuddy run allow list"
+const repoNotAllowedStatus = allow_list.RunRepoNotAllowedStatus
 
 // DeclineTFCEvents is what TFBuddy does instead of TriggerTFCEvents in a
 // repository that is not on the run allow list. It never clones the
@@ -30,13 +31,16 @@ const repoNotAllowedStatus = "skipped: repository is not on the TFBuddy run allo
 //   - posts the repository-not-allowed comment, once per merge request.
 //
 // A merge request event that changes no workspace, including one in a
-// repository without a .tfbuddy.yaml, is left alone: TFBuddy would not have
-// acted on it anyway, so there is nothing to explain.
+// repository without a .tfbuddy.yaml, gets no comment: TFBuddy would not have
+// acted on it anyway, so there is nothing to explain. Its leftover pending
+// statuses are still marked skipped, since an earlier `tfc plan -w` can leave
+// one on a merge request that changes no workspace.
 func (t *TFCTrigger) DeclineTFCEvents(ctx context.Context) error {
 	ctx, span := otel.Tracer(t.tracerName()).Start(ctx, "DeclineTFCEvents")
 	defer span.End()
 
 	command := t.GetTriggerSource() == CommentTrigger
+	explain := command
 	if !command {
 		mr, err := t.gl.GetMergeRequest(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace())
 		if err != nil {
@@ -46,15 +50,16 @@ func (t *TFCTrigger) DeclineTFCEvents(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("could not read triggered workspaces: %w", err)
 		}
-		if len(workspaces) == 0 {
-			log.Debug().Str("project", t.GetProjectNameWithNamespace()).Msg("No Terraform changes found in changeset.")
-			return nil
-		}
 		for _, ws := range workspaces {
 			t.postWorkspaceStatus(ctx, ws, vcs.CommitStateSkipped, repoNotAllowedStatus)
 		}
+		explain = len(workspaces) > 0
 	}
 	t.skipPendingStatuses(ctx)
+	if !explain {
+		log.Debug().Str("project", t.GetProjectNameWithNamespace()).Msg("No Terraform changes found in changeset.")
+		return nil
+	}
 	return t.postRepoNotAllowedNotice(ctx, command)
 }
 
@@ -128,12 +133,17 @@ func (t *TFCTrigger) postRepoNotAllowedNotice(ctx context.Context, command bool)
 	if err := t.gl.CreateMergeRequestComment(ctx, notice.MergeRequest, notice.Project, body); err != nil {
 		if claimed {
 			if releaseErr := t.runstream.ReleaseMergeRequestNotice(notice); releaseErr != nil {
-				logger.Error().Err(releaseErr).Msg("could not release the repository-not-allowed comment claim; the comment will not be retried")
+				logger.Error().Err(releaseErr).Msg("could not release the repository-not-allowed comment claim; the next event after its lease ends will post it")
 			}
 		}
 		return fmt.Errorf("could not post the repository-not-allowed comment: %w", err)
 	}
 	logger.Info().Msg("posted the repository-not-allowed comment")
+	if claimed {
+		if err := t.runstream.ConfirmMergeRequestNotice(notice); err != nil {
+			logger.Warn().Err(err).Msg("could not record that the repository-not-allowed comment was posted; a later event may post it again")
+		}
+	}
 	return nil
 }
 

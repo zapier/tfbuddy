@@ -92,6 +92,7 @@ func TestDeclineTFCEvents_MergeRequestEventSkipsWorkspacesAndCommentsOnce(t *tes
 		ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(expectNotice(ts)).Return(false, nil),
 	)
 	ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS, "TFBuddy won't run zapier/tfbuddy. Ask for help.").Return(nil).Times(1)
+	ts.MockStreamClient.EXPECT().ConfirmMergeRequestNotice(expectNotice(ts)).Return(nil).Times(1)
 
 	trigger := declineTrigger(t, ts, notAllowedConfig(), tfc_trigger.MergeRequestEventTrigger)
 	require.NoError(t, trigger.DeclineTFCEvents(context.Background()), "first push")
@@ -107,11 +108,21 @@ func TestDeclineTFCEvents_MergeRequestEventSkipsWorkspacesAndCommentsOnce(t *tes
 
 // A merge request event that changes no workspace would not have made TFBuddy
 // do anything, so it must not get a comment either: otherwise every merge
-// request in a declined repository would.
+// request in a declined repository would. A pending status left by an
+// earlier `tfc plan -w` must still be marked skipped, or it blocks the merge.
 func TestDeclineTFCEvents_MergeRequestEventWithoutTerraformChangesStaysQuiet(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ts := declineSuite(t, ctrl)
 	ts.MockGitClient.EXPECT().GetMergeRequestModifiedFiles(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS).Return([]string{"docs/README.md"}, nil)
+	ts.MockGitClient.EXPECT().GetCommitJobStatuses(gomock.Any(), ts.MetaData.ProjectNameNS, declineSHA).Return([]vcs.CommitJobStatus{
+		declineJobStatus{name: "TFC/apply/service-a", status: "pending"},
+	}, nil)
+	ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.WorkspaceStatus) error {
+		assert.Equal(t, "service-a", s.Workspace)
+		assert.Equal(t, "apply", s.Action)
+		assert.Equal(t, vcs.CommitStateSkipped, s.State)
+		return nil
+	})
 
 	trigger := declineTrigger(t, ts, notAllowedConfig(), tfc_trigger.MergeRequestEventTrigger)
 	require.NoError(t, trigger.DeclineTFCEvents(context.Background()))
@@ -126,6 +137,7 @@ func TestDeclineTFCEvents_CommandCommentsWithoutDiscovery(t *testing.T) {
 	ts.MockGitClient.EXPECT().GetCommitJobStatuses(gomock.Any(), ts.MetaData.ProjectNameNS, declineSHA).Return(nil, nil)
 	ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(expectNotice(ts)).Return(true, nil)
 	ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS, "TFBuddy won't run zapier/tfbuddy. Ask for help.").Return(nil)
+	ts.MockStreamClient.EXPECT().ConfirmMergeRequestNotice(expectNotice(ts)).Return(nil)
 
 	trigger := declineTrigger(t, ts, notAllowedConfig(), tfc_trigger.CommentTrigger)
 	require.NoError(t, trigger.DeclineTFCEvents(context.Background()))
@@ -186,6 +198,20 @@ func TestDeclineTFCEvents_ClaimStoreUnavailable(t *testing.T) {
 	}
 }
 
+// A notice that was posted but could not be confirmed is only logged: the
+// comment is on the merge request, so the event must not be retried.
+func TestDeclineTFCEvents_ConfirmFailureIsNotAnError(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{}, t)
+	ts.MockGitClient.EXPECT().GetCommitJobStatuses(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil)
+	ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(expectNotice(ts)).Return(true, nil)
+	ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
+	ts.MockStreamClient.EXPECT().ConfirmMergeRequestNotice(expectNotice(ts)).Return(errors.New("nats down"))
+
+	trigger := declineTrigger(t, ts, notAllowedConfig(), tfc_trigger.CommentTrigger)
+	require.NoError(t, trigger.DeclineTFCEvents(context.Background()))
+}
+
 // A comment that could not be posted gives its claim back, so the next event
 // posts it, and the error is returned so the event is retried.
 func TestDeclineTFCEvents_ReleasesClaimWhenCommentFails(t *testing.T) {
@@ -211,6 +237,7 @@ func TestTriggerTFCEvents_DeclinesRepositoryNotOnRunAllowList(t *testing.T) {
 	ts.MockGitClient.EXPECT().GetCommitJobStatuses(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil)
 	ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(gomock.Any()).Return(true, nil)
 	ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
+	ts.MockStreamClient.EXPECT().ConfirmMergeRequestNotice(gomock.Any()).Return(nil)
 
 	trigger := declineTrigger(t, ts, notAllowedConfig(), tfc_trigger.MergeRequestEventTrigger)
 	result, err := trigger.TriggerTFCEvents(context.Background())

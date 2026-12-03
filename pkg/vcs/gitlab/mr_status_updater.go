@@ -11,6 +11,7 @@ import (
 	"github.com/cenkalti/backoff/v4"
 	"github.com/hashicorp/go-tfe"
 	"github.com/rs/zerolog/log"
+	"github.com/zapier/tfbuddy/pkg/allow_list"
 	"github.com/zapier/tfbuddy/pkg/runstream"
 	"github.com/zapier/tfbuddy/pkg/utils"
 	"github.com/zapier/tfbuddy/pkg/vcs"
@@ -47,7 +48,7 @@ func (p *RunStatusUpdater) updateCommitStatusForRun(ctx context.Context, run *tf
 
 	case tfe.RunApplied:
 		if len(run.TargetAddrs) > 0 {
-			p.updateStatus(ctx, gogitlab.Pending, "apply", rmd)
+			p.awaitApply(ctx, rmd)
 			return nil
 		}
 		// The applying phase of a run has completed.
@@ -81,7 +82,7 @@ func (p *RunStatusUpdater) updateCommitStatusForRun(ctx context.Context, run *tf
 		log.Debug().Str("project", rmd.GetMRProjectNameWithNamespace()).Int("mergeRequestID", rmd.GetMRInternalID()).Msg("planned and finished")
 		p.updateStatus(ctx, gogitlab.Success, rmd.GetAction(), rmd)
 		if run.HasChanges {
-			p.updateStatus(ctx, gogitlab.Pending, "apply", rmd)
+			p.awaitApply(ctx, rmd)
 		} else {
 			// if the apply returns no changes we can still go ahead and merge if auto-merge is enabled
 			if len(run.TargetAddrs) == 0 && rmd.GetAction() == runstream.ApplyAction {
@@ -112,10 +113,29 @@ func (p *RunStatusUpdater) updateCommitStatusForRun(ctx context.Context, run *tf
 	return nil
 }
 
+// awaitApply posts the pending TFC/apply status that waits for someone to run
+// `tfc apply`. TFBuddy declines that command in a repository that is not on
+// the run allow list, so there the status is posted skipped instead and can't
+// block the merge. That happens when a run started before the repository was
+// taken off the list finishes after.
+func (p *RunStatusUpdater) awaitApply(ctx context.Context, rmd runstream.RunMetadata) {
+	if !allow_list.IsRunRepoAllowed(p.cfg, rmd.GetMRProjectNameWithNamespace()) {
+		p.updateStatusWithDescription(ctx, gogitlab.Skipped, "apply", allow_list.RunRepoNotAllowedStatus, rmd)
+		return
+	}
+	p.updateStatus(ctx, gogitlab.Pending, "apply", rmd)
+}
+
 // updateStatus adapts run metadata onto the provider-agnostic status writer.
 // The status building, pipeline lookup and truncation all live in
 // GitlabClient.SetWorkspaceStatus so there is one implementation of each.
 func (p *RunStatusUpdater) updateStatus(ctx context.Context, state gogitlab.BuildStateValue, action string, rmd runstream.RunMetadata) {
+	p.updateStatusWithDescription(ctx, state, action, "", rmd)
+}
+
+// updateStatusWithDescription is updateStatus with a description; an empty
+// one falls back to the state's default.
+func (p *RunStatusUpdater) updateStatusWithDescription(ctx context.Context, state gogitlab.BuildStateValue, action, description string, rmd runstream.RunMetadata) {
 	ctx, span := otel.Tracer("TFC").Start(ctx, "updateStatus")
 	defer span.End()
 
@@ -126,6 +146,7 @@ func (p *RunStatusUpdater) updateStatus(ctx context.Context, state gogitlab.Buil
 		Workspace:       rmd.GetWorkspace(),
 		Action:          action,
 		State:           commitStateFor(state),
+		Description:     description,
 		TargetURL:       *runUrlForTFRunMetadata(rmd),
 	})
 	if err != nil {

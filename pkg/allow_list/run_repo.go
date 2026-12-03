@@ -7,6 +7,11 @@ import (
 	"github.com/zapier/tfbuddy/internal/config"
 )
 
+// RunRepoNotAllowedStatus describes the TFC/* commit statuses TFBuddy marks
+// skipped, instead of pending, in a repository that is not on the run allow
+// list: nobody can run the plan or apply they would wait for.
+const RunRepoNotAllowedStatus = "skipped: repository is not on the TFBuddy run allow list"
+
 // IsRunRepoAllowed reports whether TFBuddy may create Terraform Cloud runs for
 // repo, a GitLab project path or a GitHub repository's full name.
 //

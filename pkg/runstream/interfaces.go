@@ -21,6 +21,7 @@ type StreamClient interface {
 	FinalizeAutoMerge(ref AutoMergeRef, merged bool) (AutoMergeResult, bool, error)
 	ClaimWorkspaceDispatch(claim WorkspaceDispatchClaim) (bool, error)
 	ClaimMergeRequestNotice(notice MergeRequestNotice) (bool, error)
+	ConfirmMergeRequestNotice(notice MergeRequestNotice) error
 	ReleaseMergeRequestNotice(notice MergeRequestNotice) error
 	RecordRunFinished(provider string, re RunEvent)
 	NewTFRunPollingTask(meta RunMetadata, delay time.Duration) RunPollingTask

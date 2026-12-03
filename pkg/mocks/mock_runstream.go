@@ -100,6 +100,20 @@ func (mr *MockStreamClientMockRecorder) ClaimWorkspaceDispatch(claim any) *gomoc
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClaimWorkspaceDispatch", reflect.TypeOf((*MockStreamClient)(nil).ClaimWorkspaceDispatch), claim)
 }
 
+// ConfirmMergeRequestNotice mocks base method.
+func (m *MockStreamClient) ConfirmMergeRequestNotice(notice runstream.MergeRequestNotice) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ConfirmMergeRequestNotice", notice)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ConfirmMergeRequestNotice indicates an expected call of ConfirmMergeRequestNotice.
+func (mr *MockStreamClientMockRecorder) ConfirmMergeRequestNotice(notice any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ConfirmMergeRequestNotice", reflect.TypeOf((*MockStreamClient)(nil).ConfirmMergeRequestNotice), notice)
+}
+
 // EnsureAutoMergeState mocks base method.
 func (m *MockStreamClient) EnsureAutoMergeState(state *runstream.AutoMergeState) error {
 	m.ctrl.T.Helper()
