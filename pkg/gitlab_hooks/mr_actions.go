@@ -54,6 +54,9 @@ func (w *GitlabEventWorker) processMergeRequestEvent(msg *MergeRequestEventMsg) 
 	trigger := w.triggerCreation(w.cfg, w.gl, w.tfc, w.runstream, cfg)
 	switch event.ObjectAttributes.Action {
 	case "open", "reopen":
+		if declined, err := w.declineRepoNotAllowed(ctx, projectName, trigger, labels); declined {
+			return projectName, err
+		}
 		if w.skipAutoPlan(ctx, projectName, event, trigger, labels) {
 			return projectName, nil
 		}
@@ -64,6 +67,9 @@ func (w *GitlabEventWorker) processMergeRequestEvent(msg *MergeRequestEventMsg) 
 
 	case "update":
 		if event.ObjectAttributes.OldRev != "" && event.ObjectAttributes.OldRev != event.ObjectAttributes.LastCommit.ID {
+			if declined, err := w.declineRepoNotAllowed(ctx, projectName, trigger, labels); declined {
+				return projectName, err
+			}
 			if w.skipAutoPlan(ctx, projectName, event, trigger, labels) {
 				return projectName, nil
 			}
@@ -82,6 +88,20 @@ func (w *GitlabEventWorker) processMergeRequestEvent(msg *MergeRequestEventMsg) 
 	}
 
 	return projectName, nil
+}
+
+// declineRepoNotAllowed reports whether the project is missing from
+// TFBUDDY_RUN_REPO_ALLOW_LIST, and if so declines the automatic plan through
+// DeclineTFCEvents. It runs before skipAutoPlan, whose pending statuses would
+// wait for a plan TFBuddy will never run. Merge and close events don't come
+// through here, so they still release the merge request's workspace locks.
+func (w *GitlabEventWorker) declineRepoNotAllowed(ctx context.Context, projectName string, trigger tfc_trigger.Trigger, metricLabels prometheus.Labels) (bool, error) {
+	if allow_list.IsRunRepoAllowed(w.cfg, projectName) {
+		return false, nil
+	}
+	metricLabels["reason"] = "repo-not-allowed"
+	gitlabWebHookIgnored.With(metricLabels).Inc()
+	return true, trigger.DeclineTFCEvents(ctx)
 }
 
 // skipAutoPlan reports whether TFBUDDY_SKIP_AUTO_PLAN_LABELS matches one of

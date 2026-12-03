@@ -177,3 +177,40 @@ func TestRegisterFlagsBindsParsedValuesIntoConfigStruct(t *testing.T) {
 		t.Fatalf("C.WorkspaceAllowList = %v, want %v", C.WorkspaceAllowList, wantAllowList)
 	}
 }
+
+func TestRunRepoAllowListDefaultsToEmpty(t *testing.T) {
+	resetViperForTest(t)
+
+	if got := C.RunRepoAllowList; len(got) != 0 {
+		t.Fatalf("C.RunRepoAllowList = %v, want empty", got)
+	}
+}
+
+func TestRunRepoAllowListParsesCommaSeparatedEnv(t *testing.T) {
+	t.Setenv("TFBUDDY_RUN_REPO_ALLOW_LIST", " group/infra, group/platform ,,owner/repo ")
+	resetViperForTest(t)
+
+	got := C.RunRepoAllowList
+	want := []string{"group/infra", "group/platform", "owner/repo"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("C.RunRepoAllowList = %v, want %v", got, want)
+	}
+}
+
+func TestRepoNotAllowedMessageDefaultsToBuiltIn(t *testing.T) {
+	resetViperForTest(t)
+
+	if C.RepoNotAllowedMessage != DefaultRepoNotAllowedMessage {
+		t.Fatalf("C.RepoNotAllowedMessage = %q, want the built-in default", C.RepoNotAllowedMessage)
+	}
+}
+
+func TestRepoNotAllowedMessageKeepsMultilineMarkdownFromEnv(t *testing.T) {
+	msg := "TFBuddy won't run {repo}.\n\n- See the [guide](https://example.com/guide), for help."
+	t.Setenv("TFBUDDY_REPO_NOT_ALLOWED_MESSAGE", msg+"\n")
+	resetViperForTest(t)
+
+	if C.RepoNotAllowedMessage != msg {
+		t.Fatalf("C.RepoNotAllowedMessage = %q, want %q", C.RepoNotAllowedMessage, msg)
+	}
+}

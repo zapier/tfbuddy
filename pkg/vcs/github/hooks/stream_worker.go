@@ -51,7 +51,9 @@ func (h *GithubHooksHandler) processIssueComment(ctx context.Context, msg *Githu
 	// Parse comment
 	opts, err := comment_actions.ParseCommentCommand(*event.Comment.Body)
 	if err != nil {
-		if err == comment_actions.ErrOtherTFTool {
+		// Pointing at tfc in a repository TFBuddy won't run would only lead to
+		// the repository-not-allowed comment.
+		if err == comment_actions.ErrOtherTFTool && allow_list.IsRunRepoAllowed(h.cfg, *fullName) {
 			h.postPullRequestComment(ctx, event, "Use 'tfc' to interact with TFBuddy")
 		}
 		if err == comment_actions.ErrNotTFCCommand || err == comment_actions.ErrOtherTFTool {
@@ -87,6 +89,14 @@ func (h *GithubHooksHandler) processIssueComment(ctx context.Context, msg *Githu
 	}
 
 	trigger := h.triggerCreation(h.cfg, h.vcs, h.tfc, h.runstream, cfg)
+
+	// Checked before the apply gates, so a repository TFBuddy won't run gets
+	// the reason it won't, not a request for approval. GitHub pull request
+	// events don't plan automatically, so a command is the only way in.
+	if !allow_list.IsRunRepoAllowed(h.cfg, *fullName) {
+		githubWebHookIgnored.WithLabelValues("issue_comment_created", *fullName, "repo-not-allowed").Inc()
+		return trigger.DeclineTFCEvents(ctx)
+	}
 
 	//// TODO: support additional commands and arguments (e.g. destroy, refresh, lock, unlock)
 	//// TODO: this should be refactored and be agnostic to the VCS type

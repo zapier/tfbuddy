@@ -41,6 +41,20 @@ func (m *MockTrigger) EXPECT() *MockTriggerMockRecorder {
 	return m.recorder
 }
 
+// DeclineTFCEvents mocks base method.
+func (m *MockTrigger) DeclineTFCEvents(ctx context.Context) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeclineTFCEvents", ctx)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeclineTFCEvents indicates an expected call of DeclineTFCEvents.
+func (mr *MockTriggerMockRecorder) DeclineTFCEvents(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeclineTFCEvents", reflect.TypeOf((*MockTrigger)(nil).DeclineTFCEvents), ctx)
+}
+
 // GetAction mocks base method.
 func (m *MockTrigger) GetAction() tfc_trigger.TriggerAction {
 	m.ctrl.T.Helper()

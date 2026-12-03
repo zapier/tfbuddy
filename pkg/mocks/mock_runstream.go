@@ -70,6 +70,21 @@ func (mr *MockStreamClientMockRecorder) BeginAutoMergeApply(ref, workspaces any)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BeginAutoMergeApply", reflect.TypeOf((*MockStreamClient)(nil).BeginAutoMergeApply), ref, workspaces)
 }
 
+// ClaimMergeRequestNotice mocks base method.
+func (m *MockStreamClient) ClaimMergeRequestNotice(notice runstream.MergeRequestNotice) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ClaimMergeRequestNotice", notice)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ClaimMergeRequestNotice indicates an expected call of ClaimMergeRequestNotice.
+func (mr *MockStreamClientMockRecorder) ClaimMergeRequestNotice(notice any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClaimMergeRequestNotice", reflect.TypeOf((*MockStreamClient)(nil).ClaimMergeRequestNotice), notice)
+}
+
 // ClaimWorkspaceDispatch mocks base method.
 func (m *MockStreamClient) ClaimWorkspaceDispatch(claim runstream.WorkspaceDispatchClaim) (bool, error) {
 	m.ctrl.T.Helper()
@@ -239,6 +254,20 @@ func (m *MockStreamClient) ReleaseAutoMergeClaim(ref runstream.AutoMergeRef) err
 func (mr *MockStreamClientMockRecorder) ReleaseAutoMergeClaim(ref any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReleaseAutoMergeClaim", reflect.TypeOf((*MockStreamClient)(nil).ReleaseAutoMergeClaim), ref)
+}
+
+// ReleaseMergeRequestNotice mocks base method.
+func (m *MockStreamClient) ReleaseMergeRequestNotice(notice runstream.MergeRequestNotice) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ReleaseMergeRequestNotice", notice)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ReleaseMergeRequestNotice indicates an expected call of ReleaseMergeRequestNotice.
+func (mr *MockStreamClientMockRecorder) ReleaseMergeRequestNotice(notice any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReleaseMergeRequestNotice", reflect.TypeOf((*MockStreamClient)(nil).ReleaseMergeRequestNotice), notice)
 }
 
 // SubscribeTFRunEvents mocks base method.

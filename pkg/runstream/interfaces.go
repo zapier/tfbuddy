@@ -20,6 +20,8 @@ type StreamClient interface {
 	RecordAutoMergeRequested(ref AutoMergeRef) error
 	FinalizeAutoMerge(ref AutoMergeRef, merged bool) (AutoMergeResult, bool, error)
 	ClaimWorkspaceDispatch(claim WorkspaceDispatchClaim) (bool, error)
+	ClaimMergeRequestNotice(notice MergeRequestNotice) (bool, error)
+	ReleaseMergeRequestNotice(notice MergeRequestNotice) error
 	RecordRunFinished(provider string, re RunEvent)
 	NewTFRunPollingTask(meta RunMetadata, delay time.Duration) RunPollingTask
 	SubscribeTFRunPollingTasks(cb func(task RunPollingTask) bool) (closer func(), err error)

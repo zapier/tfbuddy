@@ -21,6 +21,8 @@ type Stream struct {
 	dispatchKV  nats.KeyValue
 	// completionKV records the runs already counted as finished.
 	completionKV nats.KeyValue
+	// noticeKV records the one-off comments already posted on a merge request.
+	noticeKV nats.KeyValue
 }
 
 // NewStream wires up the runstream JetStream client. dedupWindow is the
@@ -52,6 +54,12 @@ func NewStream(js nats.JetStreamContext, jsc jetstream.JetStream, dedupWindow ti
 	if err != nil {
 		log.Error().Err(err).Msg("could not configure run completion KV store; a redelivered final run event may be counted twice")
 	}
+	// The notice claims only keep a one-off comment from being posted twice,
+	// so TFBuddy runs without them too.
+	noticeKV, err := setUpWithRetry(deadline, MergeRequestNoticeKvBucket+" bucket", func() (nats.KeyValue, error) { return configureMergeRequestNoticeKVStore(js) })
+	if err != nil {
+		log.Error().Err(err).Msg("could not configure merge request notice KV store; one-off merge request comments may be skipped or posted twice")
+	}
 
 	s := &Stream{
 		js:           js,
@@ -61,6 +69,7 @@ func NewStream(js nats.JetStreamContext, jsc jetstream.JetStream, dedupWindow ti
 		autoMergeKV:  autoMergeKV,
 		dispatchKV:   dispatchKV,
 		completionKV: completionKV,
+		noticeKV:     noticeKV,
 	}
 
 	s.startPollingTaskDispatcher()
