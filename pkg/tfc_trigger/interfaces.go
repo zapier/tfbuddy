@@ -6,6 +6,7 @@ import "context"
 type Trigger interface {
 	TriggerTFCEvents(context.Context) (*TriggeredTFCWorkspaces, error)
 	SkipTFCEvents(ctx context.Context, reason string) (*TriggeredTFCWorkspaces, error)
+	DeclineTFCEvents(ctx context.Context) error
 	TriggerCleanupEvent(context.Context) error
 	GetAction() TriggerAction
 	GetBranch() string

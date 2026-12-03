@@ -40,7 +40,9 @@ func (w *GitlabEventWorker) processNoteEvent(ctx context.Context, event vcs.MRCo
 	// cleanup comment string for processing
 	opts, err := comment_actions.ParseCommentCommand(event.GetAttributes().GetNote())
 	if err != nil {
-		if err == comment_actions.ErrOtherTFTool {
+		// Pointing at tfc in a repository TFBuddy won't run would only lead to
+		// the repository-not-allowed comment.
+		if err == comment_actions.ErrOtherTFTool && allow_list.IsRunRepoAllowed(w.cfg, proj) {
 			w.postMessageToMergeRequest(ctx, event, "Use tfc to interact with tfbuddy")
 		}
 		if err == comment_actions.ErrNotTFCCommand || err == comment_actions.ErrOtherTFTool {
@@ -73,6 +75,13 @@ func (w *GitlabEventWorker) processNoteEvent(ctx context.Context, event vcs.MRCo
 
 	if event.GetAttributes().GetType() == string(gitlab.DiscussionNote) {
 		trigger.SetMergeRequestDiscussionID(event.GetAttributes().GetDiscussionID())
+	}
+
+	// Checked before the apply gates, so a repository TFBuddy won't run gets
+	// the reason it won't, not a request for approval.
+	if !allow_list.IsRunRepoAllowed(w.cfg, proj) {
+		gitlabWebHookIgnored.WithLabelValues("comment", "repo-not-allowed", proj).Inc()
+		return proj, trigger.DeclineTFCEvents(ctx)
 	}
 
 	span.SetAttributes(

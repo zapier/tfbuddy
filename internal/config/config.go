@@ -39,6 +39,8 @@ const (
 	KeyStatusTriggerWait        = "status-trigger-wait"
 	KeySkipAutoPlanLabels       = "skip-auto-plan-labels"
 	KeyCostEstimateMinDelta     = "cost-estimate-min-delta"
+	KeyRunRepoAllowList         = "run-repo-allow-list"
+	KeyRepoNotAllowedMessage    = "repo-not-allowed-message"
 )
 
 type Config struct {
@@ -69,7 +71,20 @@ type Config struct {
 	StatusTriggerWait        time.Duration `mapstructure:"status-trigger-wait"`
 	SkipAutoPlanLabels       []string      `mapstructure:"skip-auto-plan-labels"`
 	CostEstimateMinDelta     int           `mapstructure:"cost-estimate-min-delta"`
+	RunRepoAllowList         []string      `mapstructure:"run-repo-allow-list"`
+	RepoNotAllowedMessage    string        `mapstructure:"repo-not-allowed-message"`
 }
+
+// RepoNotAllowedRepoPlaceholder is replaced with the repository's path in
+// RepoNotAllowedMessage.
+const RepoNotAllowedRepoPlaceholder = "{repo}"
+
+// DefaultRepoNotAllowedMessage is the comment TFBuddy posts in a repository
+// that is not on the run allow list, unless RepoNotAllowedMessage overrides it.
+// It stays on one line so the generated configuration table can show it.
+const DefaultRepoNotAllowedMessage = ":no_entry: TFBuddy won't plan or apply " + RepoNotAllowedRepoPlaceholder +
+	", because this repository is not on its list of repositories to run Terraform for. " +
+	"Ask the team that runs TFBuddy for help."
 
 var C Config
 
@@ -112,6 +127,8 @@ var bindings = []binding{
 	{key: KeyBlockApplyOnDraft, defaultValue: false, description: "Refuse `tfc apply` while the merge request is a Draft. A Draft cannot be merged, so an apply on one leaves live infrastructure ahead of the target branch. `tfc plan` is still allowed."},
 	{key: KeyStatusTriggerWait, defaultValue: 5 * time.Minute, description: "How long `tfc status` waits for TFBuddy to publish a commit status for the pipeline's commit before failing the job. Accepts a Go duration string (e.g. 5m)."},
 	{key: KeySkipAutoPlanLabels, defaultValue: []string{}, description: "Comma-separated GitLab merge request labels (case-insensitive). When a merge request carries any of these labels, TFBuddy skips automatic `tfc plan` triggering from GitLab webhook events (open, reopen, and new commits pushed), but still discovers every affected workspace and posts a pending TFC/plan/<workspace> and TFC/apply/<workspace> commit status for each, without creating a Terraform Cloud run. Does not affect `tfc plan`/`tfc apply` run from an MR comment, and does not block cleanup when the MR is merged or closed."},
+	{key: KeyRunRepoAllowList, defaultValue: []string{}, description: "Comma-separated repositories TFBuddy plans and applies: GitLab project paths (`group/project`) or GitHub repository names (`owner/repo`), compared without regard to case. An entry that ends in `/` matches every repository under that group. A merge request in any other repository gets no Terraform Cloud runs and no pending `TFC/*` commit statuses: the workspaces it changes are marked skipped, `tfc` commands on it do nothing, and TFBuddy posts the `TFBUDDY_REPO_NOT_ALLOWED_MESSAGE` comment on it once, on the first `tfc` command or push that changes a workspace. Merging or closing it still releases the workspace locks it holds. When empty, TFBuddy plans and applies every repository it accepts webhooks from."},
+	{key: KeyRepoNotAllowedMessage, defaultValue: DefaultRepoNotAllowedMessage, description: "Markdown comment TFBuddy posts once on each merge request in a repository that is not on `TFBUDDY_RUN_REPO_ALLOW_LIST`. `{repo}` is replaced with the repository's path. Use it to say where Terraform should live instead and who can help."},
 	{key: KeyCostEstimateMinDelta, defaultValue: 10, description: "Show the Terraform Cloud cost estimate in the plan comment when a plan changes the estimated monthly cost by at least this many US dollars, up or down. 0 turns it off. Needs cost estimation enabled for the Terraform Cloud organization."},
 }
 

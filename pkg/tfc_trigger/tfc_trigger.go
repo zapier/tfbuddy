@@ -19,6 +19,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/zapier/tfbuddy/internal/config"
 
+	"github.com/zapier/tfbuddy/pkg/allow_list"
 	"github.com/zapier/tfbuddy/pkg/runstream"
 	"github.com/zapier/tfbuddy/pkg/tfc_api"
 	"github.com/zapier/tfbuddy/pkg/utils"
@@ -631,6 +632,13 @@ func (t *TFCTrigger) beginAutoMergeApply(workspaces []*TFCWorkspace) error {
 func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspaces, error) {
 	ctx, span := otel.Tracer(t.tracerName()).Start(ctx, "TriggerTFCEvents")
 	defer span.End()
+
+	// The webhook handlers check this before anything else, so a declined
+	// repository never hits the apply gates. Checking it here as well means
+	// no caller can create a run for one.
+	if !allow_list.IsRunRepoAllowed(t.appCfg, t.GetProjectNameWithNamespace()) {
+		return &TriggeredTFCWorkspaces{}, t.DeclineTFCEvents(ctx)
+	}
 
 	mr, err := t.gl.GetMergeRequest(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace())
 	if err != nil {
