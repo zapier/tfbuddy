@@ -74,6 +74,12 @@ func expectNotice(ts *mocks.TestSuite) runstream.MergeRequestNotice {
 	}
 }
 
+// leaseFor is the lease the claim store hands out in these tests; a release
+// must pass it back unchanged.
+func leaseFor(ts *mocks.TestSuite) runstream.MergeRequestNoticeLease {
+	return runstream.MergeRequestNoticeLease{Notice: expectNotice(ts), Revision: 42}
+}
+
 // A push to a merge request in a declined repository must leave a visible,
 // non-blocking status for every workspace it changes, and the comment that
 // explains why, only the first time.
@@ -88,8 +94,8 @@ func TestDeclineTFCEvents_MergeRequestEventSkipsWorkspacesAndCommentsOnce(t *tes
 		return nil
 	}).Times(2)
 	gomock.InOrder(
-		ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(expectNotice(ts)).Return(true, nil),
-		ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(expectNotice(ts)).Return(false, nil),
+		ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(expectNotice(ts)).Return(leaseFor(ts), true, nil),
+		ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(expectNotice(ts)).Return(runstream.MergeRequestNoticeLease{}, false, nil),
 	)
 	ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS, "TFBuddy won't run zapier/tfbuddy. Ask for help.").Return(nil).Times(1)
 	ts.MockStreamClient.EXPECT().ConfirmMergeRequestNotice(expectNotice(ts)).Return(nil).Times(1)
@@ -135,7 +141,7 @@ func TestDeclineTFCEvents_CommandCommentsWithoutDiscovery(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{}, t)
 	ts.MockGitClient.EXPECT().GetCommitJobStatuses(gomock.Any(), ts.MetaData.ProjectNameNS, declineSHA).Return(nil, nil)
-	ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(expectNotice(ts)).Return(true, nil)
+	ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(expectNotice(ts)).Return(leaseFor(ts), true, nil)
 	ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS, "TFBuddy won't run zapier/tfbuddy. Ask for help.").Return(nil)
 	ts.MockStreamClient.EXPECT().ConfirmMergeRequestNotice(expectNotice(ts)).Return(nil)
 
@@ -164,7 +170,7 @@ func TestDeclineTFCEvents_MarksLeftoverPendingStatusesSkipped(t *testing.T) {
 		State:           vcs.CommitStateSkipped,
 		Description:     declineStatus,
 	}).Return(nil)
-	ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(gomock.Any()).Return(false, nil)
+	ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(gomock.Any()).Return(runstream.MergeRequestNoticeLease{}, false, nil)
 
 	trigger := declineTrigger(t, ts, notAllowedConfig(), tfc_trigger.CommentTrigger)
 	require.NoError(t, trigger.DeclineTFCEvents(context.Background()))
@@ -187,7 +193,7 @@ func TestDeclineTFCEvents_ClaimStoreUnavailable(t *testing.T) {
 			ts.MockGitClient.EXPECT().GetMergeRequestModifiedFiles(gomock.Any(), gomock.Any(), gomock.Any()).Return([]string{"main.tf"}, nil).AnyTimes()
 			ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 			ts.MockGitClient.EXPECT().GetCommitJobStatuses(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil)
-			ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(gomock.Any()).Return(false, errors.New("nats down"))
+			ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(gomock.Any()).Return(runstream.MergeRequestNoticeLease{}, false, errors.New("nats down"))
 			if tt.wantComment {
 				ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
 			}
@@ -204,7 +210,7 @@ func TestDeclineTFCEvents_ConfirmFailureIsNotAnError(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{}, t)
 	ts.MockGitClient.EXPECT().GetCommitJobStatuses(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil)
-	ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(expectNotice(ts)).Return(true, nil)
+	ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(expectNotice(ts)).Return(leaseFor(ts), true, nil)
 	ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
 	ts.MockStreamClient.EXPECT().ConfirmMergeRequestNotice(expectNotice(ts)).Return(errors.New("nats down"))
 
@@ -218,9 +224,9 @@ func TestDeclineTFCEvents_ReleasesClaimWhenCommentFails(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{}, t)
 	ts.MockGitClient.EXPECT().GetCommitJobStatuses(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil)
-	ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(expectNotice(ts)).Return(true, nil)
+	ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(expectNotice(ts)).Return(leaseFor(ts), true, nil)
 	ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS, gomock.Any()).Return(errors.New("gitlab 502"))
-	ts.MockStreamClient.EXPECT().ReleaseMergeRequestNotice(expectNotice(ts)).Return(nil)
+	ts.MockStreamClient.EXPECT().ReleaseMergeRequestNotice(leaseFor(ts)).Return(nil)
 
 	trigger := declineTrigger(t, ts, notAllowedConfig(), tfc_trigger.CommentTrigger)
 	require.Error(t, trigger.DeclineTFCEvents(context.Background()))
@@ -235,7 +241,7 @@ func TestTriggerTFCEvents_DeclinesRepositoryNotOnRunAllowList(t *testing.T) {
 	ts.MockGitClient.EXPECT().GetMergeRequestModifiedFiles(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS).Return([]string{"main.tf"}, nil)
 	ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).Return(nil)
 	ts.MockGitClient.EXPECT().GetCommitJobStatuses(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil)
-	ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(gomock.Any()).Return(true, nil)
+	ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(gomock.Any()).Return(leaseFor(ts), true, nil)
 	ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
 	ts.MockStreamClient.EXPECT().ConfirmMergeRequestNotice(gomock.Any()).Return(nil)
 

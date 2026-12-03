@@ -52,6 +52,14 @@ func (n MergeRequestNotice) key() string {
 	return hex.EncodeToString(hash[:])
 }
 
+// MergeRequestNoticeLease is one event's claim on a notice. Its revision ties
+// a release to that claim, so a worker whose lease ran out and was taken over
+// can't release the claim, or the posted notice, that replaced it.
+type MergeRequestNoticeLease struct {
+	Notice   MergeRequestNotice
+	Revision uint64
+}
+
 type mergeRequestNoticeRecord struct {
 	MergeRequestNotice
 	// Posted is set once the comment is on the merge request. Until then the
@@ -80,50 +88,51 @@ func encodeMergeRequestNotice(notice MergeRequestNotice, posted bool) ([]byte, e
 // not run out, so the caller does not post it. After posting, the caller
 // confirms the notice with ConfirmMergeRequestNotice, or gives the lease up
 // with ReleaseMergeRequestNotice if posting failed.
-func (s *Stream) ClaimMergeRequestNotice(notice MergeRequestNotice) (bool, error) {
+func (s *Stream) ClaimMergeRequestNotice(notice MergeRequestNotice) (MergeRequestNoticeLease, bool, error) {
 	if s.noticeKV == nil {
-		return false, errMergeRequestNoticeStoreUnavailable
+		return MergeRequestNoticeLease{}, false, errMergeRequestNoticeStoreUnavailable
 	}
 	value, err := encodeMergeRequestNotice(notice, false)
 	if err != nil {
-		return false, err
+		return MergeRequestNoticeLease{}, false, err
 	}
 	key := notice.key()
 	// Two attempts: the record can be released or expire between the Create
 	// that finds it and the Get that reads it.
 	for attempt := 0; attempt < 2; attempt++ {
-		_, err := s.noticeKV.Create(key, value)
+		revision, err := s.noticeKV.Create(key, value)
 		if err == nil {
-			return true, nil
+			return MergeRequestNoticeLease{Notice: notice, Revision: revision}, true, nil
 		}
 		if !errors.Is(err, nats.ErrKeyExists) {
-			return false, fmt.Errorf("could not record merge request notice: %w", err)
+			return MergeRequestNoticeLease{}, false, fmt.Errorf("could not record merge request notice: %w", err)
 		}
 		entry, err := s.noticeKV.Get(key)
 		if errors.Is(err, nats.ErrKeyNotFound) {
 			continue
 		}
 		if err != nil {
-			return false, fmt.Errorf("could not read merge request notice: %w", err)
+			return MergeRequestNoticeLease{}, false, fmt.Errorf("could not read merge request notice: %w", err)
 		}
 		var record mergeRequestNoticeRecord
 		// An unreadable record is treated as an expired lease, so the notice
 		// is posted rather than lost.
 		if json.Unmarshal(entry.Value(), &record) == nil &&
 			(record.Posted || time.Since(record.ClaimedAt) < mergeRequestNoticeLease) {
-			return false, nil
+			return MergeRequestNoticeLease{}, false, nil
 		}
 		// Take the expired lease over. Update only succeeds at the revision
 		// just read, so two events can't both take it.
-		if _, err := s.noticeKV.Update(key, value, entry.Revision()); err != nil {
+		revision, err = s.noticeKV.Update(key, value, entry.Revision())
+		if err != nil {
 			if errors.Is(err, nats.ErrKeyExists) {
-				return false, nil
+				return MergeRequestNoticeLease{}, false, nil
 			}
-			return false, fmt.Errorf("could not take over merge request notice: %w", err)
+			return MergeRequestNoticeLease{}, false, fmt.Errorf("could not take over merge request notice: %w", err)
 		}
-		return true, nil
+		return MergeRequestNoticeLease{Notice: notice, Revision: revision}, true, nil
 	}
-	return false, nil
+	return MergeRequestNoticeLease{}, false, nil
 }
 
 // ConfirmMergeRequestNotice records that a claimed notice was posted, so it
@@ -142,13 +151,16 @@ func (s *Stream) ConfirmMergeRequestNotice(notice MergeRequestNotice) error {
 	return nil
 }
 
-// ReleaseMergeRequestNotice gives up a claim whose comment could not be
+// ReleaseMergeRequestNotice gives up a lease whose comment could not be
 // posted, so the next event posts it instead of waiting for the lease to end.
-func (s *Stream) ReleaseMergeRequestNotice(notice MergeRequestNotice) error {
+// It only deletes the record the lease wrote: once another event has taken
+// the lease over or confirmed the notice, releasing does nothing.
+func (s *Stream) ReleaseMergeRequestNotice(lease MergeRequestNoticeLease) error {
 	if s.noticeKV == nil {
 		return errMergeRequestNoticeStoreUnavailable
 	}
-	if err := s.noticeKV.Delete(notice.key()); err != nil && !errors.Is(err, nats.ErrKeyNotFound) {
+	err := s.noticeKV.Delete(lease.Notice.key(), nats.LastRevision(lease.Revision))
+	if err != nil && !errors.Is(err, nats.ErrKeyNotFound) && !errors.Is(err, nats.ErrKeyExists) {
 		return fmt.Errorf("could not release merge request notice: %w", err)
 	}
 	return nil

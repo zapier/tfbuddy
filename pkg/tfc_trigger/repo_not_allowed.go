@@ -117,7 +117,7 @@ func (t *TFCTrigger) postRepoNotAllowedNotice(ctx context.Context, command bool)
 	}
 	logger := log.With().Str("project", notice.Project).Int("mergeRequestID", notice.MergeRequest).Logger()
 
-	claimed, err := t.runstream.ClaimMergeRequestNotice(notice)
+	lease, claimed, err := t.runstream.ClaimMergeRequestNotice(notice)
 	switch {
 	case err != nil && !command:
 		logger.Warn().Err(err).Msg("could not check whether the repository-not-allowed comment was posted; not posting it for an automatic event")
@@ -132,7 +132,7 @@ func (t *TFCTrigger) postRepoNotAllowedNotice(ctx context.Context, command bool)
 	body := RepoNotAllowedMessage(t.appCfg, notice.Project)
 	if err := t.gl.CreateMergeRequestComment(ctx, notice.MergeRequest, notice.Project, body); err != nil {
 		if claimed {
-			if releaseErr := t.runstream.ReleaseMergeRequestNotice(notice); releaseErr != nil {
+			if releaseErr := t.runstream.ReleaseMergeRequestNotice(lease); releaseErr != nil {
 				logger.Error().Err(releaseErr).Msg("could not release the repository-not-allowed comment claim; the next event after its lease ends will post it")
 			}
 		}

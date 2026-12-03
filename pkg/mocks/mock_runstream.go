@@ -71,12 +71,13 @@ func (mr *MockStreamClientMockRecorder) BeginAutoMergeApply(ref, workspaces any)
 }
 
 // ClaimMergeRequestNotice mocks base method.
-func (m *MockStreamClient) ClaimMergeRequestNotice(notice runstream.MergeRequestNotice) (bool, error) {
+func (m *MockStreamClient) ClaimMergeRequestNotice(notice runstream.MergeRequestNotice) (runstream.MergeRequestNoticeLease, bool, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ClaimMergeRequestNotice", notice)
-	ret0, _ := ret[0].(bool)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
+	ret0, _ := ret[0].(runstream.MergeRequestNoticeLease)
+	ret1, _ := ret[1].(bool)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
 }
 
 // ClaimMergeRequestNotice indicates an expected call of ClaimMergeRequestNotice.
@@ -271,17 +272,17 @@ func (mr *MockStreamClientMockRecorder) ReleaseAutoMergeClaim(ref any) *gomock.C
 }
 
 // ReleaseMergeRequestNotice mocks base method.
-func (m *MockStreamClient) ReleaseMergeRequestNotice(notice runstream.MergeRequestNotice) error {
+func (m *MockStreamClient) ReleaseMergeRequestNotice(lease runstream.MergeRequestNoticeLease) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ReleaseMergeRequestNotice", notice)
+	ret := m.ctrl.Call(m, "ReleaseMergeRequestNotice", lease)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // ReleaseMergeRequestNotice indicates an expected call of ReleaseMergeRequestNotice.
-func (mr *MockStreamClientMockRecorder) ReleaseMergeRequestNotice(notice any) *gomock.Call {
+func (mr *MockStreamClientMockRecorder) ReleaseMergeRequestNotice(lease any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReleaseMergeRequestNotice", reflect.TypeOf((*MockStreamClient)(nil).ReleaseMergeRequestNotice), notice)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReleaseMergeRequestNotice", reflect.TypeOf((*MockStreamClient)(nil).ReleaseMergeRequestNotice), lease)
 }
 
 // SubscribeTFRunEvents mocks base method.
