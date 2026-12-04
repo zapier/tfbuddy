@@ -129,6 +129,17 @@ type tfEntries struct {
 	attrs  map[string]string
 }
 
+// claim records that addr is taken, and fails when it already is. A label or
+// key that contains a dot can spell an address another block or value has,
+// such as `resource "x" "a.b"` and a block `b` in `resource "x" "a"`; one
+// would hide the other's changes, so such a file is not compared at all.
+func (e *tfEntries) claim(addr string) error {
+	if _, dup := e.attrs[addr]; dup || e.blocks[addr] {
+		return fmt.Errorf("two blocks or values have the address %s", addr)
+	}
+	return nil
+}
+
 func parseTerraformEntries(file string, src []byte) (*tfEntries, error) {
 	f, diags := hclsyntax.ParseConfig(src, file, hcl.InitialPos)
 	if diags.HasErrors() {
@@ -173,6 +184,9 @@ func (e *tfEntries) addBody(src []byte, file string, body *hclsyntax.Body, prefi
 			index[addr]++
 			addr = fmt.Sprintf("%s[%d]", addr, i)
 		}
+		if err := e.claim(addr); err != nil {
+			return err
+		}
 		e.blocks[addr] = true
 		if err := e.addBody(src, file, b.Body, addr); err != nil {
 			return err
@@ -208,13 +222,26 @@ func (e *tfEntries) addExpr(src []byte, file string, expr hclsyntax.Expression, 
 	if err != nil {
 		return err
 	}
+	if err := e.claim(addr); err != nil {
+		return err
+	}
 	e.attrs[addr] = value
 	return nil
 }
 
 // staticObjectKey returns the name an object key spells, as a bare word or a
-// plain string, or "" when it is computed.
+// plain string, or "" when it is computed or would not be one address
+// segment: a key with a dot or bracket, such as "kubernetes.io/name", makes
+// the object compared as a whole.
 func staticObjectKey(expr hclsyntax.Expression) string {
+	key := staticObjectKeyName(expr)
+	if strings.ContainsAny(key, ".[]") {
+		return ""
+	}
+	return key
+}
+
+func staticObjectKeyName(expr hclsyntax.Expression) string {
 	if k, ok := expr.(*hclsyntax.ObjectConsKeyExpr); ok {
 		if name := hcl.ExprAsKeyword(k.Wrapped); name != "" {
 			return name

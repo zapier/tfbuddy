@@ -183,3 +183,26 @@ func TestMatchAddress(t *testing.T) {
 		}
 	}
 }
+
+// A key or label with a dot can spell another value's address. Neither may
+// hide a change: an object with such a key is compared as a whole, and a file
+// where two values share an address is not compared at all.
+func TestDiffTerraformFile_DottedNamesDoNotHideChanges(t *testing.T) {
+	versionPatterns := []string{"module.*.version"}
+	base := "module \"m\" {\n  version = \"1.0.0\"\n  config = { \"a.b\" = true, a = { b = true } }\n}\n"
+	head := strings.Replace(base, `"a.b" = true`, `"a.b" = false`, 1)
+	changes := diffTerraformFile("main.tf", []byte(base), []byte(head))
+	if got := describeAll(changes); !slices.Equal(got, []string{"changes `module.m.config` in `main.tf`"}) {
+		t.Fatalf("changes = %q, want the object with a dotted key changed as a whole", got)
+	}
+	if changeAllowed(changes[0], versionPatterns) {
+		t.Fatal("a change to config must not be allowed by a version pattern")
+	}
+
+	labels := "resource \"x\" \"a.b\" {\n  foo = 1\n}\nresource \"x\" \"a\" {\n  b {\n    foo = 1\n  }\n}\n"
+	changed := strings.Replace(labels, "foo = 1\n}", "foo = 2\n}", 1)
+	changes = diffTerraformFile("main.tf", []byte(labels), []byte(changed))
+	if len(changes) != 1 || changes[0].Kind != tfFileUnparsable || !strings.Contains(changes[0].Detail, "two blocks or values have the address resource.x.a.b") {
+		t.Fatalf("changes = %q, want a file whose addresses collide not compared", describeAll(changes))
+	}
+}
