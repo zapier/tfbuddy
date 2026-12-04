@@ -36,7 +36,19 @@ func (w *GitlabEventWorker) processMergeRequestEvent(msg *MergeRequestEventMsg) 
 		return projectName, nil
 	}
 
-	// TFBuddy's own events build their own triggers.
+	// TFBuddy's own events build their own triggers. They start Auto Mode
+	// applies and plans, so in a repository TFBuddy does not run they stop
+	// here, before any Auto Mode decision, status or comment.
+	switch event.ObjectAttributes.Action {
+	case autoModeApprovalAction, manualModeReplanAction:
+		if !allow_list.IsRunRepoAllowed(w.cfg, projectName) {
+			labels["reason"] = "repo-not-allowed"
+			gitlabWebHookIgnored.With(labels).Inc()
+			log.Debug().Str("project", projectName).Int("mergeRequestID", event.ObjectAttributes.IID).Str("action", event.ObjectAttributes.Action).
+				Msg("repository is not on the run allow list; ignoring Auto Mode event")
+			return projectName, nil
+		}
+	}
 	switch event.ObjectAttributes.Action {
 	case autoModeApprovalAction:
 		return projectName, w.processAutoModeApproval(ctx, msg)

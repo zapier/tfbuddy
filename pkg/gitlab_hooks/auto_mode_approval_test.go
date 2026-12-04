@@ -603,3 +603,25 @@ func TestAutoModeApproval_OnlyThisMRsPipelineCounts(t *testing.T) {
 		})
 	}
 }
+
+// Auto Mode's own events start applies and plans, so in a repository that is
+// not on the run allow list they do nothing: no Auto Mode decision, gate,
+// status or comment, like a push there.
+func TestAutoModeEvents_RepoNotOnTheRunAllowList(t *testing.T) {
+	for _, msg := range []*MergeRequestEventMsg{mergeEventMsg("approved"), manualModeReplanMsg(gateProject, gateMRIID, gateCommitSHA)} {
+		t.Run(msg.Payload.ObjectAttributes.Action, func(t *testing.T) {
+			f := newAutoModeFixture(t, true)
+			f.worker.cfg.RunRepoAllowList = []string{"zapier/other"}
+			msg.Context = context.Background()
+			// No expectation at all: any GitLab, NATS or trigger call fails
+			// the test.
+
+			if _, err := f.worker.processMergeRequestEvent(msg); err != nil {
+				t.Fatal(err)
+			}
+			if len(f.created) != 0 {
+				t.Fatalf("expected nothing to run, got %+v", f.created[0])
+			}
+		})
+	}
+}

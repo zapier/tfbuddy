@@ -350,6 +350,10 @@ comment: the same lock, statuses and divergence check, then auto-merge. Merge
 requests from people, and every merge request while Auto Mode is off, take
 Manual Mode: the normal flow, where someone comments `tfc apply`.
 
+In a repository that is not on `TFBUDDY_RUN_REPO_ALLOW_LIST`, Auto Mode does
+nothing either: an approval starts no apply and TFBuddy plans nothing again,
+as for any merge request there.
+
 Turn it on with `TFBUDDY_AUTO_MODE_ENABLED=true`, and list the automation users in
 `.tfbuddy.yaml`:
 
