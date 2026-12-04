@@ -6,10 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/zapier/tfbuddy/pkg/vcs"
 )
 
 // TestGetCommitJobStatusesPaginates guards against the gate failing open: a
@@ -260,5 +264,58 @@ func TestGetPipelineJobsPaginates(t *testing.T) {
 	}
 	if len(jobs) != 2 || jobs[1].GetName() != "aa:code-review" || jobs[1].GetStatus() != "manual" || jobs[0].GetID() != 1 {
 		t.Fatalf("unexpected jobs %+v", jobs)
+	}
+}
+
+// GetMergeRequestChanges lists every changed file across pages, with the
+// merge base and head of the diff they belong to. When a push moves the diff
+// while it is read, it reads it again, so the files never belong to other
+// refs than the ones it returns.
+func TestGetMergeRequestChanges(t *testing.T) {
+	var mrReads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.RawPath
+		if path == "" {
+			path = r.URL.Path
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(path, "/merge_requests/101"):
+			// The first read sees head aaa; a push then moves it to bbb.
+			head := "bbb"
+			if mrReads.Add(1) == 1 {
+				head = "aaa"
+			}
+			json.NewEncoder(w).Encode(map[string]any{"iid": 101, "diff_refs": map[string]any{"base_sha": "base1", "head_sha": head, "start_sha": "start1"}})
+		case strings.HasSuffix(path, "/merge_requests/101/diffs"):
+			if r.URL.Query().Get("page") == "2" {
+				json.NewEncoder(w).Encode([]map[string]any{{"old_path": "a/old.tf", "new_path": "a/new.tf", "renamed_file": true}})
+				return
+			}
+			w.Header().Set("X-Next-Page", "2")
+			json.NewEncoder(w).Encode([]map[string]any{
+				{"old_path": "a/main.tf", "new_path": "a/main.tf"},
+				{"old_path": "a/extra.tf", "new_path": "a/extra.tf", "new_file": true},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	changes, err := newTestClient(t, srv.URL).GetMergeRequestChanges(context.Background(), 101, testProject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changes.BaseSHA != "base1" || changes.HeadSHA != "bbb" || mrReads.Load() < 3 {
+		t.Fatalf("expected the diff read again at head bbb, got %+v after %d reads", changes, mrReads.Load())
+	}
+	want := []vcs.ChangedFile{
+		{OldPath: "a/main.tf", NewPath: "a/main.tf"},
+		{OldPath: "a/extra.tf", NewPath: "a/extra.tf", New: true},
+		{OldPath: "a/old.tf", NewPath: "a/new.tf", Renamed: true},
+	}
+	if !slices.Equal(changes.Files, want) {
+		t.Fatalf("files = %+v, want %+v", changes.Files, want)
 	}
 }

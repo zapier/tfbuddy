@@ -1220,3 +1220,156 @@ func TestTFCEvents_FallbackOfARemovedAuthorPlansTheExactCommit(t *testing.T) {
 		})
 	}
 }
+
+// renovateTargetConfig is a target branch whose Renovate class takes only
+// version bumps, and needs a lock file in every workspace's directory.
+const renovateTargetConfig = `
+workspaces:
+  - name: service-tfbuddy
+    organization: zapier-test
+autoMode:
+  authors:
+    - username: renovate-bot
+      commitEmails: [bot@example.com]
+  classes:
+    - name: renovate-safe-plan
+      authors: [renovate-bot]
+      paths: ["**/*.tf", "**/.terraform.lock.hcl"]
+      workspaces: ["service-*"]
+      allowedChanges: ["module.*.source", "module.*.version", "terraform.required_providers.*.version"]
+      requiredFiles: [".terraform.lock.hcl"]
+`
+
+const renovateBaseTF = `
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+  }
+}
+
+module "vpc" {
+  source  = "registry.example.com/net/vpc/aws"
+  version = "1.2.3"
+}
+
+resource "aws_s3_bucket" "logs" {
+  bucket = "logs"
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+`
+
+var renovateCommits = []vcs.MRCommit{{SHA: "c1", AuthorEmail: "bot@example.com", CommitterEmail: "bot@example.com"}}
+
+// A class with allowedChanges takes only the Terraform changes they allow,
+// compared block by block and attribute by attribute; anything else, such as
+// a change that weakens later plans while planning nothing today, falls back
+// to Manual Mode and says which file and address. A class with requiredFiles
+// needs them in every affected workspace's directory.
+func TestTFCEvents_AllowedChangesAndRequiredFiles(t *testing.T) {
+	withoutChecks := strings.Replace(strings.Replace(renovateTargetConfig,
+		"      allowedChanges: [\"module.*.source\", \"module.*.version\", \"terraform.required_providers.*.version\"]\n", "", 1),
+		"      requiredFiles: [\".terraform.lock.hcl\"]\n", "", 1)
+	mainTF := vcs.ChangedFile{OldPath: "main.tf", NewPath: "main.tf"}
+	lockFile := vcs.ChangedFile{OldPath: ".terraform.lock.hcl", NewPath: ".terraform.lock.hcl"}
+	for _, tt := range []struct {
+		name   string
+		config string
+		head   string
+		files  []vcs.ChangedFile
+		noLock bool
+		// wantReason is empty when the MR fits the class.
+		wantReason string
+	}{
+		{name: "a module version bump", head: strings.Replace(renovateBaseTF, `"1.2.3"`, `"1.3.0"`, 1)},
+		{name: "a provider version bump and its lock file", head: strings.Replace(renovateBaseTF, `"~> 5.0"`, `"~> 6.0"`, 1),
+			files: []vcs.ChangedFile{mainTF, lockFile}},
+		{name: "a comment", head: strings.Replace(renovateBaseTF, `bucket = "logs"`, "bucket = \"logs\" # access logs", 1)},
+		{name: "ignore_changes = all", head: strings.Replace(renovateBaseTF, "prevent_destroy = true", "prevent_destroy = true\n    ignore_changes = all", 1),
+			wantReason: "but it adds `resource.aws_s3_bucket.logs.lifecycle.ignore_changes` in `main.tf`, which the class does not allow"},
+		{name: "removing prevent_destroy", head: strings.Replace(renovateBaseTF, "prevent_destroy = true", "", 1),
+			wantReason: "but it removes `resource.aws_s3_bucket.logs.lifecycle.prevent_destroy` in `main.tf`"},
+		{name: `adding data "external"`, head: renovateBaseTF + "\ndata \"external\" \"x\" {\n  program = [\"sh\"]\n}\n",
+			wantReason: "but it adds the block `data.external.x` in `main.tf`"},
+		{name: "a new file", head: renovateBaseTF,
+			files:      []vcs.ChangedFile{{OldPath: "extra.tf", NewPath: "extra.tf", New: true}},
+			wantReason: "but it adds the file `extra.tf`"},
+		{name: "a missing lock file", head: strings.Replace(renovateBaseTF, `"1.2.3"`, `"1.3.0"`, 1), noLock: true,
+			wantReason: "but workspace service-tfbuddy has no `.terraform.lock.hcl` at commit abcd1223"},
+		{name: "a parse error", head: renovateBaseTF + "\nresource \"x\" {\n",
+			wantReason: "but it changes `main.tf`, which cannot be parsed"},
+		{name: "a class without either field is unchanged", config: withoutChecks,
+			head: strings.Replace(renovateBaseTF, "prevent_destroy = true", "prevent_destroy = true\n    ignore_changes = all", 1)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+			config := tt.config
+			if config == "" {
+				config = renovateTargetConfig
+			}
+			files := tt.files
+			if files == nil {
+				files = []vcs.ChangedFile{mainTF}
+			}
+			paths := make([]string, 0, len(files))
+			for _, f := range files {
+				paths = append(paths, f.NewPath)
+			}
+			if tt.config != "" {
+				// Without allowedChanges or requiredFiles nothing is read.
+				ts.MockGitClient.EXPECT().GetMergeRequestChanges(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			} else {
+				ts.MockGitClient.EXPECT().GetMergeRequestChanges(gomock.Any(), 101, ts.MetaData.ProjectNameNS).
+					Return(&vcs.MRChanges{BaseSHA: "base1", HeadSHA: "abcd12233", Files: files}, nil).MaxTimes(1)
+				var lockErr error
+				if tt.noLock {
+					lockErr = utils.CreatePermanentError(errors.New("404 File Not Found"))
+				}
+				ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, ".terraform.lock.hcl", "abcd12233").
+					Return([]byte("# lock"), lockErr).MaxTimes(1)
+				ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, "main.tf", "base1").Return([]byte(renovateBaseTF), nil).AnyTimes()
+				ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, "main.tf", "abcd12233").Return([]byte(tt.head), nil).AnyTimes()
+			}
+			if tt.wantReason != "" {
+				expectManualModeClass(t, ts, tt.wantReason)
+			} else {
+				ts.MockGitClient.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			}
+			expectMR(ctrl, ts, "renovate-bot", config, paths, renovateCommits)
+			opts, _ := capturePlanRun(ctrl, ts)
+			ts.InitTestSuite()
+
+			if _, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			wantClass := tt.wantReason == ""
+			if gotClass := strings.Contains(opts.Message, "[tfbuddy-class=renovate-safe-plan]"); gotClass != wantClass {
+				t.Errorf("run message = %q, want the class marker %v", opts.Message, wantClass)
+			}
+		})
+	}
+}
+
+// A diff GitLab has not updated for the commit yet is not judged: deciding
+// would mean reading another commit's files.
+func TestTFCEvents_AllowedChangesWaitForTheDiff(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+	ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, ".terraform.lock.hcl", "abcd12233").Return([]byte("# lock"), nil)
+	ts.MockGitClient.EXPECT().GetMergeRequestChanges(gomock.Any(), 101, ts.MetaData.ProjectNameNS).
+		Return(&vcs.MRChanges{BaseSHA: "base1", HeadSHA: "0ld0ld0ld", Files: []vcs.ChangedFile{{OldPath: "main.tf", NewPath: "main.tf"}}}, nil)
+	ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	ts.MockStreamClient.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).Times(0)
+	expectMR(ctrl, ts, "renovate-bot", renovateTargetConfig, []string{"main.tf"}, renovateCommits)
+	ts.InitTestSuite()
+
+	_, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background())
+	if err == nil || errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "the MR's diff is for commit 0ld0ld0l") {
+		t.Fatalf("expected a retryable error until the diff is updated, got %v", err)
+	}
+}

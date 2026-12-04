@@ -385,6 +385,11 @@ autoMode:
     # Only Terraform files: the Sentinel class policy cannot see anything else.
     paths: ["services/**/*.tf", "services/**/.terraform.lock.hcl", "workspaces/**/*.tf", "workspaces/**/.terraform.lock.hcl"]
     workspaces: ["app-*", "workspaces-app-*"]
+    # The only Terraform changes the class takes: version bumps. See
+    # "Terraform-aware classes".
+    allowedChanges: ["module.*.source", "module.*.version", "terraform.required_providers.*.version"]
+    # Files that must exist in the directory of every affected workspace.
+    requiredFiles: [.terraform.lock.hcl]
 ```
 
 * TFBuddy reads `autoMode` only from the project's **default** branch, and
@@ -408,6 +413,9 @@ autoMode:
   `commitEmails`. Those emails are
   declared by whoever makes the commit, so this check is evidence, not proof:
   anyone who can push to the branch can claim them.
+* A class can also limit the Terraform changes it takes with
+  `allowedChanges`, and the files its workspaces must have with
+  `requiredFiles`; see "Terraform-aware classes" below.
 * Whatever the classes say, a merge request that changes any file under a
   `.gitlab/` directory or a directory listed in `protectedDirs`, or any file
   named `.gitlab-ci.yml` or `.tfbuddy.yaml`, at any depth, is a Manual Mode
@@ -457,6 +465,41 @@ autoMode:
 * Once every plan has finished, TFBuddy posts one comment on the MR, and
   updates that same comment for later commits, with the class, the head SHA,
   each workspace's plan run ID and result, and, for an MR in Manual Mode, why.
+
+#### Terraform-aware classes
+
+A class's `paths` say which files an MR may change, not how. A `.tf` edit
+whose plan is empty, such as `lifecycle { ignore_changes = all }`, a removed
+`prevent_destroy` or a new `data "external"`, changes nothing today but
+weakens every later plan. `allowedChanges` closes that gap:
+
+* For every `.tf` file the MR changes, TFBuddy parses its version at the
+  MR's merge base and at the head commit, and compares them block by block
+  and attribute by attribute. Expressions are compared token by token, so
+  whitespace, line breaks and comments are not changes.
+* An address is the block type and its labels, then each nested block's type
+  and labels, then the attribute name and, for an object value with plain
+  keys, the key, joined by dots: `module.vpc.version`,
+  `resource.aws_s3_bucket.logs.lifecycle.prevent_destroy`, and
+  `terraform.required_providers.aws.version` for the `version` of the `aws`
+  entry in `required_providers`. Repeated blocks get an index, such as
+  `ingress[1]`. In a pattern, `*` stands for one segment, or part of one.
+* The MR fits the class only when every difference is a changed value of an
+  attribute present at both commits, at an address one of the patterns
+  matches. Anything else does not fit, and the MR falls back to Manual Mode
+  with a reason that names the file and the address: an added, removed or
+  relabelled block, an added or removed attribute, any other changed
+  attribute, a new, deleted or renamed `.tf` file, a `.tf` file that does not
+  parse, and any changed `.tf.json` file, which is not compared.
+* Other files the class paths allow, such as lock files and `*.tfvars.json`,
+  are not parsed, and fit by their path as before.
+* `requiredFiles` are file names that must exist at the head commit in the
+  directory of every workspace the MR affects, such as `.terraform.lock.hcl`
+  for a class that bumps provider versions. A missing one does not fit
+  either.
+* TFBuddy reads the files through the GitLab API, and waits for GitLab to
+  update the MR's diff after a push before it decides. A class without
+  `allowedChanges` or `requiredFiles` reads nothing and works as before.
 
 #### Falling back to Manual Mode
 

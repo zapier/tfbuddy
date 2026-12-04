@@ -2,6 +2,7 @@ package tfc_trigger
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -370,5 +371,27 @@ func TestAutoModePersonApprover(t *testing.T) {
 	}
 	if _, err := parseAutoModeConfig([]byte("autoMode:\n  requiredJobs: [\" \"]\n")); err == nil {
 		t.Error("an empty required job must be refused")
+	}
+}
+
+func TestAutoModeConfig_AllowedChangesAndRequiredFilesValidation(t *testing.T) {
+	class := func(extra string) string {
+		return "autoMode:\n  classes:\n  - name: c\n    authors: [bot]\n    paths: [\"**\"]\n" + extra
+	}
+	for _, bad := range []string{
+		"    allowedChanges: [\"\"]\n",
+		"    allowedChanges: [\"module..version\"]\n",
+		"    allowedChanges: [\"module.[.version\"]\n",
+		"    requiredFiles: [\"\"]\n",
+		"    requiredFiles: [\"dir/.terraform.lock.hcl\"]\n",
+		"    requiredFiles: [\"..\"]\n",
+	} {
+		if _, err := parseAutoModeConfig([]byte(class(bad))); err == nil {
+			t.Errorf("expected %q to be refused", bad)
+		}
+	}
+	cfg, err := parseAutoModeConfig([]byte(class("    allowedChanges: [\"module.*.version\"]\n    requiredFiles: [.terraform.lock.hcl]\n")))
+	if err != nil || !slices.Equal(cfg.Classes[0].AllowedChanges, []string{"module.*.version"}) || !slices.Equal(cfg.Classes[0].RequiredFiles, []string{".terraform.lock.hcl"}) {
+		t.Fatalf("expected a valid class, got %+v, %v", cfg, err)
 	}
 }

@@ -190,6 +190,21 @@ func (mr *MockGitClientMockRecorder) GetMergeRequestApprovals(ctx, id, project a
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetMergeRequestApprovals", reflect.TypeOf((*MockGitClient)(nil).GetMergeRequestApprovals), ctx, id, project)
 }
 
+// GetMergeRequestChanges mocks base method.
+func (m *MockGitClient) GetMergeRequestChanges(ctx context.Context, mrIID int, project string) (*vcs.MRChanges, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetMergeRequestChanges", ctx, mrIID, project)
+	ret0, _ := ret[0].(*vcs.MRChanges)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetMergeRequestChanges indicates an expected call of GetMergeRequestChanges.
+func (mr *MockGitClientMockRecorder) GetMergeRequestChanges(ctx, mrIID, project any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetMergeRequestChanges", reflect.TypeOf((*MockGitClient)(nil).GetMergeRequestChanges), ctx, mrIID, project)
+}
+
 // GetMergeRequestCommits mocks base method.
 func (m *MockGitClient) GetMergeRequestCommits(ctx context.Context, mrIID int, project string) ([]vcs.MRCommit, error) {
 	m.ctrl.T.Helper()

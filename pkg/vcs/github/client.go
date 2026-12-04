@@ -688,6 +688,10 @@ func (c *Client) GetPipelineJobs(ctx context.Context, projectWithNS string, pipe
 	return nil, errAutoModeUnsupported
 }
 
+func (c *Client) GetMergeRequestChanges(ctx context.Context, mrIID int, project string) (*vcs.MRChanges, error) {
+	return nil, errAutoModeUnsupported
+}
+
 // SetClassStatus is a no-op, like SetWorkspaceStatus.
 func (c *Client) SetClassStatus(ctx context.Context, status vcs.ClassStatus) error {
 	return nil

@@ -42,6 +42,9 @@ type GitClient interface {
 	MergeMRAtSHA(ctx context.Context, mrIID int, project, expectedSHA string) error
 	// GetMergeRequestCommits returns every commit on a merge request.
 	GetMergeRequestCommits(ctx context.Context, mrIID int, project string) ([]MRCommit, error)
+	// GetMergeRequestChanges returns the files a merge request changes and
+	// the commits its diff is between, all from one version of its diff.
+	GetMergeRequestChanges(ctx context.Context, mrIID int, project string) (*MRChanges, error)
 	// SetClassStatus publishes the TFC/class commit status of an Auto Mode merge
 	// request.
 	SetClassStatus(ctx context.Context, status ClassStatus) error
