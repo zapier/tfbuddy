@@ -6,9 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/zapier/tfbuddy/pkg/vcs"
 )
 
 // TestGetCommitJobStatusesPaginates guards against the gate failing open: a
@@ -146,4 +151,171 @@ func TestTransportErrorsSurfaceAsErrors(t *testing.T) {
 			t.Fatalf("expected an error for an unreachable host, got %d pipelines and err=nil", len(pipelines))
 		}
 	})
+}
+
+// The author of each status is what tells TFBuddy's own TFC/* statuses apart
+// from ones anyone else posts with the same name.
+func TestGetCommitJobStatusesReadsAuthor(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode([]map[string]any{
+			{"id": 1, "name": "TFC/plan/a", "status": "success", "pipeline_id": 900, "author": map[string]any{"username": "tfbuddy"}},
+			{"id": 2, "name": "TFC/class", "status": "success", "pipeline_id": 900, "author": map[string]any{"username": "a-developer"}},
+		})
+	}))
+	defer srv.Close()
+
+	statuses, err := newTestClient(t, srv.URL).GetCommitJobStatuses(context.Background(), testProject, "abc123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statuses) != 2 || statuses[0].GetAuthor() != "tfbuddy" || statuses[1].GetAuthor() != "a-developer" {
+		t.Fatalf("unexpected authors: %v", statuses)
+	}
+}
+
+// TFBuddy's account is read once and then cached; a failed read is not.
+func TestGetAuthenticatedUsernameIsCached(t *testing.T) {
+	calls := 0
+	fail := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if fail {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"id": 7, "username": "tfbuddy", "name": "TFBuddy Bot"})
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv.URL)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := client.GetAuthenticatedUsername(ctx); err == nil {
+		t.Fatal("expected an error while GitLab refuses the read")
+	}
+	fail = false
+	calls = 0
+	for range 3 {
+		got, err := client.GetAuthenticatedUsername(context.Background())
+		if err != nil || got != "tfbuddy" {
+			t.Fatalf("GetAuthenticatedUsername() = %q, %v, want tfbuddy", got, err)
+		}
+	}
+	if name, err := client.GetAuthenticatedAccountName(context.Background()); err != nil || name != "TFBuddy Bot" {
+		t.Fatalf("GetAuthenticatedAccountName() = %q, %v, want the display name", name, err)
+	}
+	if calls != 1 {
+		t.Errorf("expected one read of the current user once it succeeded, got %d requests", calls)
+	}
+}
+
+func TestGetMergeRequestApprovalsReadsApprovers(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"approved": true,
+			"approved_by": []map[string]any{
+				{"user": map[string]any{"username": "approver-bot"}},
+				{"user": map[string]any{"username": "alice"}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	approvals, err := newTestClient(t, srv.URL).GetMergeRequestApprovals(context.Background(), 101, testProject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := approvals.GetApprovers(); len(got) != 2 || got[0] != "approver-bot" || got[1] != "alice" {
+		t.Errorf("GetApprovers() = %q, want both approvers", got)
+	}
+}
+
+// The required-jobs gate reads the pipeline's CI jobs, across pages, and only
+// their latest runs.
+func TestGetPipelineJobsPaginates(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.RawPath
+		if path == "" {
+			path = r.URL.Path
+		}
+		if !strings.HasSuffix(path, "/pipelines/900/jobs") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.URL.Query().Get("include_retried") != "false" {
+			t.Errorf("include_retried = %q, want false", r.URL.Query().Get("include_retried"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("page") == "2" {
+			json.NewEncoder(w).Encode([]map[string]any{{"id": 2, "name": "aa:code-review", "status": "manual"}})
+			return
+		}
+		w.Header().Set("X-Next-Page", "2")
+		json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "name": "lint", "status": "success"}})
+	}))
+	defer srv.Close()
+
+	jobs, err := newTestClient(t, srv.URL).GetPipelineJobs(context.Background(), testProject, 900)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 2 || jobs[1].GetName() != "aa:code-review" || jobs[1].GetStatus() != "manual" || jobs[0].GetID() != 1 {
+		t.Fatalf("unexpected jobs %+v", jobs)
+	}
+}
+
+// GetMergeRequestChanges lists every changed file across pages, with the
+// merge base and head of the diff they belong to. When a push moves the diff
+// while it is read, it reads it again, so the files never belong to other
+// refs than the ones it returns.
+func TestGetMergeRequestChanges(t *testing.T) {
+	var mrReads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.RawPath
+		if path == "" {
+			path = r.URL.Path
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(path, "/merge_requests/101"):
+			// The first read sees head aaa; a push then moves it to bbb.
+			head := "bbb"
+			if mrReads.Add(1) == 1 {
+				head = "aaa"
+			}
+			json.NewEncoder(w).Encode(map[string]any{"iid": 101, "diff_refs": map[string]any{"base_sha": "base1", "head_sha": head, "start_sha": "start1"}})
+		case strings.HasSuffix(path, "/merge_requests/101/diffs"):
+			if r.URL.Query().Get("page") == "2" {
+				json.NewEncoder(w).Encode([]map[string]any{{"old_path": "a/old.tf", "new_path": "a/new.tf", "renamed_file": true}})
+				return
+			}
+			w.Header().Set("X-Next-Page", "2")
+			json.NewEncoder(w).Encode([]map[string]any{
+				{"old_path": "a/main.tf", "new_path": "a/main.tf"},
+				{"old_path": "a/extra.tf", "new_path": "a/extra.tf", "new_file": true},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	changes, err := newTestClient(t, srv.URL).GetMergeRequestChanges(context.Background(), 101, testProject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changes.BaseSHA != "base1" || changes.HeadSHA != "bbb" || mrReads.Load() < 3 {
+		t.Fatalf("expected the diff read again at head bbb, got %+v after %d reads", changes, mrReads.Load())
+	}
+	want := []vcs.ChangedFile{
+		{OldPath: "a/main.tf", NewPath: "a/main.tf"},
+		{OldPath: "a/extra.tf", NewPath: "a/extra.tf", New: true},
+		{OldPath: "a/old.tf", NewPath: "a/new.tf", Renamed: true},
+	}
+	if !slices.Equal(changes.Files, want) {
+		t.Fatalf("files = %+v, want %+v", changes.Files, want)
+	}
 }
