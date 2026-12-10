@@ -235,8 +235,6 @@ func TestRunnerRunStatusUsesTFRStatusAndPipelineURL(t *testing.T) {
 	testSuite.InitTestSuite()
 	r := &RunStatusUpdater{cfg: config.C, tfc: testSuite.MockApiClient, client: testSuite.MockGitClient, rs: testSuite.MockStreamClient}
 
-	// A pending runner plan sets the plan pending and the apply failed, as a
-	// TFC plan does, under TFR/ names that link to the pipeline.
 	require.NoError(t, r.updateCommitStatusForRun(context.Background(), &tfe.Run{ID: "tfr-123-456", Status: tfe.RunPending}, runnerRMD()))
 	require.Len(t, got, 2)
 	for _, s := range got {
@@ -248,7 +246,6 @@ func TestRunnerRunStatusUsesTFRStatusAndPipelineURL(t *testing.T) {
 	assert.Equal(t, "apply", got[1].Action)
 	assert.Equal(t, vcs.CommitStateFailed, got[1].State)
 
-	// A TFC run keeps its TFC/ name and run URL.
 	got = nil
 	tfcRMD := runnerRMD()
 	tfcRMD.RunID = "run-abc"

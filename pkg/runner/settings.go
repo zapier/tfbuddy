@@ -10,25 +10,19 @@ import (
 	"github.com/zapier/tfbuddy/pkg/vcs"
 )
 
-// DefaultPipelineTimeout is how long TFBuddy waits for a runner pipeline to
-// finish when TFBUDDY_RUNNER_PIPELINE_TIMEOUT is not a positive duration.
+// DefaultPipelineTimeout applies when TFBUDDY_RUNNER_PIPELINE_TIMEOUT is not
+// positive.
 const DefaultPipelineTimeout = 60 * time.Minute
 
 // Settings is runner mode's configuration.
 type Settings struct {
-	// Enabled is TFBUDDY_RUNNER_ENABLED. When false nothing in this package
-	// is wired in and TFBuddy behaves exactly as without it.
 	Enabled bool
-	// Workspaces are the workspaces runner mode may take over, as lowercase
-	// organization/name. An entry without an organization gets the default
-	// Terraform Cloud organization, as in TFBUDDY_WORKSPACE_ALLOW_LIST.
-	Workspaces []string
-	// PipelineTimeout is how long a runner pipeline may take, from its
-	// creation, before TFBuddy reports the run as errored.
+	// Workspaces are lowercase org/name entries.
+	Workspaces      []string
 	PipelineTimeout time.Duration
 }
 
-// NewSettings reads runner mode's settings from the TFBuddy configuration.
+// NewSettings reads runner mode's settings.
 func NewSettings(cfg config.Config) Settings {
 	s := Settings{
 		Enabled:         cfg.RunnerEnabled,
@@ -50,8 +44,7 @@ func NewSettings(cfg config.Config) Settings {
 	return s
 }
 
-// IsRunnerWorkspace reports whether runner mode is on and may take over the
-// workspace. Whether it does depends on the root's backend (see Mode).
+// IsRunnerWorkspace reports whether runner mode may take over the workspace.
 func (s Settings) IsRunnerWorkspace(org, name string) bool {
 	if !s.Enabled {
 		return false
@@ -65,13 +58,11 @@ func (s Settings) IsRunnerWorkspace(org, name string) bool {
 	return false
 }
 
-// RunIDPrefix starts every runner run ID. Terraform Cloud run IDs start with
-// "run-", so the two never collide.
+// RunIDPrefix starts every runner run ID; Terraform Cloud run IDs start with
+// "run-".
 const RunIDPrefix = "tfr-"
 
-// NewRunID returns the run ID for a pipeline. It holds the project and
-// pipeline IDs, which is all GetRun needs to find the pipeline again, and it
-// is safe as a NATS subject token and KV key.
+// NewRunID returns the run ID for a pipeline.
 func NewRunID(projectID, pipelineID int) string {
 	return fmt.Sprintf("%s%d-%d", RunIDPrefix, projectID, pipelineID)
 }
@@ -102,12 +93,10 @@ func ParseRunID(id string) (projectID, pipelineID int, err error) {
 	return projectID, pipelineID, nil
 }
 
-// StatusPrefix prefixes the commit statuses of runner runs, so that a runner
-// plan can never be mistaken for a Terraform Cloud one (TFC/...).
+// StatusPrefix prefixes runner commit statuses.
 const StatusPrefix = vcs.RunnerCommitStatusPrefix
 
 // PipelineWebURL returns the browser URL of the pipeline a run ID names.
-// baseURL is the GitLab web root, for example https://gitlab.com.
 func PipelineWebURL(baseURL, project, runID string) string {
 	_, pipelineID, err := ParseRunID(runID)
 	if err != nil {

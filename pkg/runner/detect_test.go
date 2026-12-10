@@ -217,7 +217,6 @@ func TestIsTerraformFile(t *testing.T) {
 	assert.False(t, IsTerraformFile("terraform.tfvars"))
 	assert.False(t, IsTerraformFile("main.tf.bak"))
 	assert.False(t, IsTerraformFile("README.md"))
-	// Terraform skips hidden files and editor backups.
 	assert.False(t, IsTerraformFile(".backend_override.tf"))
 	assert.False(t, IsTerraformFile(".terraform.tf.json"))
 	assert.False(t, IsTerraformFile("main.tf~"))

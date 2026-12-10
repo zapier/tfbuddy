@@ -10,10 +10,6 @@ import (
 	"github.com/zapier/tfbuddy/pkg/vcs"
 )
 
-// A pending TFR/apply/<ws> status is how a runner plan asks for an apply, as
-// TFC/apply/<ws> is for a Terraform Cloud plan. With runner mode on, the gate
-// must treat it as TFBuddy's own, or `tfc apply` would block itself. With
-// runner mode off, nothing changes: a TFR/ status is just another job.
 func TestCheckPipelineStatusRunnerStatuses(t *testing.T) {
 	mrPipeline := fakePipeline{id: 900, source: vcs.PipelineSourceMergeRequestEvent, status: "running"}
 	statuses := []vcs.CommitJobStatus{
@@ -48,10 +44,6 @@ func TestCheckPipelineStatusRunnerStatuses(t *testing.T) {
 	}
 }
 
-// Without a merge request pipeline the newest pipeline for the commit is
-// the CI to judge. A runner pipeline is TFBuddy's own Terraform run, so it
-// must not hide a failed push pipeline; another API-created pipeline is
-// still the project's CI.
 func TestCheckPipelineStatusSkipsRunnerPipelines(t *testing.T) {
 	runnerPipeline := fakePipeline{id: 902, source: "api", status: "success"}
 	apiCI := fakePipeline{id: 901, source: "api", status: "failed"}
@@ -62,8 +54,7 @@ func TestCheckPipelineStatusSkipsRunnerPipelines(t *testing.T) {
 		name      string
 		pipelines []vcs.ProjectPipeline
 		statuses  []vcs.CommitJobStatus
-		// all is every status, superseded ones included; nil means statuses.
-		all []vcs.CommitJobStatus
+		all       []vcs.CommitJobStatus
 	}{
 		{
 			name:      "newer runner pipeline does not hide a failed push pipeline",
@@ -83,8 +74,6 @@ func TestCheckPipelineStatusSkipsRunnerPipelines(t *testing.T) {
 			},
 		},
 		{
-			// GitLab's latest statuses keep one tfr:plan, the newer one, so
-			// the older runner pipeline is only found among all statuses.
 			name:      "two runner plans at one commit do not hide a failed push pipeline",
 			pipelines: []vcs.ProjectPipeline{runnerPipeline, olderRunner, pushPipeline},
 			statuses: []vcs.CommitJobStatus{

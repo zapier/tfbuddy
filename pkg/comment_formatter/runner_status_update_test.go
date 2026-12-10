@@ -56,7 +56,6 @@ func TestRunnerPlanNote(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	tfc := mocks.NewMockApiClient(ctrl)
 	tfc.EXPECT().GetPlanOutput(runnerTestRunID).Return([]byte(runnerTestPlanJS), nil)
-	// No cost estimate is read for a runner run.
 	tfc.EXPECT().GetCostEstimate(gomock.Any(), gomock.Any()).Times(0)
 
 	run := runnerRun(tfe.RunPlannedAndFinished)
@@ -67,7 +66,6 @@ func TestRunnerPlanNote(t *testing.T) {
 	main, top, resolve := FormatRunStatusCommentBody(context.Background(), cfg, tfc, run, runnerMeta(runstream.PlanAction, true))
 
 	assert.False(t, resolve, "a plan with changes waits for an apply")
-	// Same resource lists and counts line as a Terraform Cloud plan note.
 	assert.Contains(t, main, ":seedling: <b>Additions:</b> 1")
 	assert.Contains(t, main, "<li><code>aws_s3_bucket.new</code></li>")
 	assert.Contains(t, main, "<li><code>aws_iam_role.app</code>")
@@ -87,7 +85,6 @@ func TestRunnerPlanNote(t *testing.T) {
 	assert.Contains(t, top, utils.FormatTFBuddyMarker(runnerTestWS, "plan"))
 	assert.NotContains(t, top, "app.terraform.io")
 
-	// GetOldRunUrls reads these back to list earlier runs.
 	assert.Equal(t, "["+runnerTestRunID+"]("+runnerTestURL+") ", utils.CaptureSubstring(top, utils.URL_RUN_PREFIX, utils.URL_RUN_SUFFIX))
 	assert.Equal(t, "`planned_and_finished`", utils.CaptureSubstring(top, utils.URL_RUN_STATUS_PREFIX, utils.URL_RUN_SUFFIX))
 }

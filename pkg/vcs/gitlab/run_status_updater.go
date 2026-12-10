@@ -99,7 +99,7 @@ func (p *RunStatusUpdater) eventStreamCallback(re runstream.RunEvent) bool {
 	}
 	if tfc_api.IsFinalRunStatus(run.Status) {
 		if runner.IsRunID(run.ID) {
-			// Not a Terraform Cloud run: keep it out of the TFC run SLO.
+			// Runner runs stay out of the Terraform Cloud run metrics.
 			runner.RecordRunFinished(re.GetMetadata().GetAction(), string(run.Status))
 		} else {
 			p.rs.RecordRunFinished("gitlab", re)

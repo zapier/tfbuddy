@@ -16,7 +16,6 @@ import (
 	"github.com/zapier/tfbuddy/pkg/tfc_api"
 )
 
-// fakeGitLab is an in-memory GitLabAPI. Nothing here talks to GitLab.
 type fakeGitLab struct {
 	files     map[string][]byte // repo path -> content
 	listErr   error
@@ -298,7 +297,6 @@ func TestGetRunApply(t *testing.T) {
 	assert.Equal(t, 1, run.Apply.ResourceImports)
 	assert.True(t, run.AutoApply)
 
-	// A plan summary in an apply job is someone else's summary.
 	gl.artifacts[9] = planSummary(t)
 	run, err = newTestClient(gl, ActionApply).GetRun(context.Background(), runID)
 	require.NoError(t, err)
@@ -366,7 +364,6 @@ func TestDetectBackendThroughAPI(t *testing.T) {
 	_, err = newTestClient(gl, ActionPlan).DetectBackend(context.Background(), "p", dir, testSHA)
 	assert.ErrorIs(t, err, ErrNotFound, "a missing or unreadable root is an error, not an empty one")
 
-	// A hidden override file is ignored, as Terraform ignores it.
 	gl = &fakeGitLab{files: map[string][]byte{
 		dir + "/terraform.tf":         []byte(s3Backend),
 		dir + "/.backend_override.tf": []byte(cloudBlock),
@@ -393,8 +390,7 @@ func TestGetRunJobsUnreadablePastTimeout(t *testing.T) {
 	assert.Contains(t, run.Message, "could not read the jobs")
 }
 
-// fakeTFC records the calls that reach Terraform Cloud. Methods it does not
-// override panic on the nil embedded interface, so a stray call fails loudly.
+// Methods fakeTFC doesn't override panic on the nil embedded client.
 type fakeTFC struct {
 	tfc_api.ApiClient
 	calls []string
@@ -466,9 +462,6 @@ func TestRouter(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// Once a run has timed out, every later read reports the timeout, whatever
-// the job did after it. A result within the timeout still counts when it
-// is read later.
 func TestGetRunTimeoutIsStable(t *testing.T) {
 	created := 40 * time.Minute // pipeline age; the timeout is 30m
 	late := now.Add(-5 * time.Minute)

@@ -7,24 +7,16 @@ import (
 	"github.com/zapier/tfbuddy/pkg/tfc_api"
 )
 
-// Backend is what the trigger needs from runner mode. The Router implements
-// it, so a trigger finds runner mode by asking its tfc_api.ApiClient for a
-// Backend: without runner mode the client is the plain Terraform Cloud one
-// and the trigger takes its usual path.
+// Backend is what the trigger needs from runner mode.
 type Backend interface {
-	// IsRunnerWorkspace reports whether runner mode is on and the workspace
-	// is on TFBUDDY_RUNNER_WORKSPACES.
 	IsRunnerWorkspace(org, name string) bool
-	// DetectBackend reads the root's backend at sha through the GitLab API.
 	DetectBackend(ctx context.Context, project, dir, sha string) (Detection, error)
-	// StartPipeline creates a runner pipeline and returns it as a pending run.
 	StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.Run, error)
-	// Locks keeps the merge request locks of runner workspaces.
 	Locks() LockStore
 }
 
-// Router is a tfc_api.ApiClient that sends runner run IDs to runner mode and
-// every other call to Terraform Cloud unchanged.
+// Router sends runner run IDs to runner mode and every other call to Terraform
+// Cloud.
 type Router struct {
 	tfc_api.ApiClient
 	runner   *Client
@@ -49,8 +41,7 @@ func (r *Router) GetRun(ctx context.Context, id string) (*tfe.Run, error) {
 	return r.ApiClient.GetRun(ctx, id)
 }
 
-// GetPlanOutput returns a runner run's tfr-summary.json instead of plan JSON.
-// A runner run's Plan.ID is its run ID.
+// GetPlanOutput returns a runner run's tfr-summary.json.
 func (r *Router) GetPlanOutput(id string) ([]byte, error) {
 	if IsRunID(id) {
 		return r.runner.GetSummary(context.Background(), id)
@@ -58,7 +49,7 @@ func (r *Router) GetPlanOutput(id string) ([]byte, error) {
 	return r.ApiClient.GetPlanOutput(id)
 }
 
-// GetCostEstimate has nothing for a runner run: there is no cost estimation.
+// GetCostEstimate has nothing for a runner run.
 func (r *Router) GetCostEstimate(ctx context.Context, id string) (*tfe.CostEstimate, error) {
 	if IsRunID(id) {
 		return nil, nil

@@ -99,8 +99,7 @@ func (p *RunStatusUpdater) postRunStatusComment(ctx context.Context, run *tfe.Ru
 	}
 }
 
-// postComment posts content, already wrapped in its header format, as a reply
-// in the run's thread, or as a comment when the run has no thread.
+// postComment posts already-formatted content in the run's thread.
 func (p *RunStatusUpdater) postComment(ctx context.Context, content, projectID string, mrIID int, discussionID string) error {
 	ctx, span := otel.Tracer("TFC").Start(ctx, "postComment")
 	defer span.End()

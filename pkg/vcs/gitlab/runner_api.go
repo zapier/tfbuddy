@@ -13,9 +13,7 @@ import (
 	"go.opentelemetry.io/otel"
 )
 
-// WebBaseURL is the GitLab web root. NewGitlabClient uses the client
-// library's default API URL, https://gitlab.com/api/v4/, so the web root is
-// gitlab.com; runner mode links commit statuses to pipelines under it.
+// WebBaseURL is the web root of NewGitlabClient's default API URL.
 const WebBaseURL = "https://gitlab.com"
 
 // RunnerAPI returns the GitLab access runner mode needs.
@@ -47,8 +45,8 @@ func (a *runnerAPI) ListDirectoryFiles(ctx context.Context, project, dir, ref st
 		for {
 			nodes, resp, err := a.client.Repositories.ListTree(project, opts, gogitlab.WithContext(ctx))
 			if err != nil {
-				// A 404 may also mean an unreadable project or commit, so
-				// it is an error, never an empty root.
+				// Fail closed: a 404 may also mean an unreadable project or
+				// commit.
 				if notFound(resp, err) {
 					return nil, backoff.Permanent(fmt.Errorf("%s not found at %s: %w", dir, ref, runner.ErrNotFound))
 				}
@@ -77,10 +75,8 @@ func (a *runnerAPI) GetFile(ctx context.Context, project, file, ref string) ([]b
 	}, createBackOffWithRetries(ctx))
 }
 
-// noRetryAfterServerError replaces the client library's own retry check,
-// which retries every 5xx. After a 5xx or a lost response GitLab may already
-// have created the pipeline, and a retry would start a second plan or apply.
-// Only 429 is retried: GitLab refused that request without acting on it.
+// noRetryAfterServerError retries only 429: after a 5xx GitLab may already
+// have created the pipeline.
 func noRetryAfterServerError(ctx context.Context, resp *http.Response, err error) (bool, error) {
 	if ctx.Err() != nil {
 		return false, ctx.Err()
@@ -88,8 +84,6 @@ func noRetryAfterServerError(ctx context.Context, resp *http.Response, err error
 	return err == nil && resp != nil && resp.StatusCode == http.StatusTooManyRequests, nil
 }
 
-// CreatePipeline is the one call here that is never retried after GitLab
-// may have acted on it (see noRetryAfterServerError).
 func (a *runnerAPI) CreatePipeline(ctx context.Context, project, ref string, vars []runner.Variable) (*runner.Pipeline, error) {
 	ctx, span := otel.Tracer("TFC").Start(ctx, "runner.CreatePipeline")
 	defer span.End()
@@ -119,8 +113,7 @@ func (a *runnerAPI) GetPipeline(ctx context.Context, projectID, pipelineID int) 
 	return backoff.RetryWithData(func() (*runner.Pipeline, error) {
 		p, resp, err := a.client.Pipelines.GetPipeline(projectID, pipelineID, gogitlab.WithContext(ctx))
 		if err != nil {
-			// Deleted, or no longer readable: either way it never comes
-			// back, so polling must stop.
+			// Gone for good, so polling must stop.
 			if notFound(resp, err) || (resp != nil && resp.StatusCode == http.StatusForbidden) {
 				return nil, backoff.Permanent(runner.ErrNotFound)
 			}

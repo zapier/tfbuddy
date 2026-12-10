@@ -16,12 +16,11 @@ import (
 // SummaryArtifactPath is the artifact the tfr:plan and tfr:apply jobs write.
 const SummaryArtifactPath = "tfr-summary.json"
 
-// MaxSummaryBytes caps the artifact TFBuddy reads. A summary only lists
-// addresses, so anything larger is not one.
+// MaxSummaryBytes caps the summary TFBuddy reads.
 const MaxSummaryBytes = 1 << 20
 
-// Summary is the tfr-summary.json artifact (contract section 2). It never
-// holds attribute values: those can be secret, so the job keeps them out.
+// Summary is the tfr-summary.json artifact. It never holds attribute values,
+// which can be secret.
 type Summary struct {
 	Workspace string            `json:"workspace"`
 	Action    string            `json:"action"`
@@ -57,9 +56,8 @@ var resourceActions = map[string]bool{
 	ResourceImport:  true,
 }
 
-// successStatuses are the statuses a summary may report for each action.
-// The job fails when Terraform fails, so a summary is only read from a job
-// that succeeded; anything else in it means the job and TFBuddy disagree.
+// A summary is only read from a job that succeeded, so any other status means
+// the job and TFBuddy disagree.
 var successStatuses = map[string][]string{
 	ActionPlan:  {"planned", "success"},
 	ActionApply: {"applied", "success"},
@@ -72,8 +70,7 @@ var shaPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 // ErrInvalidSummary wraps every reason a summary is refused.
 var ErrInvalidSummary = errors.New("unexpected " + SummaryArtifactPath)
 
-// Expectation is what TFBuddy asked the pipeline to do. A summary for any
-// other workspace, action or commit is refused.
+// Expectation is what TFBuddy asked the pipeline to run.
 type Expectation struct {
 	Workspace string
 	Action    string
@@ -84,10 +81,7 @@ func invalid(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalidSummary, fmt.Sprintf(format, args...))
 }
 
-// ParseSummary decodes and checks a summary. It fails closed: a missing or
-// unknown field, a value of the wrong type, a summary for another workspace,
-// action or commit, an unknown status or resource action, or counts that
-// disagree with the resource list are all errors.
+// ParseSummary decodes a summary and fails closed on anything unexpected.
 func ParseSummary(b []byte, want Expectation) (*Summary, error) {
 	if len(b) > MaxSummaryBytes {
 		return nil, invalid("it is %d bytes, more than the %d allowed", len(b), MaxSummaryBytes)
@@ -154,11 +148,8 @@ func ParseSummary(b []byte, want Expectation) (*Summary, error) {
 			return nil, invalid("resource %s has action %q, which is not one of create, update, delete, replace, import", r.Address, r.Action)
 		}
 	}
-	// The counts must be exactly what the list says, as Terraform counts
-	// them (a replacement is one add and one destroy), so the note never
-	// shows a reviewer other numbers than the run reports. A plan with
-	// changes must therefore list them, and a plan without changes lists
-	// nothing.
+	// Counts must match the list as Terraform counts it, so the note shows
+	// what the run reports.
 	if add, change, destroy, imp := s.listedCounts(); add != s.Add || change != s.Change || destroy != s.Destroy || imp != s.Import {
 		return nil, invalid("counts (%d to import, %d to add, %d to change, %d to destroy) disagree with the %d listed resource(s) (%d to import, %d to add, %d to change, %d to destroy)",
 			s.Import, s.Add, s.Change, s.Destroy, len(s.Resources), imp, add, change, destroy)
@@ -166,7 +157,6 @@ func ParseSummary(b []byte, want Expectation) (*Summary, error) {
 	return s, nil
 }
 
-// listedCounts counts the resource list the way Terraform counts a plan.
 func (s *Summary) listedCounts() (add, change, destroy, imp int) {
 	for _, r := range s.Resources {
 		switch r.Action {
@@ -186,15 +176,13 @@ func (s *Summary) listedCounts() (add, change, destroy, imp int) {
 	return add, change, destroy, imp
 }
 
-// HasChanges reports whether applying would change anything. Unlike a
-// Terraform Cloud plan, imports count: an import-only plan still has to be
-// applied before the merge request merges.
+// HasChanges reports whether applying would change anything. Unlike in a
+// Terraform Cloud plan, imports count.
 func (s *Summary) HasChanges() bool {
 	return s.Add+s.Change+s.Destroy+s.Import > 0
 }
 
-// TemplateData groups the resources the way the Terraform Cloud plan note
-// does, so a runner plan note looks the same.
+// TemplateData groups the resources like the Terraform Cloud plan note.
 func (s *Summary) TemplateData(url, linkText string) terraform_plan.PlanTemplateData {
 	data := terraform_plan.PlanTemplateData{
 		Changes:        map[string][]*terraform_plan.ResourceChange{},

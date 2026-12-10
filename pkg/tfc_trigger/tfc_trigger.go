@@ -1061,8 +1061,6 @@ func (t *TFCTrigger) triggerRunForWorkspace(ctx context.Context, cfgWS *TFCWorks
 		return nil
 	}
 
-	// Runner mode, when it is wired in, takes over the listed workspaces
-	// whose root declares backend "s3". See runner_mode.go.
 	if b, ok := t.runnerBackend(); ok {
 		runnerMode, err := t.runnerModeFor(ctx, b, cfgWS)
 		if err != nil {
@@ -1296,7 +1294,7 @@ func (t *TFCTrigger) publishRunToStream(ctx context.Context, run *tfe.Run, cfgWS
 
 	if run.ConfigurationVersion.Speculative || runner.IsRunID(run.ID) {
 		// TFC doesn't send Notification webhooks for speculative plans, so we need to poll for updates.
-		// A runner pipeline sends none at all, so its plans and applies are both polled.
+		// Runner pipelines send none, so their applies are polled too.
 		task := t.runstream.NewTFRunPollingTask(rmd, 1*time.Second)
 		err := task.Schedule(ctx)
 

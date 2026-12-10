@@ -88,9 +88,7 @@ func postMissingPlanComment(ctx context.Context, gl *gitlab.GitlabClient, projec
 }
 
 // tfbuddyStatuses keeps only the statuses TFBuddy publishes; everything else on
-// the commit is the project's own CI. That includes runner mode's TFR/
-// statuses: a merge request that only changes runner workspaces gets no TFC/
-// status at all.
+// the commit is the project's own CI.
 func tfbuddyStatuses(statuses []*gogitlab.CommitStatus) []*gogitlab.CommitStatus {
 	var out []*gogitlab.CommitStatus
 	for _, s := range statuses {

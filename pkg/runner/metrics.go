@@ -2,9 +2,8 @@ package runner
 
 import "github.com/prometheus/client_golang/prometheus"
 
-// Runner runs have their own metrics. They must never move
-// tfbuddy_tfc_runs_created or tfbuddy_tfc_runs_finished: the first scales
-// the TFC agents, and both feed the TFC run SLO.
+// Runner runs have their own metrics and must not move the Terraform Cloud run
+// metrics.
 var (
 	pipelinesCreated = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "tfbuddy_runner_pipelines_created",

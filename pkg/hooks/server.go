@@ -61,8 +61,6 @@ func StartServer(cfg config.Config) {
 	gl := gitlab.NewGitlabClient(cfg)
 	gh := github.NewGithubClient(cfg)
 	tfc := tfc_api.NewTFCClient()
-	// GitLab gets runner mode when it is enabled; everything else, and
-	// GitLab without it, gets the Terraform Cloud client unchanged.
 	gitlabTFC := gitlabAPIClient(cfg, tfc, gl, rs, js)
 
 	hooksGroup := e.Group("/hooks")
@@ -94,9 +92,6 @@ func StartServer(cfg config.Config) {
 	//
 	hooksGroup.POST("/tfc/run_task", tfc_hooks.RunTaskHandler)
 	// Run Notifications Handler
-	// The run polling consumer lives here too, so it needs runner mode's
-	// client to poll runner pipelines. Notifications only carry TFC run IDs,
-	// which it sends to Terraform Cloud.
 	notifHandler := tfc_hooks.NewNotificationHandler(gitlabTFC, rs)
 	hooksGroup.POST("/tfc/notification", notifHandler.Handler())
 
@@ -114,9 +109,7 @@ func StartServer(cfg config.Config) {
 
 }
 
-// gitlabAPIClient returns the Terraform Cloud client for the GitLab side, a
-// runner.Router in front of it when runner mode is enabled. When it is not,
-// it returns tfc itself, so nothing about TFBuddy changes.
+// gitlabAPIClient returns tfc itself unless runner mode is enabled.
 func gitlabAPIClient(cfg config.Config, tfc tfc_api.ApiClient, gl *gitlab.GitlabClient, rs runstream.StreamClient, js nats.JetStreamContext) tfc_api.ApiClient {
 	settings := runner.NewSettings(cfg)
 	if !settings.Enabled {

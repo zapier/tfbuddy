@@ -14,10 +14,8 @@ import (
 	"github.com/zapier/tfbuddy/pkg/vcs"
 )
 
-// runnerBackend returns runner mode when it is wired in. The server only
-// wires it in when TFBUDDY_RUNNER_ENABLED is true, and only for GitLab, by
-// handing the trigger a runner.Router as its Terraform Cloud client. Without
-// it this returns false and every workspace takes the Terraform Cloud path.
+// runnerBackend reports whether the server wired runner mode in; it never does
+// for GitHub.
 func (t *TFCTrigger) runnerBackend() (runner.Backend, bool) {
 	if t.GetVcsProvider() != "gitlab" {
 		return nil, false
@@ -26,14 +24,8 @@ func (t *TFCTrigger) runnerBackend() (runner.Backend, bool) {
 	return b, ok
 }
 
-// runnerModeFor reports whether ws runs in runner mode. Only a workspace on
-// the runner list is checked, and only its root's terraform block at the
-// trigger's commit decides: `backend "s3"` means runner mode, anything else
-// means Terraform Cloud as before.
-//
-// When a listed workspace's backend cannot be read the error is returned and
-// the workspace is not run at all: running it in Terraform Cloud after its
-// state moved to S3 would plan, or apply, against the old state.
+// A listed root whose backend can't be read is not run at all: Terraform Cloud
+// would use the old state.
 func (t *TFCTrigger) runnerModeFor(ctx context.Context, b runner.Backend, ws *TFCWorkspace) (bool, error) {
 	if !b.IsRunnerWorkspace(ws.Organization, ws.Name) {
 		return false, nil
@@ -47,10 +39,8 @@ func (t *TFCTrigger) runnerModeFor(ctx context.Context, b runner.Backend, ws *TF
 	return d.Runner(), nil
 }
 
-// runnerDispatchError marks a dispatch error for which runner mode already
-// posted a TFR/<action>/<workspace> status, so dispatchWorkspaces does not
-// add a TFC/<action>/<workspace> status for a workspace Terraform Cloud
-// never saw.
+// runnerDispatchError marks an error that already has a TFR/ status, so no
+// TFC/ status is added.
 type runnerDispatchError struct {
 	err error
 }
@@ -58,9 +48,6 @@ type runnerDispatchError struct {
 func (e *runnerDispatchError) Error() string { return e.err.Error() }
 func (e *runnerDispatchError) Unwrap() error { return e.err }
 
-// triggerRunnerRunForWorkspace is triggerRunForWorkspace for a runner
-// workspace: the same lock, discussion and run metadata steps, with a GitLab
-// CI pipeline instead of a Terraform Cloud run.
 func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.Backend, cfgWS *TFCWorkspace, mr vcs.DetailedMR) error {
 	ctx, span := otel.Tracer("TFC").Start(ctx, "triggerRunnerRunForWorkspace")
 	defer span.End()
@@ -74,8 +61,7 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 	default:
 		return fmt.Errorf("run action was not apply or plan. %w", utils.ErrPermanent)
 	}
-	// The CI job always runs the whole root with the repository's own
-	// Terraform version, so these flags would be silently ignored.
+	// The CI job would silently ignore these.
 	if t.cfg.Target != "" || t.cfg.TFVersion != "" {
 		err := fmt.Errorf("`-t` and `-v` are not supported for runner workspace %s. %w", cfgWS.Name, utils.ErrPermanent)
 		t.postRunnerWorkspaceStatus(ctx, cfgWS, vcs.CommitStateFailed, err.Error())
@@ -134,8 +120,6 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 	return nil
 }
 
-// postRunnerWorkspaceStatus posts a TFR/<action>/<workspace> status, the
-// runner counterpart of postWorkspaceStatus.
 func (t *TFCTrigger) postRunnerWorkspaceStatus(ctx context.Context, ws *TFCWorkspace, state vcs.CommitState, description string) {
 	action := t.GetAction()
 	if action != PlanAction && action != ApplyAction {
@@ -158,14 +142,10 @@ func (t *TFCTrigger) postRunnerWorkspaceStatus(ctx context.Context, ws *TFCWorks
 	}
 }
 
-// acquireRunnerLock takes the runner lock on ws for this merge request, as
-// the tfbuddylock-<iid> tag does for a Terraform Cloud workspace. A lock held
-// by a merge request that has merged or closed is stale and is released
-// first. Anything it cannot read or decide refuses the apply.
+// A lock held by a merged or closed MR is stale. Anything unreadable refuses
+// the apply.
 func (t *TFCTrigger) acquireRunnerLock(ctx context.Context, locks runner.LockStore, ws *TFCWorkspace) error {
 	me := runner.MRHolder(t.GetProjectNameWithNamespace(), t.GetMergeRequestIID())
-	// A few rounds: one may clear a stale lock, the next takes the workspace,
-	// and losing a race to another writer costs one more read.
 	for attempt := 0; attempt < 3; attempt++ {
 		held, revision, err := locks.Get(ws.Organization, ws.Name)
 		if err != nil {
@@ -208,8 +188,6 @@ func (t *TFCTrigger) acquireRunnerLock(ctx context.Context, locks runner.LockSto
 	return fmt.Errorf("could not take the runner lock on %s: it kept changing. Retry the apply. %w", ws.Name, utils.ErrPermanent)
 }
 
-// releaseRunnerLock releases the runner lock on ws if this merge request
-// holds it, for cleanup on merge or close. It reports whether it did.
 func (t *TFCTrigger) releaseRunnerLock(locks runner.LockStore, ws *TFCWorkspace, mrIID int) (bool, error) {
 	held, revision, err := locks.Get(ws.Organization, ws.Name)
 	if err != nil {
@@ -224,9 +202,7 @@ func (t *TFCTrigger) releaseRunnerLock(locks runner.LockStore, ws *TFCWorkspace,
 	return true, nil
 }
 
-// unlockRunnerWorkspace is `tfc unlock` for a runner workspace. Like the
-// Terraform Cloud unlock, which removes every tfbuddylock tag, it releases
-// the lock whoever holds it.
+// Like the Terraform Cloud unlock, this releases the lock whoever holds it.
 func (t *TFCTrigger) unlockRunnerWorkspace(ctx context.Context, locks runner.LockStore, ws *TFCWorkspace, mr vcs.DetailedMR) error {
 	held, revision, err := locks.Get(ws.Organization, ws.Name)
 	if err != nil {
@@ -245,20 +221,15 @@ func (t *TFCTrigger) unlockRunnerWorkspace(ctx context.Context, locks runner.Loc
 	return nil
 }
 
-// cleanupRunnerWorkspace handles a runner workspace on merge or close. It
-// returns released when this merge request held the runner lock and it was
-// released, and done when the Terraform Cloud cleanup must be skipped
-// because the root is (or, when it can't be read, was) in runner mode and has
-// no Terraform Cloud lock to release.
+// done means the Terraform Cloud cleanup is skipped.
 func (t *TFCTrigger) cleanupRunnerWorkspace(ctx context.Context, b runner.Backend, ws *TFCWorkspace, mrIID int) (released, done bool, err error) {
 	if !b.IsRunnerWorkspace(ws.Organization, ws.Name) {
 		return false, false, nil
 	}
 	released, err = t.releaseRunnerLock(b.Locks(), ws, mrIID)
 	if err != nil {
-		// A root that is back on (or never left) Terraform Cloud still needs
-		// its Terraform Cloud lock released, even when the runner locks
-		// can't be read.
+		// The root is on Terraform Cloud, so its Terraform Cloud lock still
+		// needs releasing.
 		if runnerMode, derr := t.runnerModeFor(ctx, b, ws); derr == nil && !runnerMode {
 			log.Warn().Err(err).Str("ws", ws.Name).Msg("could not check the runner lock; the root is not in runner mode, so cleaning up in Terraform Cloud")
 			return false, false, nil
@@ -266,9 +237,8 @@ func (t *TFCTrigger) cleanupRunnerWorkspace(ctx context.Context, b runner.Backen
 		return false, true, fmt.Errorf("could not release the runner lock on %s. %w", ws.Name, err)
 	}
 	if released {
-		// The merge request may have moved the root back to Terraform Cloud
-		// after a runner apply, and applied there too: then it also holds a
-		// Terraform Cloud lock to release.
+		// The MR may have moved the root back to Terraform Cloud and applied
+		// there too.
 		if runnerMode, derr := t.runnerModeFor(ctx, b, ws); derr == nil && !runnerMode {
 			return true, false, nil
 		}
@@ -276,15 +246,12 @@ func (t *TFCTrigger) cleanupRunnerWorkspace(ctx context.Context, b runner.Backen
 	}
 	runnerMode, err := t.runnerModeFor(ctx, b, ws)
 	if err != nil {
-		// Fall back to the Terraform Cloud cleanup, as before runner mode.
 		log.Warn().Err(err).Str("ws", ws.Name).Msg("could not detect the backend during cleanup")
 		return false, false, nil
 	}
 	return false, runnerMode, nil
 }
 
-// isRunnerDispatchError reports whether runner mode already posted a status
-// for a dispatch error.
 func isRunnerDispatchError(err error) bool {
 	var rde *runnerDispatchError
 	return errors.As(err, &rde)

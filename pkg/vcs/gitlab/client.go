@@ -884,8 +884,7 @@ func (g *GitlabClient) GetCommitJobStatuses(ctx context.Context, project, commit
 	return g.commitJobStatuses(ctx, project, commitSHA, false)
 }
 
-// GetAllCommitJobStatuses is GetCommitJobStatuses with superseded statuses
-// too (GitLab's all=true).
+// GetAllCommitJobStatuses also returns superseded statuses (all=true).
 func (g *GitlabClient) GetAllCommitJobStatuses(ctx context.Context, project, commitSHA string) ([]vcs.CommitJobStatus, error) {
 	_, span := otel.Tracer("TFC").Start(ctx, "GetAllCommitJobStatuses")
 	defer span.End()

@@ -12,15 +12,13 @@ import (
 	"github.com/zapier/tfbuddy/pkg/runstream"
 )
 
-// maxTerraformFiles and maxTerraformFileBytes bound what detection reads from
-// one root. A root past either limit is refused rather than half-read.
+// A root past either limit is refused rather than half-read.
 const (
 	maxTerraformFiles     = 200
 	maxTerraformFileBytes = 1 << 20
 )
 
-// MetadataReader reads the run metadata the trigger stored for a run. The
-// run stream implements it.
+// MetadataReader reads the metadata stored for a run.
 type MetadataReader interface {
 	GetRunMeta(runID string) (runstream.RunMetadata, error)
 }
@@ -33,14 +31,12 @@ type Client struct {
 	now      func() time.Time
 }
 
-// NewClient returns a Client. meta is read by GetRun, which only has the run
-// ID, to learn the workspace, action and commit the run is for.
+// NewClient returns a Client.
 func NewClient(api GitLabAPI, meta MetadataReader, settings Settings) *Client {
 	return &Client{api: api, meta: meta, settings: settings, now: time.Now}
 }
 
-// DetectBackend reads the Terraform files directly in dir at sha and reports
-// the root's backend.
+// DetectBackend reports the backend of the root in dir at sha.
 func (c *Client) DetectBackend(ctx context.Context, project, dir, sha string) (Detection, error) {
 	names, err := c.api.ListDirectoryFiles(ctx, project, dir, sha)
 	if err != nil {
@@ -64,8 +60,8 @@ func (c *Client) DetectBackend(ctx context.Context, project, dir, sha string) (D
 		files[name] = b
 	}
 	if len(files) == 0 {
-		// Nothing to plan here; Terraform Cloud would be no better, and a
-		// root that lost its files must not quietly fall back to it.
+		// Fail closed: a root without Terraform files never falls back to
+		// Terraform Cloud.
 		return Detection{}, fmt.Errorf("%s has no Terraform files at %s", dir, shortSHA(sha))
 	}
 	return DetectBackend(files)
@@ -84,8 +80,7 @@ func (c *Client) StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.R
 		return nil, fmt.Errorf("GitLab returned a pipeline without an ID")
 	}
 	if p.SHA != "" && p.SHA != req.SHA {
-		// The branch moved between the merge request event and the pipeline.
-		// The job runs TFR_SHA, and TFBuddy only accepts a summary for it.
+		// The branch moved after the event; the job only runs TFR_SHA.
 		log.Warn().Str("project", req.Project).Int("pipeline", p.ID).
 			Str("pipelineSHA", p.SHA).Str("sha", req.SHA).
 			Msg("runner pipeline was created on a newer commit than the one it runs")
@@ -96,9 +91,8 @@ func (c *Client) StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.R
 	return run, nil
 }
 
-// baseRun is the Terraform Cloud shaped run every consumer of run events
-// reads. Plan.ID and Apply.ID are the run ID, so GetPlanOutput reaches this
-// package too, and LogReadURL is the pipeline's web page.
+// Plan.ID and Apply.ID are the run ID, so GetPlanOutput also reaches this
+// package.
 func baseRun(runID, org, workspace, action, webURL string) *tfe.Run {
 	return &tfe.Run{
 		ID:        runID,
@@ -115,21 +109,14 @@ func baseRun(runID, org, workspace, action, webURL string) *tfe.Run {
 	}
 }
 
-// GetRun reads a runner pipeline and reports it in Terraform Cloud's run
-// status vocabulary, so the polling, run event, comment and commit status
-// code needs no second set of states.
-//
-// Every way a finished pipeline can fall short of a summary TFBuddy accepts
-// (a failed or missing job, a missing artifact, a summary for something
-// else) is reported as errored, with the reason in Run.Message. An error
-// return means GitLab could not be read; the poller tries again later.
+// GetRun reports a runner pipeline as a Terraform Cloud run. An error means
+// GitLab could not be read.
 func (c *Client) GetRun(ctx context.Context, runID string) (*tfe.Run, error) {
 	run, _, err := c.read(ctx, runID)
 	return run, err
 }
 
-// GetSummary returns the summary artifact of a run that succeeded, after the
-// same checks as GetRun.
+// GetSummary returns the summary of a run that succeeded.
 func (c *Client) GetSummary(ctx context.Context, runID string) ([]byte, error) {
 	run, raw, err := c.read(ctx, runID)
 	if err != nil {
@@ -156,8 +143,7 @@ func (c *Client) read(ctx context.Context, runID string) (*tfe.Run, []byte, erro
 	}
 	p, err := c.api.GetPipeline(ctx, projectID, pipelineID)
 	if errors.Is(err, ErrNotFound) {
-		// Polling a pipeline that was deleted, or that TFBuddy lost access
-		// to, would never end, and the timeout below needs a pipeline.
+		// A deleted or unreadable pipeline would otherwise be polled forever.
 		run := baseRun(runID, rmd.GetOrganization(), rmd.GetWorkspace(), action, "")
 		return errored(run, fmt.Sprintf("TFBuddy can no longer read pipeline %d: it was deleted, or TFBuddy lost access to it.", pipelineID)), nil, nil
 	}
@@ -168,10 +154,8 @@ func (c *Client) read(ctx context.Context, runID string) (*tfe.Run, []byte, erro
 	elapsed := c.now().Sub(p.CreatedAt)
 	timedOut := !p.CreatedAt.IsZero() && elapsed > c.settings.PipelineTimeout
 
-	// The job decides, not the pipeline's own status. When a commit has no
-	// merge request pipeline, TFBuddy's commit statuses can land on the
-	// runner pipeline itself, and a pending or failed status there holds or
-	// fails the pipeline whatever its job did.
+	// The job decides, not the pipeline: TFBuddy's own statuses can land on
+	// the runner pipeline and hold or fail it.
 	job, err := c.job(ctx, projectID, pipelineID, action)
 	if err != nil {
 		if timedOut {
@@ -184,10 +168,8 @@ func (c *Client) read(ctx context.Context, runID string) (*tfe.Run, []byte, erro
 	timeoutMsg := fmt.Sprintf("The pipeline did not finish within %s. TFBuddy did not cancel it: check it before you run `tfc %s` again.",
 		c.settings.PipelineTimeout, action)
 
-	// A result that came after the timeout does not count. Once TFBuddy has
-	// reported a timeout, a later read must say the same: a run that turned
-	// into a success would make the timeout event look stale, and with
-	// polling already stopped nothing would report the run at all.
+	// A result after the timeout still reports the timeout, so later reads
+	// never contradict it.
 	finishedAt := p.FinishedAt
 	if job != nil {
 		finishedAt = job.FinishedAt
@@ -207,7 +189,6 @@ func (c *Client) read(ctx context.Context, runID string) (*tfe.Run, []byte, erro
 		case !waitingStatuses[p.Status] && p.Status != "running":
 			return errored(run, fmt.Sprintf("The pipeline has status %q, which TFBuddy does not know.", p.Status)), nil, nil
 		}
-		// GitLab has not created the job yet.
 		run.Status = tfe.RunPending
 	} else {
 		switch {
@@ -239,7 +220,6 @@ func (c *Client) read(ctx context.Context, runID string) (*tfe.Run, []byte, erro
 			}
 		case waitingStatuses[job.Status]:
 			if pipelineDone {
-				// A manual job, for example, that the pipeline finished without.
 				return errored(run, fmt.Sprintf("The %s job has status %q, and the pipeline finished (%s) without running it.", name, job.Status, p.Status)), nil, nil
 			}
 			run.Status = tfe.RunPending
@@ -253,10 +233,8 @@ func (c *Client) read(ctx context.Context, runID string) (*tfe.Run, []byte, erro
 	return run, nil, nil
 }
 
-// finishedStatuses are the GitLab pipeline statuses that do not change again.
 var finishedStatuses = map[string]bool{"success": true, "failed": true, "canceled": true, "skipped": true}
 
-// waitingStatuses are the GitLab pipeline and job statuses before running.
 var waitingStatuses = map[string]bool{
 	"created": true, "waiting_for_resource": true, "preparing": true, "pending": true, "scheduled": true, "manual": true,
 }
@@ -285,9 +263,8 @@ func fillCounts(run *tfe.Run, sum *Summary) {
 	run.Plan.ResourceImports = sum.Import
 }
 
-// fetchSummary returns the summary of the run's job, which succeeded. A
-// non-empty reason means there is no summary TFBuddy accepts; an error means
-// GitLab could not be read.
+// A non-empty reason means no acceptable summary; an error means GitLab could
+// not be read.
 func (c *Client) fetchSummary(ctx context.Context, projectID int, job *Job, rmd runstream.RunMetadata) (raw []byte, sum *Summary, reason string, err error) {
 	name := JobName(rmd.GetAction())
 	raw, err = c.api.GetJobArtifact(ctx, projectID, job.ID, SummaryArtifactPath, MaxSummaryBytes+1)
@@ -304,7 +281,6 @@ func (c *Client) fetchSummary(ctx context.Context, projectID int, job *Job, rmd 
 	return raw, sum, "", nil
 }
 
-// job returns the latest job of the pipeline that runs action, or nil.
 func (c *Client) job(ctx context.Context, projectID, pipelineID int, action string) (*Job, error) {
 	jobs, err := c.api.ListPipelineJobs(ctx, projectID, pipelineID)
 	if err != nil {

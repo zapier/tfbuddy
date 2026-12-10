@@ -26,8 +26,6 @@ func Test_tfbuddyStatusesIgnoresProjectCI(t *testing.T) {
 	}
 }
 
-// A merge request that only changes runner workspaces gets TFR/ statuses and
-// no TFC/ one; the job must still see that TFBuddy planned it.
 func Test_tfbuddyStatusesCountsRunnerStatuses(t *testing.T) {
 	got := tfbuddyStatuses([]*gogitlab.CommitStatus{
 		{Name: "lint", Status: "success"},

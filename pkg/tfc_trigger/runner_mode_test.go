@@ -27,9 +27,6 @@ const (
 	runnerRunID = "tfr-123-456"
 )
 
-// fakeRunner is a tfc_api.ApiClient that also offers runner mode, the way
-// runner.Router does. Calls that reach Terraform Cloud go to the gomock
-// client, so an unexpected one fails the test.
 type fakeRunner struct {
 	*mocks.MockApiClient
 	listed    bool
@@ -74,8 +71,6 @@ func (f *fakeRunner) Locks() runner.LockStore { return f.locks }
 
 var _ runner.Backend = (*fakeRunner)(nil)
 
-// memLocks is an in-memory runner.LockStore with revisions. When err is set
-// every call fails with it, like an unavailable RUNNER_LOCKS bucket.
 type memLocks struct {
 	mu    sync.Mutex
 	locks map[string]runner.Lock
@@ -141,8 +136,6 @@ type runnerTest struct {
 	mu       sync.Mutex
 }
 
-// newRunnerTest sets up one runner workspace changed by the MR. Expectations
-// added before init take precedence over the suite's defaults.
 func newRunnerTest(t *testing.T) *runnerTest {
 	ws := &tfc_trigger.ProjectConfig{
 		Workspaces: []*tfc_trigger.TFCWorkspace{{
@@ -177,7 +170,6 @@ func newRunnerTest(t *testing.T) *runnerTest {
 	return rt
 }
 
-// noTFC fails the test if the workspace is looked up in Terraform Cloud.
 func (rt *runnerTest) noTFC() {
 	rt.suite.MockApiClient.EXPECT().GetWorkspaceByName(gomock.Any(), gomock.Any(), gomock.Any()).
 		DoAndReturn(func(context.Context, string, string) (*tfe.Workspace, error) {
@@ -384,7 +376,6 @@ func TestRunnerMode_TargetAndVersionRefused(t *testing.T) {
 	assert.Empty(t, rt.fake.started)
 }
 
-// expectTFCPlan stubs the Terraform Cloud plan path of TestTFCEvents_SingleWorkspacePlan.
 func expectTFCPlan(rt *runnerTest) {
 	rt.suite.MockGitClient.EXPECT().CreateMergeRequestDiscussion(gomock.Any(), 101, "zapier/tfbuddy",
 		"Starting TFC plan for Workspace: `zapier-test/service-tfbuddy`.\n<!-- tfbuddy:ws=service-tfbuddy:action=plan -->").
@@ -493,8 +484,6 @@ func TestRunnerMode_CleanupReleasesThisMRsLock(t *testing.T) {
 }
 
 func TestRunnerMode_CleanupReleasesBothLocksAfterMovingBackToTFC(t *testing.T) {
-	// The MR applied the root in runner mode, then moved it back to a
-	// remote backend and applied in Terraform Cloud too.
 	rt := newRunnerTest(t)
 	rt.fake.detection = runner.Detection{Backend: "remote", File: "terraform.tf"}
 	_, _ = rt.fake.locks.Create("zapier-test", "service-tfbuddy", runner.Lock{
@@ -576,8 +565,6 @@ func TestRunnerMode_CleanupOfS3RootWithLocksDownReportsError(t *testing.T) {
 }
 
 func TestRunnerMode_PlainTFCClientIsUnchanged(t *testing.T) {
-	// Without runner mode the trigger gets the plain Terraform Cloud client,
-	// which is no runner.Backend, so nothing in runner mode runs.
 	rt := newRunnerTest(t)
 	expectTFCPlan(rt)
 	rt.suite.InitTestSuite()

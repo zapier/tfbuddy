@@ -285,11 +285,8 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 	}
 
 	if w.cfg.RunnerEnabled {
-		// A runner pipeline is TFBuddy's own Terraform run, not the
-		// project's CI. Without a merge request pipeline it would be the
-		// newest pipeline for the commit and hide a failed push pipeline.
-		// Every status is read, not only the latest per name, so each runner
-		// pipeline of the commit is found, not just the newest.
+		// A runner pipeline is TFBuddy's own run, not CI. All statuses are
+		// read so every runner pipeline of the commit is found.
 		all, err := w.gl.GetAllCommitJobStatuses(ctx, proj, commitSHA)
 		if err != nil {
 			w.postErrorToMergeRequest(ctx, event, fmt.Errorf("could not get commit statuses from GitlabAPI: %v", err))
@@ -320,8 +317,8 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 		if vcs.IsTFBuddyCommitStatus(status) || status.GetAllowFailure() {
 			continue
 		}
-		// Runner statuses are TFBuddy's own too: a pending TFR/apply/<ws>
-		// must not block the apply meant to clear it.
+		// A pending TFR/apply status must not block the apply meant to clear
+		// it.
 		if w.cfg.RunnerEnabled && vcs.IsRunnerCommitStatus(status) {
 			continue
 		}
@@ -351,9 +348,8 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 	return false
 }
 
-// withoutRunnerPipelines drops the pipelines that run a runner job
-// (tfr:plan or tfr:apply). Other pipelines created through the API stay:
-// they may be the project's real CI.
+// withoutRunnerPipelines drops pipelines that run a tfr job; other API-created
+// pipelines may be real CI.
 func withoutRunnerPipelines(pipelines []vcs.ProjectPipeline, statuses []vcs.CommitJobStatus) []vcs.ProjectPipeline {
 	runnerPipelines := map[int]bool{}
 	for _, s := range statuses {

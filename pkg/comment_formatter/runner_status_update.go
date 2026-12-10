@@ -18,9 +18,8 @@ const MR_RUNNER_COMMENT_FORMAT = `
 %s
 `
 
-// MR_RUNNER_DETAILS_FORMAT is the top note of a runner run's thread. It keeps
-// the Status and Run URL labels of MR_RUN_DETAILS_FORMAT, which
-// GetOldRunUrls reads to list a workspace's earlier runs.
+// MR_RUNNER_DETAILS_FORMAT keeps the Status and Run URL labels that
+// GetOldRunUrls reads.
 const MR_RUNNER_DETAILS_FORMAT = `
 ### Terraform runner (GitLab CI)
 **Workspace**: ` + "`%s`" + `<br>
@@ -29,14 +28,9 @@ const MR_RUNNER_DETAILS_FORMAT = `
 **Run URL**: [%s](%s) <br>
 `
 
-// RunnerOutputLinkText is the text of the link to the pipeline at the end of
-// a runner plan note.
+// RunnerOutputLinkText links the plan note to the pipeline.
 const RunnerOutputLinkText = "GitLab CI pipeline"
 
-// formatRunnerRunStatusCommentBody is FormatRunStatusCommentBody for a runner
-// run. The plan note has the same counts and resource lists as a Terraform
-// Cloud one, read from the tfr-summary.json artifact instead of plan JSON.
-// There is no cost estimate, policy check or targeted run in runner mode.
 func formatRunnerRunStatusCommentBody(tfc tfc_api.ApiClient, run *tfe.Run, rmd runstream.RunMetadata) (main, toplevel string, resolve bool) {
 	wsName := run.Workspace.Name
 	url := ""
@@ -51,10 +45,9 @@ func formatRunnerRunStatusCommentBody(tfc tfc_api.ApiClient, run *tfe.Run, rmd r
 	case tfe.RunPending:
 		extraInfo = "Waiting for the GitLab CI pipeline to start."
 	case tfe.RunPlanning, tfe.RunApplying:
-		// no extra info
 	case tfe.RunPlannedAndFinished:
 		extraInfo += runnerPlanSummary(tfc, run, rmd, url)
-		// Imports count as changes here: an import-only plan must be applied.
+		// Imports count as changes: an import-only plan must be applied.
 		if run.HasChanges {
 			extraInfo += getProperApplyText(rmd, wsName)
 		} else {
@@ -83,10 +76,8 @@ func formatRunnerRunStatusCommentBody(tfc tfc_api.ApiClient, run *tfe.Run, rmd r
 	return extraInfo, topLevelNoteBody, resolveDiscussion
 }
 
-// runnerPlanSummary renders the plan's resource lists from the summary
-// artifact. GetRun accepted that artifact moments ago; if it cannot be read
-// again the note falls back to the counts and says so, and the commit status
-// (set from the run, not from this note) still asks for an apply.
+// If the summary can't be read again, the note falls back to the counts; the
+// commit status still asks for an apply.
 func runnerPlanSummary(tfc tfc_api.ApiClient, run *tfe.Run, rmd runstream.RunMetadata, url string) string {
 	b, err := tfc.GetPlanOutput(run.Plan.ID)
 	var sum *runner.Summary

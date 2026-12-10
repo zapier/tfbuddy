@@ -28,9 +28,7 @@ type GitClient interface {
 	SetWorkspaceStatus(ctx context.Context, status WorkspaceStatus) error
 	GetPipelinesForCommit(ctx context.Context, projectWithNS string, commitSHA string) ([]ProjectPipeline, error)
 	GetCommitJobStatuses(ctx context.Context, projectWithNS string, commitSHA string) ([]CommitJobStatus, error)
-	// GetAllCommitJobStatuses returns every status of the commit, including
-	// the ones a newer status of the same name superseded. GetCommitJobStatuses
-	// returns only the latest status per name.
+	// GetAllCommitJobStatuses also returns superseded statuses.
 	GetAllCommitJobStatuses(ctx context.Context, projectWithNS string, commitSHA string) ([]CommitJobStatus, error)
 	GetProjectSettings(ctx context.Context, projectWithNS string) (ProjectSettings, error)
 	// GetOldRunUrls lists the earlier runs of a workspace and action for the

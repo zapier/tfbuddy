@@ -14,10 +14,7 @@ import (
 // LockBucket is the NATS KV bucket that holds runner workspace locks.
 const LockBucket = "RUNNER_LOCKS"
 
-// Lock records who holds a runner workspace. A merge request that applies a
-// workspace holds it until the merge request merges or closes, or until
-// `tfc unlock` releases it, exactly like a tfbuddylock-<iid> tag on a
-// Terraform Cloud workspace.
+// Lock records which merge request holds a runner workspace.
 type Lock struct {
 	// Holder is "mr:<project>!<iid>" for a merge request.
 	Holder          string    `json:"holder"`
@@ -37,18 +34,14 @@ func (l Lock) IsMergeRequest() bool {
 	return strings.HasPrefix(l.Holder, "mr:") && l.Project != "" && l.MergeRequestIID > 0
 }
 
-// LockStore keeps runner workspace locks. Create is atomic, and Delete with a
-// revision only deletes the lock that revision read, so two merge requests
-// can never both hold a workspace (tag locks in Terraform Cloud can only
-// detect that after the fact).
+// LockStore keeps runner workspace locks. Create is atomic, and Delete only
+// removes the revision it read.
 type LockStore interface {
-	// Get returns the lock on a workspace and its revision, or nil when the
-	// workspace is free.
+	// Get returns nil when the workspace is free.
 	Get(org, workspace string) (*Lock, uint64, error)
-	// Create takes a free workspace. It returns false when someone holds it.
+	// Create returns false when someone holds the workspace.
 	Create(org, workspace string, lock Lock) (bool, error)
-	// Delete releases the lock read at revision. It fails if the lock
-	// changed since.
+	// Delete fails if the lock changed since revision.
 	Delete(org, workspace string, revision uint64) error
 }
 
@@ -65,9 +58,7 @@ type natsLockStore struct {
 	kv nats.KeyValue
 }
 
-// NewNATSLockStore binds the RUNNER_LOCKS bucket, creating it if needed. It
-// is only called when runner mode is on, so TFBuddy without runner mode
-// creates no new NATS objects. Locks have no TTL: they live until released.
+// NewNATSLockStore binds the RUNNER_LOCKS bucket, creating it if needed.
 func NewNATSLockStore(js nats.JetStreamContext) (LockStore, error) {
 	kv, err := js.KeyValue(LockBucket)
 	if errors.Is(err, nats.ErrBucketNotFound) {
@@ -131,9 +122,8 @@ func (s *natsLockStore) Delete(org, workspace string, revision uint64) error {
 	return s.kv.Delete(key, nats.LastRevision(revision))
 }
 
-// UnavailableLockStore fails every call with err. TFBuddy uses it when the
-// lock bucket cannot be set up, so runner plans still work and runner
-// applies are refused rather than run unlocked.
+// UnavailableLockStore fails every call, so applies are refused rather than
+// run unlocked.
 type UnavailableLockStore struct {
 	Err error
 }

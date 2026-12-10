@@ -12,8 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// testJetStream starts an in-process NATS server with JetStream, so the lock
-// store is tested against the real KV semantics it relies on.
 func testJetStream(t *testing.T) nats.JetStreamContext {
 	t.Helper()
 	opts := natstest.DefaultTestOptions
@@ -78,7 +76,6 @@ func TestNATSLockStore(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, created, "a released workspace can be taken again")
 
-	// The bucket survives a restart of TFBuddy: binding it again finds the lock.
 	again, err := NewNATSLockStore(js)
 	require.NoError(t, err)
 	held, _, err = again.Get("zapier", exampleWS)
@@ -86,7 +83,6 @@ func TestNATSLockStore(t *testing.T) {
 	require.NotNil(t, held)
 	assert.Equal(t, 2, held.MergeRequestIID)
 
-	// Locks on other workspaces are independent.
 	held, _, err = store.Get("zapier", "services-example-production-us-east-1")
 	require.NoError(t, err)
 	assert.Nil(t, held)

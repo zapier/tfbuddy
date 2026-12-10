@@ -76,13 +76,10 @@ func PresentPlanChangesAsMarkdown(b []byte, tfcUrl string) string {
 	return RenderPlanTemplate(tplData)
 }
 
-// TFCOutputLinkText is the text of the link to a Terraform Cloud run at the
-// end of a plan note.
+// TFCOutputLinkText is the link text for a Terraform Cloud run.
 const TFCOutputLinkText = "Terraform Cloud Output"
 
-// RenderPlanTemplate renders the plan note body (the counts and resource
-// lists) for data. Runner mode builds data from its summary artifact rather
-// than from plan JSON, so both kinds of run share one note format.
+// RenderPlanTemplate renders the plan note body for data.
 func RenderPlanTemplate(data PlanTemplateData) string {
 	t := template.Must(template.New("plan").Parse(string(planTemplate)))
 
@@ -160,8 +157,7 @@ type PlanTemplateData struct {
 	ReplacementCount int
 	Replacements     map[string][]*ResourceChange
 	TfcUrl           string
-	// OutputLinkText is the text of the TfcUrl link, TFCOutputLinkText for a
-	// Terraform Cloud run.
+	// OutputLinkText is the text of the TfcUrl link.
 	OutputLinkText string
 }
 

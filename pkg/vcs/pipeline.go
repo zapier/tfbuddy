@@ -16,9 +16,7 @@ const (
 	// CommitStatusPrefix prefixes every commit status TFBuddy publishes, which is
 	// how TFBuddy's own statuses are told apart from a project's CI jobs.
 	CommitStatusPrefix = "TFC/"
-	// RunnerCommitStatusPrefix prefixes the commit statuses of runner mode
-	// runs (TFBUDDY_RUNNER_ENABLED), which run in a GitLab CI pipeline rather
-	// than in Terraform Cloud.
+	// RunnerCommitStatusPrefix prefixes runner mode's commit statuses.
 	RunnerCommitStatusPrefix = "TFR/"
 )
 
@@ -55,8 +53,7 @@ func IsTFBuddyCommitStatus(s CommitJobStatus) bool {
 	return strings.HasPrefix(s.GetName(), CommitStatusPrefix)
 }
 
-// IsRunnerCommitStatus reports whether a commit status was published by
-// TFBuddy for a runner mode run.
+// IsRunnerCommitStatus reports whether TFBuddy posted s for a runner run.
 func IsRunnerCommitStatus(s CommitJobStatus) bool {
 	return strings.HasPrefix(s.GetName(), RunnerCommitStatusPrefix)
 }

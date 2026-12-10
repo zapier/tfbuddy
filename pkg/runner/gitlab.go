@@ -22,29 +22,26 @@ func JobName(action string) string {
 	return "tfr:" + action
 }
 
-// ErrNotFound is returned by GitLabAPI when the object does not exist, or,
-// for a pipeline, when TFBuddy can no longer read it.
+// ErrNotFound means the object doesn't exist or can no longer be read.
 var ErrNotFound = errors.New("not found")
 
 // Pipeline is the part of a GitLab pipeline runner mode reads.
 type Pipeline struct {
-	ID        int
-	ProjectID int
-	Status    string
-	Ref       string
-	SHA       string
-	WebURL    string
-	CreatedAt time.Time
-	// FinishedAt is zero until the pipeline finishes.
+	ID         int
+	ProjectID  int
+	Status     string
+	Ref        string
+	SHA        string
+	WebURL     string
+	CreatedAt  time.Time
 	FinishedAt time.Time
 }
 
 // Job is the part of a GitLab CI job runner mode reads.
 type Job struct {
-	ID     int
-	Name   string
-	Status string
-	// FinishedAt is zero until the job finishes.
+	ID         int
+	Name       string
+	Status     string
 	FinishedAt time.Time
 }
 
@@ -54,48 +51,36 @@ type Variable struct {
 	Value string
 }
 
-// GitLabAPI is the GitLab access runner mode needs. The GitLab client
-// implements it (gitlab.GitlabClient.RunnerAPI); tests use a fake.
+// GitLabAPI is the GitLab access runner mode needs.
 type GitLabAPI interface {
-	// ListDirectoryFiles returns the names of the files directly in dir at
-	// ref, not recursively. A dir that does not exist, or a project or commit
-	// it can't read, is an error, never an empty listing.
+	// A missing or unreadable dir is an error, never an empty listing.
 	ListDirectoryFiles(ctx context.Context, project, dir, ref string) ([]string, error)
-	// GetFile returns a file's content at ref.
 	GetFile(ctx context.Context, project, file, ref string) ([]byte, error)
-	// CreatePipeline creates a pipeline on ref. It is not retried: a retry
-	// after a lost response would start a second pipeline.
+	// Not retried: a retry after a lost response could start a second
+	// pipeline.
 	CreatePipeline(ctx context.Context, project, ref string, vars []Variable) (*Pipeline, error)
-	// GetPipeline returns ErrNotFound when the pipeline was deleted or can no
-	// longer be read.
+	// Returns ErrNotFound when the pipeline is gone or unreadable.
 	GetPipeline(ctx context.Context, projectID, pipelineID int) (*Pipeline, error)
-	// ListPipelineJobs returns the latest attempt of every job.
 	ListPipelineJobs(ctx context.Context, projectID, pipelineID int) ([]Job, error)
-	// GetJobArtifact returns one file of a job's artifacts, or ErrNotFound.
 	GetJobArtifact(ctx context.Context, projectID, jobID int, file string, maxBytes int64) ([]byte, error)
 }
 
 // PipelineRequest is one runner run TFBuddy asks for.
 type PipelineRequest struct {
-	// Project is the merge request's project path; the pipeline runs there.
-	Project string
-	// Ref is the merge request's source branch.
+	Project         string
 	Ref             string
 	Action          string
 	Dir             string
 	Organization    string
 	Workspace       string
 	MergeRequestIID int
-	// SHA is the exact commit the job must plan or apply.
+	// SHA is the exact commit the job must run.
 	SHA string
 }
 
 var workspacePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
-// Validate refuses a request that the CI job could misread. Dir and
-// Workspace come from the merge request's own .tfbuddy.yaml, as they do for
-// Terraform Cloud runs, so they are checked for shape here and the job checks
-// them again before it assumes any role.
+// Validate refuses a request the CI job could misread.
 func (r PipelineRequest) Validate() error {
 	switch {
 	case r.Project == "":
@@ -119,8 +104,7 @@ func (r PipelineRequest) Validate() error {
 	return nil
 }
 
-// Variables returns the TFR_* pipeline variables of contract section 2, in a
-// fixed order.
+// Variables returns the TFR_* pipeline variables in a fixed order.
 func (r PipelineRequest) Variables() []Variable {
 	return []Variable{
 		{Key: "TFR_ACTION", Value: r.Action},
