@@ -76,7 +76,7 @@ func (c *Client) DetectBackend(ctx context.Context, project, dir, sha string) (D
 		if len(files) == maxTerraformFiles {
 			return Detection{}, fmt.Errorf("%s has more than %d Terraform files", dir, maxTerraformFiles)
 		}
-		b, err := c.api.GetFile(ctx, project, path.Join(dir, name), sha)
+		b, err := c.api.GetFile(ctx, project, path.Join(dir, name), sha, maxTerraformFileBytes+1)
 		if err != nil {
 			return Detection{}, fmt.Errorf("could not read %s at %s: %w", path.Join(dir, name), shortSHA(sha), err)
 		}

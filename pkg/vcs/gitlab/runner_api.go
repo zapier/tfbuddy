@@ -1,6 +1,7 @@
 package gitlab
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -125,14 +126,43 @@ func (a *runnerAPI) ListDirectoryFiles(ctx context.Context, project, dir, ref st
 	}, createBackOffWithRetries(ctx))
 }
 
-func (a *runnerAPI) GetFile(ctx context.Context, project, file, ref string) ([]byte, error) {
+// GetFile streams the raw file into a capped buffer, so an oversized file is
+// never held in memory whole.
+func (a *runnerAPI) GetFile(ctx context.Context, project, file, ref string, maxBytes int64) ([]byte, error) {
 	ctx, span := otel.Tracer("TFC").Start(ctx, "runner.GetFile")
 	defer span.End()
 
+	u := fmt.Sprintf("projects/%s/repository/files/%s/raw", gogitlab.PathEscape(project), gogitlab.PathEscape(file))
 	return backoff.RetryWithData(func() ([]byte, error) {
-		b, resp, err := a.client.RepositoryFiles.GetRawFile(project, file, &gogitlab.GetRawFileOptions{Ref: &ref}, gogitlab.WithContext(ctx))
-		return b, permanentError(resp, err)
+		req, err := a.client.NewRequest(http.MethodGet, u, &gogitlab.GetRawFileOptions{Ref: &ref}, []gogitlab.RequestOptionFunc{gogitlab.WithContext(ctx)})
+		if err != nil {
+			return nil, backoff.Permanent(err)
+		}
+		buf := &cappedBuffer{max: maxBytes}
+		resp, err := a.client.Do(req, buf)
+		if err != nil && !errors.Is(err, errCapReached) {
+			return nil, permanentError(resp, err)
+		}
+		return buf.b.Bytes(), nil
 	}, createBackOffWithRetries(ctx))
+}
+
+var errCapReached = errors.New("size limit reached")
+
+type cappedBuffer struct {
+	b   bytes.Buffer
+	max int64
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	room := c.max - int64(c.b.Len())
+	if int64(len(p)) <= room {
+		return c.b.Write(p)
+	}
+	if room > 0 {
+		c.b.Write(p[:room])
+	}
+	return int(max(room, 0)), errCapReached
 }
 
 // noRetryAfterServerError retries only 429: after a 5xx GitLab may already

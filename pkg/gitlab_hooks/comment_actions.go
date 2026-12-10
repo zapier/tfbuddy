@@ -348,11 +348,14 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 	return false
 }
 
-// withoutRunnerPipelines drops API-created pipelines that run a tfr job. Other
+// withoutRunnerPipelines drops API-created pipelines whose tfr job ran. Other
 // pipelines may be real CI, even with a manual or skipped tfr job.
 func withoutRunnerPipelines(pipelines []vcs.ProjectPipeline, statuses []vcs.CommitJobStatus) []vcs.ProjectPipeline {
 	runnerPipelines := map[int]bool{}
 	for _, s := range statuses {
+		if s.GetStatus() == "manual" || s.GetStatus() == "skipped" {
+			continue
+		}
 		if s.GetName() == runner.JobName(runner.ActionPlan) || s.GetName() == runner.JobName(runner.ActionApply) {
 			runnerPipelines[s.GetPipelineID()] = true
 		}

@@ -410,3 +410,28 @@ func TestRunnerApplyAPICreateIsNotRetried(t *testing.T) {
 	assert.NotContains(t, err.Error(), "apply-only-token")
 	assert.Len(t, *created, 1)
 }
+
+func TestRunnerAPIGetFileIsCapped(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/api/v4/projects/p/repository/files/services%2Fa%2Fmain%2Etf/raw", rawPath(r))
+		assert.Equal(t, "0123", r.URL.Query().Get("ref"))
+		w.Write([]byte(`terraform {}`))
+	}))
+	defer srv.Close()
+	api := newTestClient(t, srv.URL).RunnerAPI()
+
+	b, err := api.GetFile(context.Background(), "p", "services/a/main.tf", "0123", 100)
+	require.NoError(t, err)
+	assert.Equal(t, "terraform {}", string(b))
+}
+
+func TestRunnerAPIGetFileStopsAtTheLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(strings.Repeat("#", 4096)))
+	}))
+	defer srv.Close()
+
+	b, err := newTestClient(t, srv.URL).RunnerAPI().GetFile(context.Background(), "p", "main.tf", "0123", 101)
+	require.NoError(t, err)
+	assert.Len(t, b, 101, "an oversized file is cut at the limit, so the caller refuses it")
+}

@@ -59,7 +59,7 @@ func (f *fakeGitLab) ListDirectoryFiles(_ context.Context, _, dir, _ string) ([]
 	return names, nil
 }
 
-func (f *fakeGitLab) GetFile(_ context.Context, _, file, _ string) ([]byte, error) {
+func (f *fakeGitLab) GetFile(_ context.Context, _, file, _ string, _ int64) ([]byte, error) {
 	f.reads = append(f.reads, file)
 	if f.readErr != nil {
 		return nil, f.readErr

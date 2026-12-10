@@ -55,7 +55,8 @@ type Variable struct {
 type GitLabAPI interface {
 	// A missing or unreadable dir is an error, never an empty listing.
 	ListDirectoryFiles(ctx context.Context, project, dir, ref string) ([]string, error)
-	GetFile(ctx context.Context, project, file, ref string) ([]byte, error)
+	// Returns at most maxBytes bytes.
+	GetFile(ctx context.Context, project, file, ref string, maxBytes int64) ([]byte, error)
 	PipelineCreator
 	// Returns ErrNotFound when the pipeline is gone or unreadable.
 	GetPipeline(ctx context.Context, projectID, pipelineID int) (*Pipeline, error)
