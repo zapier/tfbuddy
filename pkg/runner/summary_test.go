@@ -98,6 +98,17 @@ func TestParseSummaryFailsClosed(t *testing.T) {
 		"changes not listed":    {body: summaryJSON(t, func(m map[string]any) { m["resources"] = []any{} }), want: "disagree"},
 		"listed without counts": {body: summaryJSON(t, func(m map[string]any) { m["add"], m["change"], m["destroy"], m["import"] = 0, 0, 0, 0 }), want: "disagree"},
 		"too large":             {body: append(summaryJSON(t, nil), []byte(strings.Repeat(" ", MaxSummaryBytes))...), want: "more than"},
+		"null count":            {body: summaryJSON(t, func(m map[string]any) { m["destroy"] = nil }), want: "null field(s) destroy"},
+		"all null": {body: summaryJSON(t, func(m map[string]any) {
+			m["add"], m["change"], m["destroy"], m["import"], m["resources"] = nil, nil, nil, nil, nil
+		}), want: "null field(s) add, change, destroy, import, resources"},
+		"null workspace":       {body: summaryJSON(t, func(m map[string]any) { m["workspace"] = nil }), want: "null field(s) workspace"},
+		"count above the list": {body: summaryJSON(t, func(m map[string]any) { m["add"] = 3 }), want: "disagree"},
+		"replace counted once": {body: summaryJSON(t, func(m map[string]any) { m["destroy"] = 0 }), want: "disagree"},
+		"imports above the list": {body: summaryJSON(t, func(m map[string]any) {
+			m["add"], m["change"], m["destroy"], m["import"] = 1, 0, 0, 2
+			m["resources"] = []map[string]any{{"address": "aws_s3_bucket.this", "action": "import"}}
+		}), want: "disagree"},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {

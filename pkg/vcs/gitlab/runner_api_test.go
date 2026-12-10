@@ -153,9 +153,28 @@ func TestRunnerAPIListDirectoryFiles(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"terraform.tf", "main.tf"}, names)
 
-	names, err = api.ListDirectoryFiles(context.Background(), "p", "missing", "0123")
-	require.NoError(t, err)
-	assert.Empty(t, names)
+	_, err = api.ListDirectoryFiles(context.Background(), "p", "missing", "0123")
+	require.Error(t, err, "a 404 may hide an unreadable project or commit, so it is never an empty root")
+	assert.True(t, errors.Is(err, runner.ErrNotFound), "got %v", err)
+}
+
+func TestRunnerAPIGetPipelineGone(t *testing.T) {
+	for name, code := range map[string]int{"deleted": http.StatusNotFound, "no access": http.StatusForbidden} {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(code)
+				w.Write([]byte(`{"message":"gone"}`))
+			}))
+			defer srv.Close()
+
+			_, err := newTestClient(t, srv.URL).RunnerAPI().GetPipeline(context.Background(), 123, 456)
+			assert.True(t, errors.Is(err, runner.ErrNotFound), "got %v", err)
+			assert.Equal(t, int32(1), calls.Load(), "not retried")
+		})
+	}
 }
 
 func TestSetWorkspaceStatusRunnerPrefix(t *testing.T) {

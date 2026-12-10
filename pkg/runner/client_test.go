@@ -176,21 +176,38 @@ func TestGetRunStatuses(t *testing.T) {
 		wantStatus tfe.RunStatus
 		wantMsg    string
 	}{
-		{name: "created", action: ActionPlan, pipeline: pipelineWith("created", time.Minute), wantStatus: tfe.RunPending},
-		{name: "pending", action: ActionPlan, pipeline: pipelineWith("pending", time.Minute), wantStatus: tfe.RunPending},
-		{name: "waiting for resource group", action: ActionApply, pipeline: pipelineWith("waiting_for_resource", time.Minute), wantStatus: tfe.RunPending},
-		{name: "running plan", action: ActionPlan, pipeline: pipelineWith("running", time.Minute), wantStatus: tfe.RunPlanning},
-		{name: "running apply", action: ActionApply, pipeline: pipelineWith("running", time.Minute), wantStatus: tfe.RunApplying},
-		{name: "canceled", action: ActionPlan, pipeline: pipelineWith("canceled", time.Minute), wantStatus: tfe.RunCanceled, wantMsg: "canceled"},
-		{name: "skipped", action: ActionPlan, pipeline: pipelineWith("skipped", time.Minute), wantStatus: tfe.RunErrored, wantMsg: "skipped"},
-		{name: "unknown status", action: ActionPlan, pipeline: pipelineWith("exploded", time.Minute), wantStatus: tfe.RunErrored, wantMsg: "does not know"},
+		{name: "created, no job yet", action: ActionPlan, pipeline: pipelineWith("created", time.Minute), wantStatus: tfe.RunPending},
+		{name: "pending job", action: ActionPlan, pipeline: pipelineWith("pending", time.Minute), jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "pending"}}, wantStatus: tfe.RunPending},
+		{name: "waiting for resource group", action: ActionApply, pipeline: pipelineWith("waiting_for_resource", time.Minute), jobs: []Job{{ID: 7, Name: "tfr:apply", Status: "waiting_for_resource"}}, wantStatus: tfe.RunPending},
+		{name: "running plan", action: ActionPlan, pipeline: pipelineWith("running", time.Minute), jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "running"}}, wantStatus: tfe.RunPlanning},
+		{name: "running apply", action: ActionApply, pipeline: pipelineWith("running", time.Minute), jobs: []Job{{ID: 7, Name: "tfr:apply", Status: "running"}}, wantStatus: tfe.RunApplying},
+		{name: "canceled before the job", action: ActionPlan, pipeline: pipelineWith("canceled", time.Minute), wantStatus: tfe.RunCanceled, wantMsg: "canceled"},
+		{name: "canceled job", action: ActionPlan, pipeline: pipelineWith("canceled", time.Minute), jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "canceled"}}, wantStatus: tfe.RunCanceled, wantMsg: "tfr:plan job was canceled"},
+		{name: "skipped pipeline", action: ActionPlan, pipeline: pipelineWith("skipped", time.Minute), wantStatus: tfe.RunErrored, wantMsg: "skipped"},
+		{name: "skipped job", action: ActionPlan, pipeline: pipelineWith("skipped", time.Minute), jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "skipped"}}, wantStatus: tfe.RunErrored, wantMsg: "was skipped"},
+		{name: "unknown pipeline status", action: ActionPlan, pipeline: pipelineWith("exploded", time.Minute), wantStatus: tfe.RunErrored, wantMsg: "does not know"},
+		{name: "unknown job status", action: ActionPlan, pipeline: pipelineWith("running", time.Minute), jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "exploded"}}, wantStatus: tfe.RunErrored, wantMsg: "does not know"},
 		{
-			name: "failed names the job", action: ActionPlan, pipeline: pipelineWith("failed", time.Minute),
+			name: "failed job", action: ActionPlan, pipeline: pipelineWith("failed", time.Minute),
 			jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "failed"}}, wantStatus: tfe.RunErrored, wantMsg: "The tfr:plan job failed",
 		},
 		{
-			name: "failed without the job", action: ActionPlan, pipeline: pipelineWith("failed", time.Minute),
-			wantStatus: tfe.RunErrored, wantMsg: "The pipeline failed",
+			name: "failed pipeline without the job", action: ActionPlan, pipeline: pipelineWith("failed", time.Minute),
+			wantStatus: tfe.RunErrored, wantMsg: "finished (failed) without a tfr:plan job",
+		},
+		{
+			name: "job failed while TFBuddy's pending status holds the pipeline", action: ActionPlan, pipeline: pipelineWith("running", time.Minute),
+			jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "failed"}}, wantStatus: tfe.RunErrored, wantMsg: "The tfr:plan job failed",
+		},
+		{
+			name: "job succeeded while TFBuddy's pending status holds the pipeline", action: ActionPlan, pipeline: pipelineWith("running", time.Minute),
+			jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "success"}}, artifacts: map[int][]byte{7: nil},
+			wantStatus: tfe.RunPlannedAndFinished,
+		},
+		{
+			name: "job succeeded while TFBuddy's failed status fails the pipeline", action: ActionPlan, pipeline: pipelineWith("failed", time.Minute),
+			jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "success"}}, artifacts: map[int][]byte{7: nil},
+			wantStatus: tfe.RunPlannedAndFinished,
 		},
 		{
 			name: "timed out while running", action: ActionApply, pipeline: pipelineWith("running", 31*time.Minute),
@@ -203,11 +220,15 @@ func TestGetRunStatuses(t *testing.T) {
 		},
 		{
 			name: "success without the job", action: ActionPlan, pipeline: pipelineWith("success", time.Minute),
-			jobs: []Job{{ID: 7, Name: "fmt", Status: "success"}}, wantStatus: tfe.RunErrored, wantMsg: "has no tfr:plan job",
+			jobs: []Job{{ID: 7, Name: "fmt", Status: "success"}}, wantStatus: tfe.RunErrored, wantMsg: "without a tfr:plan job",
 		},
 		{
-			name: "success but job not successful", action: ActionPlan, pipeline: pipelineWith("success", time.Minute),
-			jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "manual"}}, wantStatus: tfe.RunErrored, wantMsg: `status "manual"`,
+			name: "pipeline finished without running a manual job", action: ActionPlan, pipeline: pipelineWith("success", time.Minute),
+			jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "manual"}}, wantStatus: tfe.RunErrored, wantMsg: `status "manual", and the pipeline finished (success)`,
+		},
+		{
+			name: "job not created yet past the timeout", action: ActionPlan, pipeline: pipelineWith("created", 31*time.Minute),
+			wantStatus: tfe.RunErrored, wantMsg: "did not finish within 30m0s",
 		},
 		{
 			name: "missing artifact fails closed", action: ActionPlan, pipeline: pipelineWith("success", time.Minute),
@@ -338,9 +359,38 @@ func TestDetectBackendThroughAPI(t *testing.T) {
 	_, err = newTestClient(&fakeGitLab{files: big}, ActionPlan).DetectBackend(context.Background(), "p", dir, testSHA)
 	assert.ErrorContains(t, err, "larger than")
 
-	none, err := newTestClient(&fakeGitLab{files: map[string][]byte{}}, ActionPlan).DetectBackend(context.Background(), "p", dir, testSHA)
+	_, err = newTestClient(&fakeGitLab{files: map[string][]byte{dir + "/README.md": []byte("docs")}}, ActionPlan).DetectBackend(context.Background(), "p", dir, testSHA)
+	assert.ErrorContains(t, err, "has no Terraform files", "a root without Terraform files never falls back to TFC")
+
+	gl = &fakeGitLab{listErr: fmt.Errorf("%s not found: %w", dir, ErrNotFound)}
+	_, err = newTestClient(gl, ActionPlan).DetectBackend(context.Background(), "p", dir, testSHA)
+	assert.ErrorIs(t, err, ErrNotFound, "a missing or unreadable root is an error, not an empty one")
+
+	// A hidden override file is ignored, as Terraform ignores it.
+	gl = &fakeGitLab{files: map[string][]byte{
+		dir + "/terraform.tf":         []byte(s3Backend),
+		dir + "/.backend_override.tf": []byte(cloudBlock),
+	}}
+	d, err = newTestClient(gl, ActionPlan).DetectBackend(context.Background(), "p", dir, testSHA)
 	require.NoError(t, err)
-	assert.False(t, none.Runner())
+	assert.True(t, d.Runner())
+	assert.Equal(t, []string{dir + "/terraform.tf"}, gl.reads)
+}
+
+func TestGetRunPipelineGoneIsTerminal(t *testing.T) {
+	run, err := newTestClient(&fakeGitLab{getErr: ErrNotFound}, ActionPlan).GetRun(context.Background(), runID)
+	require.NoError(t, err, "a deleted or unreadable pipeline ends the run instead of being polled forever")
+	assert.Equal(t, tfe.RunErrored, run.Status)
+	assert.Contains(t, run.Message, "can no longer read pipeline 456")
+	assert.Equal(t, exampleWS, run.Workspace.Name)
+}
+
+func TestGetRunJobsUnreadablePastTimeout(t *testing.T) {
+	gl := &fakeGitLab{pipeline: pipelineWith("running", 31*time.Minute), jobsErr: errors.New("502")}
+	run, err := newTestClient(gl, ActionPlan).GetRun(context.Background(), runID)
+	require.NoError(t, err)
+	assert.Equal(t, tfe.RunErrored, run.Status)
+	assert.Contains(t, run.Message, "could not read the jobs")
 }
 
 // fakeTFC records the calls that reach Terraform Cloud. Methods it does not
@@ -372,7 +422,7 @@ func (f *fakeTFC) GetWorkspaceByName(_ context.Context, org, name string) (*tfe.
 
 func TestRouter(t *testing.T) {
 	tfc := &fakeTFC{}
-	gl := &fakeGitLab{pipeline: pipelineWith("running", time.Minute)}
+	gl := &fakeGitLab{pipeline: pipelineWith("running", time.Minute), jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "running"}}}
 	settings := Settings{Enabled: true, Workspaces: []string{"zapier/" + exampleWS}, PipelineTimeout: time.Hour}
 	r := NewRouter(tfc, newTestClient(gl, ActionPlan), UnavailableLockStore{Err: errors.New("x")}, settings)
 	ctx := context.Background()

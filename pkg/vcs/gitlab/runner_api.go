@@ -47,8 +47,10 @@ func (a *runnerAPI) ListDirectoryFiles(ctx context.Context, project, dir, ref st
 		for {
 			nodes, resp, err := a.client.Repositories.ListTree(project, opts, gogitlab.WithContext(ctx))
 			if err != nil {
+				// A 404 may also mean an unreadable project or commit, so
+				// it is an error, never an empty root.
 				if notFound(resp, err) {
-					return nil, nil
+					return nil, backoff.Permanent(fmt.Errorf("%s not found at %s: %w", dir, ref, runner.ErrNotFound))
 				}
 				return nil, permanentError(resp, err)
 			}
@@ -117,6 +119,11 @@ func (a *runnerAPI) GetPipeline(ctx context.Context, projectID, pipelineID int) 
 	return backoff.RetryWithData(func() (*runner.Pipeline, error) {
 		p, resp, err := a.client.Pipelines.GetPipeline(projectID, pipelineID, gogitlab.WithContext(ctx))
 		if err != nil {
+			// Deleted, or no longer readable: either way it never comes
+			// back, so polling must stop.
+			if notFound(resp, err) || (resp != nil && resp.StatusCode == http.StatusForbidden) {
+				return nil, backoff.Permanent(runner.ErrNotFound)
+			}
 			return nil, permanentError(resp, err)
 		}
 		return toRunnerPipeline(p), nil

@@ -97,10 +97,15 @@ func ParseSummary(b []byte, want Expectation) (*Summary, error) {
 	if err := json.Unmarshal(b, &fields); err != nil {
 		return nil, invalid("it is not a JSON object: %v", err)
 	}
-	var missing, unknown []string
+	var missing, null, unknown []string
 	for _, f := range summaryFields {
-		if _, ok := fields[f]; !ok {
+		raw, ok := fields[f]
+		switch {
+		case !ok:
 			missing = append(missing, f)
+		case bytes.Equal(bytes.TrimSpace(raw), []byte("null")):
+			// Go would decode null into a zero count or an empty list.
+			null = append(null, f)
 		}
 	}
 	for f := range fields {
@@ -111,6 +116,9 @@ func ParseSummary(b []byte, want Expectation) (*Summary, error) {
 	sort.Strings(unknown)
 	if len(missing) > 0 {
 		return nil, invalid("missing field(s) %s", strings.Join(missing, ", "))
+	}
+	if len(null) > 0 {
+		return nil, invalid("null field(s) %s", strings.Join(null, ", "))
 	}
 	if len(unknown) > 0 {
 		return nil, invalid("unknown field(s) %s", strings.Join(unknown, ", "))
@@ -146,13 +154,36 @@ func ParseSummary(b []byte, want Expectation) (*Summary, error) {
 			return nil, invalid("resource %s has action %q, which is not one of create, update, delete, replace, import", r.Address, r.Action)
 		}
 	}
-	// A plan with changes must say what they are: a reviewer would otherwise
-	// approve an apply they cannot see. A plan without changes lists nothing.
-	if s.HasChanges() != (len(s.Resources) > 0) {
-		return nil, invalid("counts (%d to import, %d to add, %d to change, %d to destroy) and %d listed resource(s) disagree",
-			s.Import, s.Add, s.Change, s.Destroy, len(s.Resources))
+	// The counts must be exactly what the list says, as Terraform counts
+	// them (a replacement is one add and one destroy), so the note never
+	// shows a reviewer other numbers than the run reports. A plan with
+	// changes must therefore list them, and a plan without changes lists
+	// nothing.
+	if add, change, destroy, imp := s.listedCounts(); add != s.Add || change != s.Change || destroy != s.Destroy || imp != s.Import {
+		return nil, invalid("counts (%d to import, %d to add, %d to change, %d to destroy) disagree with the %d listed resource(s) (%d to import, %d to add, %d to change, %d to destroy)",
+			s.Import, s.Add, s.Change, s.Destroy, len(s.Resources), imp, add, change, destroy)
 	}
 	return s, nil
+}
+
+// listedCounts counts the resource list the way Terraform counts a plan.
+func (s *Summary) listedCounts() (add, change, destroy, imp int) {
+	for _, r := range s.Resources {
+		switch r.Action {
+		case ResourceCreate:
+			add++
+		case ResourceUpdate:
+			change++
+		case ResourceDelete:
+			destroy++
+		case ResourceReplace:
+			add++
+			destroy++
+		case ResourceImport:
+			imp++
+		}
+	}
+	return add, change, destroy, imp
 }
 
 // HasChanges reports whether applying would change anything. Unlike a

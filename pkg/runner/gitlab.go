@@ -22,7 +22,8 @@ func JobName(action string) string {
 	return "tfr:" + action
 }
 
-// ErrNotFound is returned by GitLabAPI when the object does not exist.
+// ErrNotFound is returned by GitLabAPI when the object does not exist, or,
+// for a pipeline, when TFBuddy can no longer read it.
 var ErrNotFound = errors.New("not found")
 
 // Pipeline is the part of a GitLab pipeline runner mode reads.
@@ -53,13 +54,16 @@ type Variable struct {
 // implements it (gitlab.GitlabClient.RunnerAPI); tests use a fake.
 type GitLabAPI interface {
 	// ListDirectoryFiles returns the names of the files directly in dir at
-	// ref, not recursively. A dir that does not exist yields no names.
+	// ref, not recursively. A dir that does not exist, or a project or commit
+	// it can't read, is an error, never an empty listing.
 	ListDirectoryFiles(ctx context.Context, project, dir, ref string) ([]string, error)
 	// GetFile returns a file's content at ref.
 	GetFile(ctx context.Context, project, file, ref string) ([]byte, error)
 	// CreatePipeline creates a pipeline on ref. It is not retried: a retry
 	// after a lost response would start a second pipeline.
 	CreatePipeline(ctx context.Context, project, ref string, vars []Variable) (*Pipeline, error)
+	// GetPipeline returns ErrNotFound when the pipeline was deleted or can no
+	// longer be read.
 	GetPipeline(ctx context.Context, projectID, pipelineID int) (*Pipeline, error)
 	// ListPipelineJobs returns the latest attempt of every job.
 	ListPipelineJobs(ctx context.Context, projectID, pipelineID int) ([]Job, error)

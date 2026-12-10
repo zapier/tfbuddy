@@ -59,9 +59,23 @@ var backendBlockSchema = &hcl.BodySchema{
 	},
 }
 
-// IsTerraformFile reports whether Terraform reads name as configuration.
+// IsTerraformFile reports whether Terraform reads name as configuration. Like
+// Terraform, it skips hidden files and editor backups (".x.tf", "x.tf~",
+// "#x.tf#"), so such a file can't change the detected backend.
 func IsTerraformFile(name string) bool {
+	if isIgnoredFile(name) {
+		return false
+	}
 	return strings.HasSuffix(name, ".tf") || strings.HasSuffix(name, ".tf.json")
+}
+
+// isIgnoredFile is Terraform's rule for files it never loads from a module
+// directory.
+func isIgnoredFile(name string) bool {
+	base := path.Base(name)
+	return strings.HasPrefix(base, ".") ||
+		strings.HasSuffix(base, "~") ||
+		(strings.HasPrefix(base, "#") && strings.HasSuffix(base, "#"))
 }
 
 // isOverrideFile reports whether Terraform merges name over the other files:

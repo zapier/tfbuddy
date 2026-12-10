@@ -363,12 +363,14 @@ GitLab only.
 A listed workspace runs in runner mode only while its root directory declares
 `backend "s3"` in a `terraform` block at the merge request's head commit.
 TFBuddy reads the root's `.tf` and `.tf.json` files (not subdirectories) through
-the GitLab API and follows Terraform's rules, including override files. A
-`cloud` block, `backend "remote"`, any other backend, or no backend means
-Terraform Cloud, as before. If the files cannot be read or parsed, or declare
-more than one backend, TFBuddy runs nothing for that workspace and says why:
-running it in Terraform Cloud after its state moved to S3 would use the old
-state.
+the GitLab API and follows Terraform's rules, including override files; like
+Terraform, it skips hidden files and editor backups. A `cloud` block,
+`backend "remote"`, any other backend, or no backend means Terraform Cloud, as
+before. If the directory is missing or can't be read, holds no Terraform
+files, or its files can't be parsed or declare more than one backend, TFBuddy
+runs nothing for that workspace and posts a failed `TFR/*` status (a `tfc`
+comment also gets a note with the reason): running it in Terraform Cloud after
+its state moved to S3 would use the old state.
 
 #### What happens
 
@@ -389,10 +391,11 @@ state.
   `tfc unlock -w <workspace>`. A lock held by a merged or closed merge request
   is released by the next apply. `tfc lock` is not supported.
 * **Failures** become a note in the workspace's thread and a failed `TFR/*`
-  status: a pipeline that can't be created, a failed or canceled pipeline, a
-  missing `tfr:<action>` job or artifact, a summary that doesn't match, or a
-  pipeline that runs past the timeout. TFBuddy never reports a plan it can't
-  read.
+  status: a pipeline that can't be created, a failed or canceled `tfr:<action>`
+  job, a missing job or artifact, a summary that doesn't match, a pipeline
+  TFBuddy can no longer read, or a pipeline that runs past the timeout.
+  TFBuddy goes by the `tfr:<action>` job, not the pipeline's overall status,
+  and never reports a plan it can't read.
 
 #### The CI contract
 
@@ -415,18 +418,21 @@ The `tfr:plan` or `tfr:apply` job writes `tfr-summary.json` as an artifact:
   "action": "plan",
   "sha": "<TFR_SHA>",
   "status": "planned",
-  "add": 1, "change": 0, "destroy": 0, "import": 2,
+  "add": 1, "change": 0, "destroy": 0, "import": 1,
   "resources": [
+    {"address": "aws_s3_bucket.logs", "action": "create"},
     {"address": "aws_s3_bucket.this", "action": "import"}
   ]
 }
 ```
 
-TFBuddy refuses a summary with a missing or unknown field, a different
+TFBuddy refuses a summary with a missing, unknown or `null` field, a different
 workspace, action or commit, a status other than `planned` or `success` for a
 plan (`applied` or `success` for an apply), a resource action other than
-`create`, `update`, `delete`, `replace` or `import`, or a plan with changes that
-lists no resources. The summary must never contain attribute values; plan files
+`create`, `update`, `delete`, `replace` or `import`, or counts that don't match
+the resource list as Terraform counts it: `add` is creates plus replaces,
+`destroy` is deletes plus replaces, `change` is updates and `import` is
+imports. A plan without changes has zero counts and `"resources": []`. The summary must never contain attribute values; plan files
 and `terraform show -json` output stay out of the artifacts.
 
 #### Not supported yet
@@ -435,5 +441,6 @@ and `terraform show -json` output stay out of the artifacts.
   drift detection.
 * `-t` (targeted runs) and `-v` (Terraform version) on runner workspaces.
 * `tfc lock`, and GitHub.
+* A workspace at the repository root: TFBuddy refuses to run it in runner mode.
 * Merge requests from forks: the pipeline runs on the source branch in the
   merge request's own project.

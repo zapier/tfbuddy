@@ -256,6 +256,13 @@ func (t *TFCTrigger) cleanupRunnerWorkspace(ctx context.Context, b runner.Backen
 	}
 	released, err = t.releaseRunnerLock(b.Locks(), ws, mrIID)
 	if err != nil {
+		// A root that is back on (or never left) Terraform Cloud still needs
+		// its Terraform Cloud lock released, even when the runner locks
+		// can't be read.
+		if runnerMode, derr := t.runnerModeFor(ctx, b, ws); derr == nil && !runnerMode {
+			log.Warn().Err(err).Str("ws", ws.Name).Msg("could not check the runner lock; the root is not in runner mode, so cleaning up in Terraform Cloud")
+			return false, false, nil
+		}
 		return false, true, fmt.Errorf("could not release the runner lock on %s. %w", ws.Name, err)
 	}
 	if released {

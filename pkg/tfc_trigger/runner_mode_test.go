@@ -74,12 +74,14 @@ func (f *fakeRunner) Locks() runner.LockStore { return f.locks }
 
 var _ runner.Backend = (*fakeRunner)(nil)
 
-// memLocks is an in-memory runner.LockStore with revisions.
+// memLocks is an in-memory runner.LockStore with revisions. When err is set
+// every call fails with it, like an unavailable RUNNER_LOCKS bucket.
 type memLocks struct {
 	mu    sync.Mutex
 	locks map[string]runner.Lock
 	revs  map[string]uint64
 	next  uint64
+	err   error
 }
 
 func newMemLocks() *memLocks {
@@ -89,6 +91,9 @@ func newMemLocks() *memLocks {
 func (m *memLocks) Get(org, ws string) (*runner.Lock, uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.err != nil {
+		return nil, 0, m.err
+	}
 	l, ok := m.locks[org+"/"+ws]
 	if !ok {
 		return nil, 0, nil
@@ -513,6 +518,39 @@ func TestRunnerMode_CleanupOfTFCRootUsesTags(t *testing.T) {
 	err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.MergeRequestEventTrigger}).
 		TriggerCleanupEvent(context.Background())
 	require.NoError(t, err)
+}
+
+func TestRunnerMode_CleanupOfTFCRootWithLocksDown(t *testing.T) {
+	rt := newRunnerTest(t)
+	rt.fake.detection = runner.Detection{Backend: runner.BackendCloud, File: "terraform.tf"}
+	rt.fake.locks.err = errors.New("RUNNER_LOCKS unavailable")
+	rt.suite.MockApiClient.EXPECT().GetWorkspaceByName(gomock.Any(), "zapier-test", "service-tfbuddy").
+		Return(&tfe.Workspace{ID: "ws-1"}, nil)
+	rt.suite.MockApiClient.EXPECT().GetTagsByQuery(gomock.Any(), "ws-1", "tfbuddylock-101").Return(nil, nil)
+
+	rt.suite.MockGitMR.EXPECT().GetState().Return("merged").AnyTimes()
+	err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.MergeRequestEventTrigger}).
+		TriggerCleanupEvent(context.Background())
+	require.NoError(t, err, "a root on Terraform Cloud is cleaned up there even when the runner locks can't be read")
+	assert.Len(t, rt.fake.detected, 1)
+}
+
+func TestRunnerMode_CleanupOfS3RootWithLocksDownReportsError(t *testing.T) {
+	rt := newRunnerTest(t)
+	rt.noTFC()
+	rt.fake.locks.err = errors.New("RUNNER_LOCKS unavailable")
+	var comment string
+	rt.suite.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, "zapier/tfbuddy", gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ int, _, body string) error {
+			comment = body
+			return nil
+		})
+
+	rt.suite.MockGitMR.EXPECT().GetState().Return("merged").AnyTimes()
+	err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.MergeRequestEventTrigger}).
+		TriggerCleanupEvent(context.Background())
+	require.NoError(t, err)
+	assert.Contains(t, comment, "could not release the runner lock on service-tfbuddy")
 }
 
 func TestRunnerMode_PlainTFCClientIsUnchanged(t *testing.T) {

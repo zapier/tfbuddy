@@ -63,6 +63,11 @@ func (c *Client) DetectBackend(ctx context.Context, project, dir, sha string) (D
 		}
 		files[name] = b
 	}
+	if len(files) == 0 {
+		// Nothing to plan here; Terraform Cloud would be no better, and a
+		// root that lost its files must not quietly fall back to it.
+		return Detection{}, fmt.Errorf("%s has no Terraform files at %s", dir, shortSHA(sha))
+	}
 	return DetectBackend(files)
 }
 
@@ -150,6 +155,12 @@ func (c *Client) read(ctx context.Context, runID string) (*tfe.Run, []byte, erro
 		return nil, nil, fmt.Errorf("run %s has action %q", runID, action)
 	}
 	p, err := c.api.GetPipeline(ctx, projectID, pipelineID)
+	if errors.Is(err, ErrNotFound) {
+		// Polling a pipeline that was deleted, or that TFBuddy lost access
+		// to, would never end, and the timeout below needs a pipeline.
+		run := baseRun(runID, rmd.GetOrganization(), rmd.GetWorkspace(), action, "")
+		return errored(run, fmt.Sprintf("TFBuddy can no longer read pipeline %d: it was deleted, or TFBuddy lost access to it.", pipelineID)), nil, nil
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("could not read pipeline %d: %w", pipelineID, err)
 	}
@@ -157,43 +168,84 @@ func (c *Client) read(ctx context.Context, runID string) (*tfe.Run, []byte, erro
 	elapsed := c.now().Sub(p.CreatedAt)
 	timedOut := !p.CreatedAt.IsZero() && elapsed > c.settings.PipelineTimeout
 
-	switch p.Status {
-	case "success":
-		raw, sum, reason, err := c.fetchSummary(ctx, projectID, pipelineID, rmd)
-		if err != nil {
-			if timedOut {
-				return errored(run, fmt.Sprintf("could not read %s for %s: %v", SummaryArtifactPath, c.settings.PipelineTimeout, err)), nil, nil
-			}
-			return nil, nil, err
+	// The job decides, not the pipeline's own status. When a commit has no
+	// merge request pipeline, TFBuddy's commit statuses can land on the
+	// runner pipeline itself, and a pending or failed status there holds or
+	// fails the pipeline whatever its job did.
+	job, err := c.job(ctx, projectID, pipelineID, action)
+	if err != nil {
+		if timedOut {
+			return errored(run, fmt.Sprintf("could not read the jobs of the pipeline for %s: %v", c.settings.PipelineTimeout, err)), nil, nil
 		}
-		if reason != "" {
-			return errored(run, reason), nil, nil
+		return nil, nil, err
+	}
+	name := JobName(action)
+	pipelineDone := finishedStatuses[p.Status]
+
+	if job == nil {
+		switch {
+		case p.Status == "canceled":
+			run.Status = tfe.RunCanceled
+			run.Message = "The pipeline was canceled."
+			return run, nil, nil
+		case pipelineDone:
+			return errored(run, fmt.Sprintf("The pipeline finished (%s) without a %s job, so there is nothing to report.", p.Status, name)), nil, nil
+		case !waitingStatuses[p.Status] && p.Status != "running":
+			return errored(run, fmt.Sprintf("The pipeline has status %q, which TFBuddy does not know.", p.Status)), nil, nil
 		}
-		fillCounts(run, sum)
-		return run, raw, nil
-	case "failed":
-		return errored(run, c.failedJobs(ctx, projectID, pipelineID, action)), nil, nil
-	case "canceled":
-		run.Status = tfe.RunCanceled
-		run.Message = "The pipeline was canceled."
-		return run, nil, nil
-	case "skipped":
-		return errored(run, fmt.Sprintf("The pipeline was skipped, so no %s job ran.", JobName(action))), nil, nil
-	case "running":
-		run.Status = tfe.RunPlanning
-		if action == ActionApply {
-			run.Status = tfe.RunApplying
-		}
-	case "created", "waiting_for_resource", "preparing", "pending", "scheduled", "manual":
+		// GitLab has not created the job yet.
 		run.Status = tfe.RunPending
-	default:
-		return errored(run, fmt.Sprintf("The pipeline has status %q, which TFBuddy does not know.", p.Status)), nil, nil
+	} else {
+		switch {
+		case job.Status == "success":
+			raw, sum, reason, err := c.fetchSummary(ctx, projectID, job, rmd)
+			if err != nil {
+				if timedOut {
+					return errored(run, fmt.Sprintf("could not read %s for %s: %v", SummaryArtifactPath, c.settings.PipelineTimeout, err)), nil, nil
+				}
+				return nil, nil, err
+			}
+			if reason != "" {
+				return errored(run, reason), nil, nil
+			}
+			fillCounts(run, sum)
+			return run, raw, nil
+		case job.Status == "failed":
+			return errored(run, fmt.Sprintf("The %s job failed. Its log is in the pipeline.", name)), nil, nil
+		case job.Status == "canceled":
+			run.Status = tfe.RunCanceled
+			run.Message = fmt.Sprintf("The %s job was canceled.", name)
+			return run, nil, nil
+		case job.Status == "skipped":
+			return errored(run, fmt.Sprintf("The %s job was skipped, so it did not run.", name)), nil, nil
+		case job.Status == "running":
+			run.Status = tfe.RunPlanning
+			if action == ActionApply {
+				run.Status = tfe.RunApplying
+			}
+		case waitingStatuses[job.Status]:
+			if pipelineDone {
+				// A manual job, for example, that the pipeline finished without.
+				return errored(run, fmt.Sprintf("The %s job has status %q, and the pipeline finished (%s) without running it.", name, job.Status, p.Status)), nil, nil
+			}
+			run.Status = tfe.RunPending
+		default:
+			return errored(run, fmt.Sprintf("The %s job has status %q, which TFBuddy does not know.", name, job.Status)), nil, nil
+		}
 	}
 	if timedOut {
 		return errored(run, fmt.Sprintf("The pipeline did not finish within %s. TFBuddy did not cancel it: check it before you run `tfc %s` again.",
 			c.settings.PipelineTimeout, action)), nil, nil
 	}
 	return run, nil, nil
+}
+
+// finishedStatuses are the GitLab pipeline statuses that do not change again.
+var finishedStatuses = map[string]bool{"success": true, "failed": true, "canceled": true, "skipped": true}
+
+// waitingStatuses are the GitLab pipeline and job statuses before running.
+var waitingStatuses = map[string]bool{
+	"created": true, "waiting_for_resource": true, "preparing": true, "pending": true, "scheduled": true, "manual": true,
 }
 
 func errored(run *tfe.Run, reason string) *tfe.Run {
@@ -220,21 +272,11 @@ func fillCounts(run *tfe.Run, sum *Summary) {
 	run.Plan.ResourceImports = sum.Import
 }
 
-// fetchSummary returns the summary of the run's job. A non-empty reason
-// means the pipeline finished without a summary TFBuddy accepts; an error
-// means GitLab could not be read.
-func (c *Client) fetchSummary(ctx context.Context, projectID, pipelineID int, rmd runstream.RunMetadata) (raw []byte, sum *Summary, reason string, err error) {
-	job, err := c.job(ctx, projectID, pipelineID, rmd.GetAction())
-	if err != nil {
-		return nil, nil, "", err
-	}
+// fetchSummary returns the summary of the run's job, which succeeded. A
+// non-empty reason means there is no summary TFBuddy accepts; an error means
+// GitLab could not be read.
+func (c *Client) fetchSummary(ctx context.Context, projectID int, job *Job, rmd runstream.RunMetadata) (raw []byte, sum *Summary, reason string, err error) {
 	name := JobName(rmd.GetAction())
-	if job == nil {
-		return nil, nil, fmt.Sprintf("The pipeline has no %s job, so there is no plan to show.", name), nil
-	}
-	if job.Status != "success" {
-		return nil, nil, fmt.Sprintf("The %s job has status %q.", name, job.Status), nil
-	}
 	raw, err = c.api.GetJobArtifact(ctx, projectID, job.ID, SummaryArtifactPath, MaxSummaryBytes+1)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil, fmt.Sprintf("The %s job succeeded but has no %s artifact. TFBuddy does not report a plan it cannot read.", name, SummaryArtifactPath), nil
@@ -262,15 +304,6 @@ func (c *Client) job(ctx context.Context, projectID, pipelineID int, action stri
 		}
 	}
 	return latest, nil
-}
-
-// failedJobs names the job that failed, for the merge request note.
-func (c *Client) failedJobs(ctx context.Context, projectID, pipelineID int, action string) string {
-	job, err := c.job(ctx, projectID, pipelineID, action)
-	if err == nil && job != nil && job.Status == "failed" {
-		return fmt.Sprintf("The %s job failed. Its log is in the pipeline.", JobName(action))
-	}
-	return "The pipeline failed. Its jobs' logs say why."
 }
 
 // ExpectationFor is what a run's summary must match.
