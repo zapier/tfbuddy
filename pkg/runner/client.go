@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"strings"
 	"time"
 
 	"github.com/hashicorp/go-tfe"
@@ -26,72 +25,18 @@ type MetadataReader interface {
 	GetRunMeta(runID string) (runstream.RunMetadata, error)
 }
 
-// ErrNoApplyIdentity means runner mode has no apply-only GitLab identity
-// (TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN is empty or is TFBuddy's own token), so
-// it refuses every apply. It never falls back to TFBuddy's own token.
-var ErrNoApplyIdentity = errors.New("runner mode has no separate apply identity (TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN)")
-
-// BranchMovedError is returned by StartPipeline when GitLab created the
-// pipeline on another commit than the one TFBuddy asked for: the branch moved
-// between the merge request event and the pipeline. The CI job refuses a
-// TFR_SHA that is not its own commit, so TFBuddy reports the run as failed at
-// once instead of polling the pipeline to a generic failure.
-type BranchMovedError struct {
-	Action string
-	// SHA is the commit TFBuddy asked the pipeline to run.
-	SHA string
-	// PipelineSHA is the commit GitLab created the pipeline on.
-	PipelineSHA string
-	PipelineURL string
-}
-
-func (e *BranchMovedError) Error() string {
-	return fmt.Sprintf("branch moved, plan again: this %s was for commit %s, but the branch was already at %s when TFBuddy created the pipeline (%s), and its job does not run a commit it was not asked for",
-		e.Action, shortSHA(e.SHA), shortSHA(e.PipelineSHA), e.PipelineURL)
-}
-
 // Client runs and reads runner pipelines through the GitLab API.
 type Client struct {
-	api GitLabAPI
-	// apply creates apply pipelines, as an identity of its own; nil when
-	// none is configured, and then every apply is refused.
-	apply    PipelineCreator
+	api      GitLabAPI
 	meta     MetadataReader
 	settings Settings
 	now      func() time.Time
 }
 
-// NewClient returns a Client. api is TFBuddy's own GitLab access: it reads
-// roots and pipelines and creates plan pipelines. apply creates apply
-// pipelines only, as a separate GitLab identity, so a pipeline that runs
-// with TFBuddy's own identity can never pass a trust meant for applies; pass
-// nil when there is none. meta is read by GetRun, which only has the run ID,
-// to learn the workspace, action and commit the run is for.
-func NewClient(api GitLabAPI, apply PipelineCreator, meta MetadataReader, settings Settings) *Client {
-	return &Client{api: api, apply: apply, meta: meta, settings: settings, now: time.Now}
-}
-
-// CanApply returns ErrNoApplyIdentity when there is no apply identity.
-func (c *Client) CanApply() error {
-	if c.apply == nil {
-		return ErrNoApplyIdentity
-	}
-	return nil
-}
-
-// creator returns the identity that creates action's pipeline.
-func (c *Client) creator(action string) (PipelineCreator, error) {
-	switch action {
-	case ActionPlan:
-		return c.api, nil
-	case ActionApply:
-		if c.apply == nil {
-			return nil, ErrNoApplyIdentity
-		}
-		return c.apply, nil
-	default:
-		return nil, fmt.Errorf("action %q is neither plan nor apply", action)
-	}
+// NewClient returns a Client. meta is read by GetRun, which only has the run
+// ID, to learn the workspace, action and commit the run is for.
+func NewClient(api GitLabAPI, meta MetadataReader, settings Settings) *Client {
+	return &Client{api: api, meta: meta, settings: settings, now: time.Now}
 }
 
 // DetectBackend reads the Terraform files directly in dir at sha and reports
@@ -122,31 +67,25 @@ func (c *Client) DetectBackend(ctx context.Context, project, dir, sha string) (D
 }
 
 // StartPipeline creates the pipeline for req and returns it as a pending run.
-// A plan pipeline is created with TFBuddy's own GitLab access, an apply
-// pipeline with the apply identity only. When GitLab creates the pipeline on
-// another commit than req.SHA, it returns a *BranchMovedError.
 func (c *Client) StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.Run, error) {
 	if err := req.Validate(); err != nil {
 		return nil, fmt.Errorf("refusing to create a pipeline: %w", err)
 	}
-	creator, err := c.creator(req.Action)
-	if err != nil {
-		return nil, fmt.Errorf("refusing to create a pipeline: %w", err)
-	}
-	p, err := creator.CreatePipeline(ctx, req.Project, req.Ref, req.Variables())
+	p, err := c.api.CreatePipeline(ctx, req.Project, req.Ref, req.Variables())
 	if err != nil {
 		return nil, err
 	}
 	if p.ID <= 0 || p.ProjectID <= 0 {
 		return nil, fmt.Errorf("GitLab returned a pipeline without an ID")
 	}
-	pipelinesCreated.WithLabelValues(req.Action).Inc()
-	if p.SHA != "" && !strings.EqualFold(p.SHA, req.SHA) {
+	if p.SHA != "" && p.SHA != req.SHA {
+		// The branch moved between the merge request event and the pipeline.
+		// The job runs TFR_SHA, and TFBuddy only accepts a summary for it.
 		log.Warn().Str("project", req.Project).Int("pipeline", p.ID).
-			Str("pipelineSHA", p.SHA).Str("sha", req.SHA).Str("action", req.Action).
-			Msg("runner pipeline was created on another commit than the one it was asked to run")
-		return nil, &BranchMovedError{Action: req.Action, SHA: req.SHA, PipelineSHA: p.SHA, PipelineURL: p.WebURL}
+			Str("pipelineSHA", p.SHA).Str("sha", req.SHA).
+			Msg("runner pipeline was created on a newer commit than the one it runs")
 	}
+	pipelinesCreated.WithLabelValues(req.Action).Inc()
 	run := baseRun(NewRunID(p.ProjectID, p.ID), req.Organization, req.Workspace, req.Action, p.WebURL)
 	run.Status = tfe.RunPending
 	return run, nil

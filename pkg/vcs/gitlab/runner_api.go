@@ -29,41 +29,6 @@ type runnerAPI struct {
 
 var _ runner.GitLabAPI = (*runnerAPI)(nil)
 
-// ErrSameApplyToken means the runner apply token is TFBuddy's own GitLab
-// token, which would let a plan pipeline pass a trust meant for applies.
-var ErrSameApplyToken = errors.New("the runner apply token is TFBuddy's own GitLab token: runner applies need a separate GitLab identity")
-
-// RunnerApplyAPI returns what runner mode creates apply pipelines with: a
-// GitLab client of its own, on the same GitLab as c, authenticated with the
-// apply-only identity's token. It can only create pipelines; runner mode
-// reads every pipeline, job and artifact with TFBuddy's own client.
-//
-// It refuses an empty token (runner.ErrNoApplyIdentity) and TFBuddy's own
-// token (ErrSameApplyToken), so an apply never runs as the identity that
-// creates plan pipelines. Its errors never contain the token.
-func (c *GitlabClient) RunnerApplyAPI(token string) (runner.PipelineCreator, error) {
-	if token == "" {
-		return nil, runner.ErrNoApplyIdentity
-	}
-	if token == c.token {
-		return nil, ErrSameApplyToken
-	}
-	client, err := gogitlab.NewClient(token, gogitlab.WithBaseURL(c.client.BaseURL().String()))
-	if err != nil {
-		return nil, errors.New("could not create the runner apply GitLab client")
-	}
-	return runnerApplyAPI{api: &runnerAPI{client: client}}, nil
-}
-
-// runnerApplyAPI exposes only CreatePipeline of the apply identity's client.
-type runnerApplyAPI struct {
-	api *runnerAPI
-}
-
-func (a runnerApplyAPI) CreatePipeline(ctx context.Context, project, ref string, vars []runner.Variable) (*runner.Pipeline, error) {
-	return a.api.CreatePipeline(ctx, project, ref, vars)
-}
-
 func notFound(resp *gogitlab.Response, err error) bool {
 	return errors.Is(err, gogitlab.ErrNotFound) || (resp != nil && resp.StatusCode == http.StatusNotFound)
 }

@@ -36,7 +36,6 @@ type fakeRunner struct {
 	detection runner.Detection
 	detectErr error
 	startErr  error
-	applyErr  error
 	locks     *memLocks
 
 	mu       sync.Mutex
@@ -52,8 +51,6 @@ func (f *fakeRunner) DetectBackend(_ context.Context, project, dir, sha string) 
 	f.detected = append(f.detected, project+" "+dir+" "+sha)
 	return f.detection, f.detectErr
 }
-
-func (f *fakeRunner) CanApply() error { return f.applyErr }
 
 func (f *fakeRunner) StartPipeline(_ context.Context, req runner.PipelineRequest) (*tfe.Run, error) {
 	f.mu.Lock()
@@ -350,76 +347,6 @@ func TestRunnerMode_PipelineCreateFailureIsANote(t *testing.T) {
 	require.Len(t, tfr, 1)
 	assert.Equal(t, vcs.CommitStateFailed, tfr[0].State)
 	assert.Contains(t, tfr[0].Description, "could not create the runner pipeline")
-}
-
-func TestRunnerMode_ApplyWithoutApplyIdentityIsRefused(t *testing.T) {
-	rt := newRunnerTest(t)
-	rt.noTFC()
-	rt.fake.applyErr = runner.ErrNoApplyIdentity
-
-	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.ApplyAction, TriggerSource: tfc_trigger.CommentTrigger}).
-		TriggerTFCEvents(context.Background())
-	require.NoError(t, err)
-	require.Len(t, result.Errored, 1)
-	assert.Contains(t, result.Errored[0].Error, "refusing to Apply changes to runner workspace service-tfbuddy")
-	assert.Contains(t, result.Errored[0].Error, "runner mode has no separate apply identity (TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN)")
-	assert.Contains(t, result.Errored[0].Error, "never creates an apply pipeline with its own GitLab token")
-	assert.Empty(t, rt.fake.started, "no apply pipeline without the apply identity")
-	assert.Empty(t, rt.fake.locks.holder("zapier-test", "service-tfbuddy"), "the refusal comes before the lock")
-
-	tfr, tfc := rt.runnerStatuses()
-	assert.Empty(t, tfc)
-	require.Len(t, tfr, 1)
-	assert.Equal(t, vcs.CommitStateFailed, tfr[0].State)
-	assert.Equal(t, "apply", tfr[0].Action)
-}
-
-func TestRunnerMode_PlanWithoutApplyIdentityStillRuns(t *testing.T) {
-	rt := newRunnerTest(t)
-	rt.noTFC()
-	rt.fake.applyErr = runner.ErrNoApplyIdentity
-	rt.expectStart("plan")
-	rt.suite.MockStreamClient.EXPECT().AddRunMeta(gomock.Any()).Return(nil)
-	task := mocks.NewMockRunPollingTask(rt.ctrl)
-	task.EXPECT().Schedule(gomock.Any()).Return(nil)
-	rt.suite.MockStreamClient.EXPECT().NewTFRunPollingTask(gomock.Any(), time.Second).Return(task)
-
-	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.CommentTrigger}).
-		TriggerTFCEvents(context.Background())
-	require.NoError(t, err)
-	assert.Empty(t, result.Errored)
-	require.Len(t, rt.fake.started, 1)
-	assert.Equal(t, "plan", rt.fake.started[0].Action)
-}
-
-func TestRunnerMode_BranchMovedFailsAtOnce(t *testing.T) {
-	rt := newRunnerTest(t)
-	rt.noTFC()
-	rt.expectStart("plan")
-	rt.fake.startErr = &runner.BranchMovedError{
-		Action: "plan", SHA: runnerSHA, PipelineSHA: "fedcba9876543210fedcba9876543210fedcba98",
-		PipelineURL: "https://gitlab.com/zapier/tfbuddy/-/pipelines/456",
-	}
-	var reply string
-	rt.suite.MockGitClient.EXPECT().AddMergeRequestDiscussionReply(gomock.Any(), 101, "zapier/tfbuddy", "201", gomock.Any()).
-		DoAndReturn(func(_ context.Context, _ int, _, _, body string) (vcs.MRNote, error) {
-			reply = body
-			return nil, nil
-		})
-
-	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.MergeRequestEventTrigger}).
-		TriggerTFCEvents(context.Background())
-	require.NoError(t, err)
-	require.Len(t, result.Errored, 1)
-	assert.True(t, strings.HasPrefix(reply, ":no_entry: branch moved, plan again:"), reply)
-	assert.NotContains(t, reply, "could not create", "the pipeline was created; the branch moved")
-	assert.Contains(t, reply, "https://gitlab.com/zapier/tfbuddy/-/pipelines/456")
-
-	tfr, tfc := rt.runnerStatuses()
-	assert.Empty(t, tfc)
-	require.Len(t, tfr, 1)
-	assert.Equal(t, vcs.CommitStateFailed, tfr[0].State)
-	assert.True(t, strings.HasPrefix(tfr[0].Description, "branch moved, plan again"), tfr[0].Description)
 }
 
 func TestRunnerMode_DetectionErrorFailsClosed(t *testing.T) {

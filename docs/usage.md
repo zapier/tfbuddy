@@ -81,7 +81,6 @@ The full list of supported environment variables and flags is described below:
 |`TFBUDDY_RUNNER_ENABLED`|`--runner-enabled`|Proof of concept, off by default. Plan and apply the workspaces on `TFBUDDY_RUNNER_WORKSPACES` whose root declares `backend "s3"` in a GitLab CI pipeline of the merge request's project instead of Terraform Cloud. When false, TFBuddy never reads a root's backend and every workspace runs in Terraform Cloud. See Runner mode.|`false`|
 |`TFBUDDY_RUNNER_WORKSPACES`|`--runner-workspaces`|Comma-separated workspaces runner mode may take over, when `TFBUDDY_RUNNER_ENABLED` is true. Entries without an organization use the default Terraform Cloud organization. A listed workspace runs in a pipeline only while its root declares `backend "s3"`; otherwise it runs in Terraform Cloud as before.||
 |`TFBUDDY_RUNNER_PIPELINE_TIMEOUT`|`--runner-pipeline-timeout`|How long a runner pipeline may take, from its creation, before TFBuddy reports the run as errored. TFBuddy does not cancel the pipeline. Accepts a Go duration string (e.g. 60m).|`1h0m0s`|
-|`TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN`|`--runner-apply-gitlab-token`|GitLab token of a separate, apply-only identity. Runner mode creates apply pipelines (`TFR_ACTION=apply`) with it, and only after the usual `tfc apply` checks pass; plan pipelines, notes and statuses keep TFBuddy's own token. When it is empty, or is TFBuddy's own token, runner mode refuses every `tfc apply` on a runner workspace and never uses TFBuddy's own token for one. Make this identity the only deployer of the protected environment the apply job uses. See Runner mode.||
 <!-- END GENERATED CONFIGURATION -->
 
 For sensitive environment variables use `secrets.envs` which can contain a list of key/value pairs
@@ -360,7 +359,6 @@ GitLab only.
 | `TFBUDDY_RUNNER_ENABLED=true` | Turns runner mode on. When it is false (the default) TFBuddy behaves exactly as without it: it never reads a root's backend and creates no runner NATS bucket. |
 | `TFBUDDY_RUNNER_WORKSPACES` | The workspaces runner mode may take over, for example `services-example-staging-us-east-1`. Entries without an organization use `TFBUDDY_DEFAULT_TFC_ORGANIZATION`. |
 | `TFBUDDY_RUNNER_PIPELINE_TIMEOUT` | How long a pipeline may take before TFBuddy reports the run as errored (default `60m`). TFBuddy does not cancel it. |
-| `TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN` | The token of the apply identity (see below). Set it from a secret, never on the command line. Without it plans still run, and every `tfc apply` on a runner workspace is refused with a note. |
 
 A listed workspace runs in runner mode only while its root directory declares
 `backend "s3"` in a `terraform` block at the merge request's head commit.
@@ -371,36 +369,6 @@ Terraform Cloud, as before. If the files cannot be read or parsed, or declare
 more than one backend, TFBuddy runs nothing for that workspace and says why:
 running it in Terraform Cloud after its state moved to S3 would use the old
 state.
-
-#### The apply identity
-
-A pipeline TFBuddy creates runs the source branch's own CI configuration and
-Terraform code, and every job in it can request an ID token that names the
-GitLab user who created the pipeline. If plan and apply pipelines were created
-by the same user, code in a merge request could use a plan pipeline's token to
-get apply credentials before anyone approved it. So runner mode creates the two
-with different GitLab identities:
-
-* Plan pipelines, every read, notes and commit statuses use TFBuddy's own
-  token (`GITLAB_TOKEN`).
-* Apply pipelines (`TFR_ACTION=apply`) are created only with
-  `TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN`, and only after the `tfc apply` checks
-  (Draft, approvals, conflicts, pipeline) pass. TFBuddy never falls back to its
-  own token: when the apply token is empty, or is TFBuddy's own token, it
-  refuses the apply before taking the lock and says so in the merge request.
-
-To set it up:
-
-1. Create a GitLab identity used for nothing else, for example a project access
-   token or a service account in the project that runs the pipelines, with the
-   Developer role and the `api` scope.
-2. Make it the only identity allowed to deploy to the protected environment the
-   `tfr:apply` job uses. TFBuddy's own user must not be able to deploy there.
-3. Bind the apply credentials to it. For an AWS role assumed with the GitLab ID
-   token, the trust policy checks the token's `user_id` claim against this
-   identity's GitLab user ID (with `project_id` and `pipeline_source` `api`),
-   never TFBuddy's own user ID. Do the same for any other secret store the
-   apply job reads. A plan trust may check TFBuddy's own user ID.
 
 #### What happens
 
@@ -413,8 +381,8 @@ To set it up:
   plan counts as a change and waits for an apply.
 * **Apply** (`tfc apply`): the same Draft, approval, conflict and pipeline
   checks as for Terraform Cloud, then a pipeline with `TFR_ACTION=apply` at the
-  merge request's head commit, created by the apply identity and read from the
-  `tfr:apply` job. Auto-merge works as for Terraform Cloud.
+  merge request's head commit, read from the `tfr:apply` job. Auto-merge works
+  as for Terraform Cloud.
 * **Locks**: `tfc apply` locks a runner workspace for its merge request in the
   `RUNNER_LOCKS` NATS KV bucket instead of a `tfbuddylock-<iid>` tag. Taking it
   is atomic. It is released when the merge request merges or closes, or by
@@ -425,10 +393,6 @@ To set it up:
   missing `tfr:<action>` job or artifact, a summary that doesn't match, or a
   pipeline that runs past the timeout. TFBuddy never reports a plan it can't
   read.
-* **Branch moved**: when GitLab creates the pipeline on a newer commit than the
-  one TFBuddy asked for, because the branch moved in between, TFBuddy fails the
-  run at once with "branch moved, plan again" instead of waiting for the job
-  to fail.
 
 #### The CI contract
 
@@ -441,7 +405,7 @@ merge request's source branch, and these variables:
 | `TFR_DIR` | The root directory, for example `services/example/staging/us-east-1` |
 | `TFR_WORKSPACE` | The workspace name |
 | `TFR_MR_IID` | The merge request IID |
-| `TFR_SHA` | The commit the job must plan or apply. The job must refuse to run when it is not `CI_COMMIT_SHA`. TFBuddy also stops tracking a pipeline GitLab created on another commit and reports "branch moved, plan again". |
+| `TFR_SHA` | The commit the job must plan or apply. The branch may have moved since, so the job runs this commit, not the branch head. |
 
 The `tfr:plan` or `tfr:apply` job writes `tfr-summary.json` as an artifact:
 
