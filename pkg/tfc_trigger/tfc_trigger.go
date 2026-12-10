@@ -786,11 +786,16 @@ func (t *TFCTrigger) postPendingStatusForAction(ctx context.Context, ws *TFCWork
 // delivery is ACKed and never redelivered, and without this the merge request
 // event path would disclose nothing at all.
 func (t *TFCTrigger) postWorkspaceStatusForAll(ctx context.Context, workspaces []*TFCWorkspace, state vcs.CommitState, description string) {
+	runnerRoots := t.runnerRoots(ctx, workspaces)
 	// These writes are back to back with no work between them, so one budget
 	// covers the batch.
 	ctx, cancel := context.WithTimeout(ctx, statusWriteBudget)
 	defer cancel()
 	for _, ws := range workspaces {
+		if runnerRoots[ws.Name] {
+			t.postRunnerWorkspaceStatus(ctx, ws, state, description)
+			continue
+		}
 		t.postWorkspaceStatus(ctx, ws, state, description)
 	}
 }

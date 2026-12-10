@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"sync"
 
@@ -244,19 +243,23 @@ func (a *runnerAPI) GetJobArtifact(ctx context.Context, projectID, jobID int, fi
 	ctx, span := otel.Tracer("TFC").Start(ctx, "runner.GetJobArtifact")
 	defer span.End()
 
+	u := fmt.Sprintf("projects/%d/jobs/%d/artifacts/%s", projectID, jobID, file)
 	return backoff.RetryWithData(func() ([]byte, error) {
-		r, resp, err := a.client.Jobs.DownloadSingleArtifactsFile(projectID, jobID, file, gogitlab.WithContext(ctx))
+		req, err := a.client.NewRequest(http.MethodGet, u, nil, []gogitlab.RequestOptionFunc{gogitlab.WithContext(ctx)})
 		if err != nil {
-			if notFound(resp, err) {
+			return nil, backoff.Permanent(err)
+		}
+		// Streamed into a capped buffer: the library's helper holds the whole
+		// artifact in memory.
+		buf := &cappedBuffer{max: maxBytes}
+		resp, err := a.client.Do(req, buf)
+		if err != nil && !errors.Is(err, errCapReached) {
+			if notFound(resp, err) || (resp != nil && resp.StatusCode == http.StatusForbidden) {
 				return nil, backoff.Permanent(runner.ErrNotFound)
 			}
 			return nil, permanentError(resp, err)
 		}
-		b, err := io.ReadAll(io.LimitReader(r, maxBytes))
-		if err != nil {
-			return nil, backoff.Permanent(fmt.Errorf("could not read %s: %w", file, err))
-		}
-		return b, nil
+		return buf.b.Bytes(), nil
 	}, createBackOffWithRetries(ctx))
 }
 

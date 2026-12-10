@@ -186,11 +186,10 @@ func (c *Client) read(ctx context.Context, runID string) (*tfe.Run, []byte, erro
 
 	// The job decides, not the pipeline: TFBuddy's own statuses can land on
 	// the runner pipeline and hold or fail it.
+	// Read failures stay retryable: an errored verdict that a later read
+	// turns into success would leave the run unreported.
 	job, err := c.job(ctx, projectID, pipelineID, action)
 	if err != nil {
-		if timedOut {
-			return errored(run, fmt.Sprintf("could not read the jobs of the pipeline for %s: %v", c.settings.PipelineTimeout, err)), nil, nil
-		}
 		return nil, nil, err
 	}
 	name := JobName(action)
@@ -225,9 +224,6 @@ func (c *Client) read(ctx context.Context, runID string) (*tfe.Run, []byte, erro
 		case job.Status == "success":
 			raw, sum, reason, err := c.fetchSummary(ctx, projectID, job, rmd)
 			if err != nil {
-				if timedOut {
-					return errored(run, fmt.Sprintf("could not read %s for %s: %v", SummaryArtifactPath, c.settings.PipelineTimeout, err)), nil, nil
-				}
 				return nil, nil, err
 			}
 			if reason != "" {

@@ -435,3 +435,25 @@ func TestRunnerAPIGetFileStopsAtTheLimit(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, b, 101, "an oversized file is cut at the limit, so the caller refuses it")
 }
+
+func TestRunnerAPIGetJobArtifactIsCapped(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch rawPath(r) {
+		case "/api/v4/projects/123/jobs/7/artifacts/tfr-summary.json":
+			w.Write([]byte(strings.Repeat("{", 4096)))
+		case "/api/v4/projects/123/jobs/8/artifacts/tfr-summary.json":
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+	api := newTestClient(t, srv.URL).RunnerAPI()
+
+	b, err := api.GetJobArtifact(context.Background(), 123, 7, "tfr-summary.json", 101)
+	require.NoError(t, err)
+	assert.Len(t, b, 101, "an oversized artifact is cut at the limit, so the caller refuses it")
+
+	_, err = api.GetJobArtifact(context.Background(), 123, 8, "tfr-summary.json", 101)
+	assert.True(t, errors.Is(err, runner.ErrNotFound), "got %v", err)
+}

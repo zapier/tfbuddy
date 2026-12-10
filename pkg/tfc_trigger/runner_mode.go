@@ -39,6 +39,22 @@ func (t *TFCTrigger) runnerModeFor(ctx context.Context, b runner.Backend, ws *TF
 	return d.Runner(), nil
 }
 
+// runnerRoots reports which workspaces run in runner mode, so their failure
+// statuses are TFR/ ones that a later runner run replaces. A root whose
+// backend can't be read counts as one.
+func (t *TFCTrigger) runnerRoots(ctx context.Context, workspaces []*TFCWorkspace) map[string]bool {
+	b, ok := t.runnerBackend()
+	if !ok {
+		return nil
+	}
+	roots := map[string]bool{}
+	for _, ws := range workspaces {
+		runnerMode, err := t.runnerModeFor(ctx, b, ws)
+		roots[ws.Name] = err != nil || runnerMode
+	}
+	return roots
+}
+
 // runnerDispatchError marks an error that already has a TFR/ status, so no
 // TFC/ status is added.
 type runnerDispatchError struct {

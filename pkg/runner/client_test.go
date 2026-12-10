@@ -292,11 +292,6 @@ func TestGetRunStatuses(t *testing.T) {
 			jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "success"}}, artifacts: map[int][]byte{7: []byte(`{"workspace":"x"}`)},
 			wantStatus: tfe.RunErrored, wantMsg: "was refused: unexpected tfr-summary.json: missing field(s)",
 		},
-		{
-			name: "artifact read keeps failing past the timeout", action: ActionPlan, pipeline: pipelineWith("success", 31*time.Minute),
-			jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "success"}}, artErr: errors.New("502 Bad Gateway"),
-			wantStatus: tfe.RunErrored, wantMsg: "could not read tfr-summary.json",
-		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -435,12 +430,26 @@ func TestGetRunPipelineGoneIsTerminal(t *testing.T) {
 	assert.Equal(t, exampleWS, run.Workspace.Name)
 }
 
-func TestGetRunJobsUnreadablePastTimeout(t *testing.T) {
+func TestGetRunReadFailuresStayRetryablePastTimeout(t *testing.T) {
 	gl := &fakeGitLab{pipeline: pipelineWith("running", 31*time.Minute), jobsErr: errors.New("502")}
-	run, err := newTestClient(gl, ActionPlan).GetRun(context.Background(), runID)
+	_, err := newTestClient(gl, ActionPlan).GetRun(context.Background(), runID)
+	assert.Error(t, err)
+
+	inTime := now.Add(-15 * time.Minute)
+	gl = &fakeGitLab{
+		pipeline: pipelineWith("success", 40*time.Minute),
+		jobs:     []Job{{ID: 7, Name: "tfr:plan", Status: "success", FinishedAt: inTime}},
+		artErr:   errors.New("502 Bad Gateway"),
+	}
+	c := newTestClient(gl, ActionPlan)
+	_, err = c.GetRun(context.Background(), runID)
+	require.Error(t, err, "a job that finished in time is not errored for a read failure")
+
+	gl.artErr = nil
+	gl.artifacts = map[int][]byte{7: planSummary(t)}
+	run, err := c.GetRun(context.Background(), runID)
 	require.NoError(t, err)
-	assert.Equal(t, tfe.RunErrored, run.Status)
-	assert.Contains(t, run.Message, "could not read the jobs")
+	assert.Equal(t, tfe.RunPlannedAndFinished, run.Status)
 }
 
 // Methods fakeTFC doesn't override panic on the nil embedded client.

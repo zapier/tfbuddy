@@ -423,6 +423,23 @@ func TestRunnerMode_SkippedPlanDetectionErrorFailsClosed(t *testing.T) {
 	assert.Equal(t, vcs.CommitStateFailed, tfr[0].State)
 }
 
+func TestRunnerMode_CloneFailurePostsRunnerStatus(t *testing.T) {
+	rt := newRunnerTest(t)
+	rt.noTFC()
+	rt.suite.MockGitClient.EXPECT().CloneMergeRequest(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(nil, errors.New("clone failed"))
+
+	_, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.CommentTrigger}).
+		TriggerTFCEvents(context.Background())
+	require.Error(t, err)
+
+	tfr, tfc := rt.runnerStatuses()
+	assert.Empty(t, tfc, "a TFC/ failure would outlive a successful runner retry")
+	require.Len(t, tfr, 1)
+	assert.Equal(t, vcs.CommitStateFailed, tfr[0].State)
+	assert.Contains(t, tfr[0].Description, "could not clone the repository")
+}
+
 func TestRunnerMode_DetectionErrorFailsClosed(t *testing.T) {
 	rt := newRunnerTest(t)
 	rt.noTFC()
