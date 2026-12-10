@@ -465,3 +465,57 @@ func TestRouter(t *testing.T) {
 	_, _, err = r.Locks().Get("zapier", exampleWS)
 	assert.Error(t, err)
 }
+
+// Once a run has timed out, every later read reports the timeout, whatever
+// the job did after it. A result within the timeout still counts when it
+// is read later.
+func TestGetRunTimeoutIsStable(t *testing.T) {
+	created := 40 * time.Minute // pipeline age; the timeout is 30m
+	late := now.Add(-5 * time.Minute)
+	inTime := now.Add(-15 * time.Minute)
+	tests := []struct {
+		name       string
+		pipeline   *Pipeline
+		jobs       []Job
+		wantStatus tfe.RunStatus
+	}{
+		{
+			name:       "job succeeded after the timeout",
+			pipeline:   pipelineWith("success", created),
+			jobs:       []Job{{ID: 7, Name: "tfr:plan", Status: "success", FinishedAt: late}},
+			wantStatus: tfe.RunErrored,
+		},
+		{
+			name:       "job canceled after the timeout",
+			pipeline:   pipelineWith("canceled", created),
+			jobs:       []Job{{ID: 7, Name: "tfr:plan", Status: "canceled", FinishedAt: late}},
+			wantStatus: tfe.RunErrored,
+		},
+		{
+			name: "pipeline canceled without a job after the timeout",
+			pipeline: func() *Pipeline {
+				p := pipelineWith("canceled", created)
+				p.FinishedAt = late
+				return p
+			}(),
+			wantStatus: tfe.RunErrored,
+		},
+		{
+			name:       "job succeeded within the timeout, read after it",
+			pipeline:   pipelineWith("success", created),
+			jobs:       []Job{{ID: 7, Name: "tfr:plan", Status: "success", FinishedAt: inTime}},
+			wantStatus: tfe.RunPlannedAndFinished,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gl := &fakeGitLab{pipeline: tt.pipeline, jobs: tt.jobs, artifacts: map[int][]byte{7: planSummary(t)}}
+			run, err := newTestClient(gl, ActionPlan).GetRun(context.Background(), runID)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantStatus, run.Status)
+			if tt.wantStatus == tfe.RunErrored {
+				assert.Contains(t, run.Message, "did not finish within 30m0s")
+			}
+		})
+	}
+}

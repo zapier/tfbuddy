@@ -181,6 +181,20 @@ func (c *Client) read(ctx context.Context, runID string) (*tfe.Run, []byte, erro
 	}
 	name := JobName(action)
 	pipelineDone := finishedStatuses[p.Status]
+	timeoutMsg := fmt.Sprintf("The pipeline did not finish within %s. TFBuddy did not cancel it: check it before you run `tfc %s` again.",
+		c.settings.PipelineTimeout, action)
+
+	// A result that came after the timeout does not count. Once TFBuddy has
+	// reported a timeout, a later read must say the same: a run that turned
+	// into a success would make the timeout event look stale, and with
+	// polling already stopped nothing would report the run at all.
+	finishedAt := p.FinishedAt
+	if job != nil {
+		finishedAt = job.FinishedAt
+	}
+	if !p.CreatedAt.IsZero() && !finishedAt.IsZero() && finishedAt.After(p.CreatedAt.Add(c.settings.PipelineTimeout)) {
+		return errored(run, timeoutMsg), nil, nil
+	}
 
 	if job == nil {
 		switch {
@@ -234,8 +248,7 @@ func (c *Client) read(ctx context.Context, runID string) (*tfe.Run, []byte, erro
 		}
 	}
 	if timedOut {
-		return errored(run, fmt.Sprintf("The pipeline did not finish within %s. TFBuddy did not cancel it: check it before you run `tfc %s` again.",
-			c.settings.PipelineTimeout, action)), nil, nil
+		return errored(run, timeoutMsg), nil, nil
 	}
 	return run, nil, nil
 }

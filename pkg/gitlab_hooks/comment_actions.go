@@ -9,6 +9,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/zapier/tfbuddy/pkg/allow_list"
 	"github.com/zapier/tfbuddy/pkg/comment_actions"
+	"github.com/zapier/tfbuddy/pkg/runner"
 	"github.com/zapier/tfbuddy/pkg/tfc_trigger"
 	"github.com/zapier/tfbuddy/pkg/vcs"
 	gitlab "gitlab.com/gitlab-org/api/client-go"
@@ -282,16 +283,29 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 			candidates = append(candidates, p)
 		}
 	}
+
+	var statuses []vcs.CommitJobStatus
+	if w.cfg.RunnerEnabled {
+		// A runner pipeline is TFBuddy's own Terraform run, not the
+		// project's CI. Without a merge request pipeline it would be the
+		// newest pipeline for the commit and hide a failed push pipeline.
+		if statuses, err = w.gl.GetCommitJobStatuses(ctx, proj, commitSHA); err != nil {
+			w.postErrorToMergeRequest(ctx, event, fmt.Errorf("could not get commit statuses from GitlabAPI: %v", err))
+			return false
+		}
+		candidates = withoutRunnerPipelines(candidates, statuses)
+	}
 	pipeline := vcs.SelectPipelineForCommit(candidates)
 	if pipeline == nil {
 		log.Debug().Str("project", proj).Str("commitSHA", commitSHA).Msg("no CI pipeline for commit, not gating apply")
 		return true
 	}
 
-	statuses, err := w.gl.GetCommitJobStatuses(ctx, proj, commitSHA)
-	if err != nil {
-		w.postErrorToMergeRequest(ctx, event, fmt.Errorf("could not get commit statuses from GitlabAPI: %v", err))
-		return false
+	if statuses == nil {
+		if statuses, err = w.gl.GetCommitJobStatuses(ctx, proj, commitSHA); err != nil {
+			w.postErrorToMergeRequest(ctx, event, fmt.Errorf("could not get commit statuses from GitlabAPI: %v", err))
+			return false
+		}
 	}
 
 	// Collect every outstanding job rather than returning on the first. Naming
@@ -334,4 +348,23 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 		vcs.DescribePipeline(pipeline), pipeline.GetStatus(), strings.Join(blocking, ", "),
 	))
 	return false
+}
+
+// withoutRunnerPipelines drops the pipelines that run a runner job
+// (tfr:plan or tfr:apply). Other pipelines created through the API stay:
+// they may be the project's real CI.
+func withoutRunnerPipelines(pipelines []vcs.ProjectPipeline, statuses []vcs.CommitJobStatus) []vcs.ProjectPipeline {
+	runnerPipelines := map[int]bool{}
+	for _, s := range statuses {
+		if s.GetName() == runner.JobName(runner.ActionPlan) || s.GetName() == runner.JobName(runner.ActionApply) {
+			runnerPipelines[s.GetPipelineID()] = true
+		}
+	}
+	out := make([]vcs.ProjectPipeline, 0, len(pipelines))
+	for _, p := range pipelines {
+		if !runnerPipelines[p.GetID()] {
+			out = append(out, p)
+		}
+	}
+	return out
 }

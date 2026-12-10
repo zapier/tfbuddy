@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/go-tfe"
 	"github.com/stretchr/testify/assert"
@@ -92,7 +93,7 @@ func TestRunnerAPIArtifactAndJobs(t *testing.T) {
 			json.NewEncoder(w).Encode(map[string]any{"id": 456, "project_id": 123, "status": "success", "web_url": "u"})
 		case path == "/api/v4/projects/123/pipelines/456/jobs":
 			json.NewEncoder(w).Encode([]map[string]any{
-				{"id": 7, "name": "tfr:plan", "status": "success"},
+				{"id": 7, "name": "tfr:plan", "status": "success", "finished_at": "2026-12-10T12:30:00Z"},
 				{"id": 8, "name": "fmt", "status": "success"},
 			})
 		case path == "/api/v4/projects/123/jobs/7/artifacts/tfr-summary.json":
@@ -115,7 +116,10 @@ func TestRunnerAPIArtifactAndJobs(t *testing.T) {
 
 	jobs, err := api.ListPipelineJobs(ctx, 123, 456)
 	require.NoError(t, err)
-	assert.Equal(t, []runner.Job{{ID: 7, Name: "tfr:plan", Status: "success"}, {ID: 8, Name: "fmt", Status: "success"}}, jobs)
+	assert.Equal(t, []runner.Job{
+		{ID: 7, Name: "tfr:plan", Status: "success", FinishedAt: time.Date(2026, 12, 10, 12, 30, 0, 0, time.UTC)},
+		{ID: 8, Name: "fmt", Status: "success"},
+	}, jobs)
 
 	b, err := api.GetJobArtifact(ctx, 123, 7, "tfr-summary.json", 1024)
 	require.NoError(t, err)

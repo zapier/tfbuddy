@@ -44,3 +44,48 @@ func TestCheckPipelineStatusRunnerStatuses(t *testing.T) {
 		})
 	}
 }
+
+// Without a merge request pipeline the newest pipeline for the commit is
+// the CI to judge. A runner pipeline is TFBuddy's own Terraform run, so it
+// must not hide a failed push pipeline; another API-created pipeline is
+// still the project's CI.
+func TestCheckPipelineStatusSkipsRunnerPipelines(t *testing.T) {
+	runnerPipeline := fakePipeline{id: 902, source: "api", status: "success"}
+	apiCI := fakePipeline{id: 901, source: "api", status: "failed"}
+	pushPipeline := fakePipeline{id: 900, source: "push", status: "failed"}
+
+	for _, tt := range []struct {
+		name      string
+		pipelines []vcs.ProjectPipeline
+		statuses  []vcs.CommitJobStatus
+	}{
+		{
+			name:      "newer runner pipeline does not hide a failed push pipeline",
+			pipelines: []vcs.ProjectPipeline{runnerPipeline, pushPipeline},
+			statuses: []vcs.CommitJobStatus{
+				fakeJobStatus{name: "tfr:plan", status: "success", pipelineID: 902},
+				fakeJobStatus{name: "lint", status: "failed", pipelineID: 900},
+			},
+		},
+		{
+			name:      "API-created CI that is not a runner pipeline is still judged",
+			pipelines: []vcs.ProjectPipeline{runnerPipeline, apiCI, pushPipeline},
+			statuses: []vcs.CommitJobStatus{
+				fakeJobStatus{name: "tfr:apply", status: "success", pipelineID: 902},
+				fakeJobStatus{name: "test", status: "failed", pipelineID: 901},
+				fakeJobStatus{name: "lint", status: "success", pipelineID: 900},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			f := newGateFixture(t, ctrl, true)
+			f.worker.cfg.RunnerEnabled = true
+			f.client.EXPECT().GetProjectSettings(gomock.Any(), gateProject).Return(fakeProjectSettings{true}, nil)
+			f.client.EXPECT().GetPipelinesForCommit(gomock.Any(), gateProject, gateCommitSHA).Return(tt.pipelines, nil)
+			f.client.EXPECT().GetCommitJobStatuses(gomock.Any(), gateProject, gateCommitSHA).Return(tt.statuses, nil)
+			f.client.EXPECT().CreateMergeRequestComment(gomock.Any(), gateMRIID, gateProject, gomock.Any()).Return(nil)
+			assert.False(t, f.worker.checkPipelineStatus(context.Background(), f.event, gateCommitSHA), "failed CI must refuse the apply")
+		})
+	}
+}

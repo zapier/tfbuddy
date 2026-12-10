@@ -35,6 +35,8 @@ type Pipeline struct {
 	SHA       string
 	WebURL    string
 	CreatedAt time.Time
+	// FinishedAt is zero until the pipeline finishes.
+	FinishedAt time.Time
 }
 
 // Job is the part of a GitLab CI job runner mode reads.
@@ -42,6 +44,8 @@ type Job struct {
 	ID     int
 	Name   string
 	Status string
+	// FinishedAt is zero until the job finishes.
+	FinishedAt time.Time
 }
 
 // Variable is one pipeline variable.

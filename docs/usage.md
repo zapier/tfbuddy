@@ -358,7 +358,7 @@ GitLab only.
 |---|---|
 | `TFBUDDY_RUNNER_ENABLED=true` | Turns runner mode on. When it is false (the default) TFBuddy behaves exactly as without it: it never reads a root's backend and creates no runner NATS bucket. |
 | `TFBUDDY_RUNNER_WORKSPACES` | The workspaces runner mode may take over, for example `services-example-staging-us-east-1`. Entries without an organization use `TFBUDDY_DEFAULT_TFC_ORGANIZATION`. |
-| `TFBUDDY_RUNNER_PIPELINE_TIMEOUT` | How long a pipeline may take before TFBuddy reports the run as errored (default `60m`). TFBuddy does not cancel it. |
+| `TFBUDDY_RUNNER_PIPELINE_TIMEOUT` | How long a pipeline may take before TFBuddy reports the run as errored (default `60m`). TFBuddy does not cancel it, and a result that comes after the timeout still counts as the timeout. |
 
 A listed workspace runs in runner mode only while its root directory declares
 `backend "s3"` in a `terraform` block at the merge request's head commit.
@@ -409,6 +409,12 @@ merge request's source branch, and these variables:
 | `TFR_WORKSPACE` | The workspace name |
 | `TFR_MR_IID` | The merge request IID |
 | `TFR_SHA` | The commit the job must plan or apply. The branch may have moved since, so the job runs this commit, not the branch head. |
+
+The `tfr:plan` and `tfr:apply` jobs must not be `interruptible`, and must share
+one `resource_group` per workspace with `process_mode: oldest_first`. TFBuddy
+does not serialize runs itself: the resource group runs a workspace's jobs one
+at a time, in the order TFBuddy created the pipelines, as Terraform Cloud queues
+a workspace's runs.
 
 The `tfr:plan` or `tfr:apply` job writes `tfr-summary.json` as an artifact:
 

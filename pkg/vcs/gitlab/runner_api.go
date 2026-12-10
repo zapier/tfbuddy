@@ -143,7 +143,11 @@ func (a *runnerAPI) ListPipelineJobs(ctx context.Context, projectID, pipelineID 
 				return nil, permanentError(resp, err)
 			}
 			for _, j := range page {
-				jobs = append(jobs, runner.Job{ID: j.ID, Name: j.Name, Status: j.Status})
+				job := runner.Job{ID: j.ID, Name: j.Name, Status: j.Status}
+				if j.FinishedAt != nil {
+					job.FinishedAt = *j.FinishedAt
+				}
+				jobs = append(jobs, job)
 			}
 			if resp.NextPage == 0 {
 				return jobs, nil
@@ -184,6 +188,9 @@ func toRunnerPipeline(p *gogitlab.Pipeline) *runner.Pipeline {
 	}
 	if p.CreatedAt != nil {
 		out.CreatedAt = *p.CreatedAt
+	}
+	if p.FinishedAt != nil {
+		out.FinishedAt = *p.FinishedAt
 	}
 	return out
 }
