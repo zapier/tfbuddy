@@ -27,6 +27,35 @@ type runnerAPI struct {
 
 var _ runner.GitLabAPI = (*runnerAPI)(nil)
 
+// ErrSameApplyToken means the apply token is TFBuddy's own token.
+var ErrSameApplyToken = errors.New("the runner apply token is TFBuddy's own GitLab token: runner applies need a separate GitLab identity")
+
+// RunnerApplyAPI returns a pipeline creator for the apply identity, on the
+// same GitLab as c. It refuses an empty token and TFBuddy's own token.
+func (c *GitlabClient) RunnerApplyAPI(token string) (runner.PipelineCreator, error) {
+	if token == "" {
+		return nil, runner.ErrNoApplyIdentity
+	}
+	if token == c.token {
+		return nil, ErrSameApplyToken
+	}
+	client, err := gogitlab.NewClient(token, gogitlab.WithBaseURL(c.client.BaseURL().String()))
+	if err != nil {
+		// The client library's error could carry request details; never the token.
+		return nil, errors.New("could not create the runner apply GitLab client")
+	}
+	return runnerApplyAPI{api: &runnerAPI{client: client}}, nil
+}
+
+// runnerApplyAPI can only create pipelines.
+type runnerApplyAPI struct {
+	api *runnerAPI
+}
+
+func (a runnerApplyAPI) CreatePipeline(ctx context.Context, project, ref string, vars []runner.Variable) (*runner.Pipeline, error) {
+	return a.api.CreatePipeline(ctx, project, ref, vars)
+}
+
 func notFound(resp *gogitlab.Response, err error) bool {
 	return errors.Is(err, gogitlab.ErrNotFound) || (resp != nil && resp.StatusCode == http.StatusNotFound)
 }

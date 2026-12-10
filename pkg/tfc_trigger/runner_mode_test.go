@@ -33,6 +33,7 @@ type fakeRunner struct {
 	detection runner.Detection
 	detectErr error
 	startErr  error
+	applyErr  error
 	locks     *memLocks
 
 	mu       sync.Mutex
@@ -48,6 +49,8 @@ func (f *fakeRunner) DetectBackend(_ context.Context, project, dir, sha string) 
 	f.detected = append(f.detected, project+" "+dir+" "+sha)
 	return f.detection, f.detectErr
 }
+
+func (f *fakeRunner) CanApply() error { return f.applyErr }
 
 func (f *fakeRunner) StartPipeline(_ context.Context, req runner.PipelineRequest) (*tfe.Run, error) {
 	f.mu.Lock()
@@ -344,6 +347,45 @@ func TestRunnerMode_PipelineCreateFailureIsANote(t *testing.T) {
 	require.Len(t, tfr, 1)
 	assert.Equal(t, vcs.CommitStateFailed, tfr[0].State)
 	assert.Contains(t, tfr[0].Description, "could not create the runner pipeline")
+}
+
+func TestRunnerMode_ApplyWithoutApplyIdentityIsRefused(t *testing.T) {
+	rt := newRunnerTest(t)
+	rt.noTFC()
+	rt.fake.applyErr = runner.ErrNoApplyIdentity
+
+	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.ApplyAction, TriggerSource: tfc_trigger.CommentTrigger}).
+		TriggerTFCEvents(context.Background())
+	require.NoError(t, err)
+	require.Len(t, result.Errored, 1)
+	assert.Contains(t, result.Errored[0].Error, "refusing to Apply changes to runner workspace service-tfbuddy")
+	assert.Contains(t, result.Errored[0].Error, "TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN")
+	assert.Empty(t, rt.fake.started)
+	assert.Empty(t, rt.fake.locks.holder("zapier-test", "service-tfbuddy"), "refused before the lock")
+
+	tfr, tfc := rt.runnerStatuses()
+	assert.Empty(t, tfc)
+	require.Len(t, tfr, 1)
+	assert.Equal(t, vcs.CommitStateFailed, tfr[0].State)
+	assert.Equal(t, "apply", tfr[0].Action)
+}
+
+func TestRunnerMode_PlanWithoutApplyIdentityStillRuns(t *testing.T) {
+	rt := newRunnerTest(t)
+	rt.noTFC()
+	rt.fake.applyErr = runner.ErrNoApplyIdentity
+	rt.expectStart("plan")
+	rt.suite.MockStreamClient.EXPECT().AddRunMeta(gomock.Any()).Return(nil)
+	task := mocks.NewMockRunPollingTask(rt.ctrl)
+	task.EXPECT().Schedule(gomock.Any()).Return(nil)
+	rt.suite.MockStreamClient.EXPECT().NewTFRunPollingTask(gomock.Any(), time.Second).Return(task)
+
+	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.CommentTrigger}).
+		TriggerTFCEvents(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, result.Errored)
+	require.Len(t, rt.fake.started, 1)
+	assert.Equal(t, "plan", rt.fake.started[0].Action)
 }
 
 func TestRunnerMode_DetectionErrorFailsClosed(t *testing.T) {

@@ -81,6 +81,7 @@ The full list of supported environment variables and flags is described below:
 |`TFBUDDY_RUNNER_ENABLED`|`--runner-enabled`|Proof of concept. Plan and apply the workspaces on `TFBUDDY_RUNNER_WORKSPACES` whose root declares `backend "s3"` in a GitLab CI pipeline instead of Terraform Cloud. See Runner mode.|`false`|
 |`TFBUDDY_RUNNER_WORKSPACES`|`--runner-workspaces`|Comma-separated workspaces runner mode may take over. Entries without an organization use the default Terraform Cloud organization.||
 |`TFBUDDY_RUNNER_PIPELINE_TIMEOUT`|`--runner-pipeline-timeout`|How long a runner pipeline may take before TFBuddy reports the run as errored. TFBuddy does not cancel it.|`1h0m0s`|
+|`TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN`|`--runner-apply-gitlab-token`|GitLab token of a separate identity that runner mode uses only to create apply pipelines. When it is empty or TFBuddy's own token, every runner apply is refused.||
 <!-- END GENERATED CONFIGURATION -->
 
 For sensitive environment variables use `secrets.envs` which can contain a list of key/value pairs
@@ -364,6 +365,7 @@ a valid summary, it reports a failure and never falls back to Terraform Cloud.
 | `TFBUDDY_RUNNER_ENABLED` | `true` turns runner mode on. Default `false`. |
 | `TFBUDDY_RUNNER_WORKSPACES` | Workspaces runner mode may take over (`name` or `org/name`). |
 | `TFBUDDY_RUNNER_PIPELINE_TIMEOUT` | When an unfinished pipeline is reported as errored. Default `60m`. TFBuddy doesn't cancel it. |
+| `TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN` | Token of a separate GitLab identity, used only to create apply pipelines. Without it, every runner apply is refused. Set it from a secret. |
 
 #### Turning it on
 
@@ -392,7 +394,12 @@ a valid summary, it reports a failure and never falls back to Terraform Cloud.
    Resource actions are `create`, `update`, `delete`, `replace` and `import`,
    and the counts must match the list (`add` = creates + replaces, `destroy` =
    deletes + replaces). No attribute values.
-3. Set the settings above and deploy TFBuddy.
+3. Create a GitLab identity used only for applies (a project access token or
+   service account with the Developer role and `api` scope). Make it the only
+   deployer of the protected environment `tfr:apply` uses, and bind the cloud
+   apply credentials to its `user_id` claim, never to TFBuddy's own user.
+   Plans, notes and statuses keep TFBuddy's own token.
+4. Set the settings above and deploy TFBuddy.
 
 Not supported: cost estimates, policy checks, `-t`/`-v`, `tfc lock`, GitHub,
 merge requests from forks, and workspaces at the repository root.

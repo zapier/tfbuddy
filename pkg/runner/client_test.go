@@ -36,6 +36,16 @@ type createdPipeline struct {
 	vars         []Variable
 }
 
+type fakeApplyAPI struct {
+	created []createdPipeline
+}
+
+func (f *fakeApplyAPI) CreatePipeline(_ context.Context, project, ref string, vars []Variable) (*Pipeline, error) {
+	f.created = append(f.created, createdPipeline{project: project, ref: ref, vars: vars})
+	return &Pipeline{ID: 789, ProjectID: 123, Status: "created", Ref: ref, SHA: testSHA,
+		WebURL: "https://gitlab.com/example/terraform/-/pipelines/789"}, nil
+}
+
 func (f *fakeGitLab) ListDirectoryFiles(_ context.Context, _, dir, _ string) ([]string, error) {
 	if f.listErr != nil {
 		return nil, f.listErr
@@ -108,6 +118,10 @@ const runID = "tfr-123-456"
 var now = time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 
 func newTestClient(gl *fakeGitLab, action string) *Client {
+	return newTestClientWithApply(gl, &fakeApplyAPI{}, action)
+}
+
+func newTestClientWithApply(gl *fakeGitLab, apply PipelineCreator, action string) *Client {
 	meta := fakeMeta{runID: &runstream.TFRunMetadata{
 		RunID:        runID,
 		Organization: "zapier",
@@ -115,7 +129,7 @@ func newTestClient(gl *fakeGitLab, action string) *Client {
 		Action:       action,
 		CommitSHA:    testSHA,
 	}}
-	c := NewClient(gl, meta, Settings{Enabled: true, PipelineTimeout: 30 * time.Minute})
+	c := NewClient(gl, apply, meta, Settings{Enabled: true, PipelineTimeout: 30 * time.Minute})
 	c.now = func() time.Time { return now }
 	return c
 }
@@ -158,6 +172,45 @@ func TestStartPipelineError(t *testing.T) {
 	_, err := newTestClient(gl, ActionPlan).StartPipeline(context.Background(), validRequest())
 	require.ErrorContains(t, err, "Reference not found")
 	assert.Len(t, gl.created, 1, "a failed create is not retried")
+}
+
+func TestStartPipelinePlanUsesTFBuddyIdentity(t *testing.T) {
+	gl := &fakeGitLab{}
+	apply := &fakeApplyAPI{}
+	_, err := newTestClientWithApply(gl, apply, ActionPlan).StartPipeline(context.Background(), validRequest())
+	require.NoError(t, err)
+	assert.Len(t, gl.created, 1)
+	assert.Empty(t, apply.created, "the apply identity never creates a plan pipeline")
+}
+
+func TestStartPipelineApplyUsesApplyIdentity(t *testing.T) {
+	gl := &fakeGitLab{}
+	apply := &fakeApplyAPI{}
+	req := validRequest()
+	req.Action = ActionApply
+
+	run, err := newTestClientWithApply(gl, apply, ActionApply).StartPipeline(context.Background(), req)
+	require.NoError(t, err)
+	assert.Equal(t, "tfr-123-789", run.ID)
+	assert.Empty(t, gl.created, "TFBuddy's own token never creates an apply pipeline")
+	require.Len(t, apply.created, 1)
+	assert.Equal(t, req.Variables(), apply.created[0].vars)
+}
+
+func TestStartPipelineApplyWithoutApplyIdentityIsRefused(t *testing.T) {
+	gl := &fakeGitLab{}
+	c := newTestClientWithApply(gl, nil, ActionApply)
+	req := validRequest()
+	req.Action = ActionApply
+
+	require.ErrorIs(t, c.CanApply(), ErrNoApplyIdentity)
+	_, err := c.StartPipeline(context.Background(), req)
+	require.ErrorIs(t, err, ErrNoApplyIdentity)
+	assert.Empty(t, gl.created, "never falls back to TFBuddy's own token")
+
+	_, err = c.StartPipeline(context.Background(), validRequest())
+	require.NoError(t, err, "plans still work")
+	assert.Len(t, gl.created, 1)
 }
 
 func planSummary(t *testing.T) []byte {

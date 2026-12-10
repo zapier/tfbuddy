@@ -56,13 +56,18 @@ type GitLabAPI interface {
 	// A missing or unreadable dir is an error, never an empty listing.
 	ListDirectoryFiles(ctx context.Context, project, dir, ref string) ([]string, error)
 	GetFile(ctx context.Context, project, file, ref string) ([]byte, error)
-	// Not retried: a retry after a lost response could start a second
-	// pipeline.
-	CreatePipeline(ctx context.Context, project, ref string, vars []Variable) (*Pipeline, error)
+	PipelineCreator
 	// Returns ErrNotFound when the pipeline is gone or unreadable.
 	GetPipeline(ctx context.Context, projectID, pipelineID int) (*Pipeline, error)
 	ListPipelineJobs(ctx context.Context, projectID, pipelineID int) ([]Job, error)
 	GetJobArtifact(ctx context.Context, projectID, jobID int, file string, maxBytes int64) ([]byte, error)
+}
+
+// PipelineCreator creates pipelines.
+type PipelineCreator interface {
+	// Not retried: a retry after a lost response could start a second
+	// pipeline.
+	CreatePipeline(ctx context.Context, project, ref string, vars []Variable) (*Pipeline, error)
 }
 
 // PipelineRequest is one runner run TFBuddy asks for.

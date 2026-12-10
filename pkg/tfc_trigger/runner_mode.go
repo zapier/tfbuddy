@@ -74,6 +74,10 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 	}
 
 	if t.GetAction() == ApplyAction {
+		// Never fall back to TFBuddy's own token for an apply.
+		if err := b.CanApply(); err != nil {
+			return fail(fmt.Errorf("refusing to Apply changes to runner workspace %s: %v. Ask the team that runs TFBuddy. %w", cfgWS.Name, err, utils.ErrPermanent))
+		}
 		if err := t.acquireRunnerLock(ctx, b.Locks(), cfgWS); err != nil {
 			return fail(err)
 		}

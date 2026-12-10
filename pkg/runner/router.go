@@ -12,6 +12,7 @@ type Backend interface {
 	IsRunnerWorkspace(org, name string) bool
 	DetectBackend(ctx context.Context, project, dir, sha string) (Detection, error)
 	StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.Run, error)
+	CanApply() error
 	Locks() LockStore
 }
 
@@ -63,6 +64,10 @@ func (r *Router) IsRunnerWorkspace(org, name string) bool {
 
 func (r *Router) DetectBackend(ctx context.Context, project, dir, sha string) (Detection, error) {
 	return r.runner.DetectBackend(ctx, project, dir, sha)
+}
+
+func (r *Router) CanApply() error {
+	return r.runner.CanApply()
 }
 
 func (r *Router) StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.Run, error) {

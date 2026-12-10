@@ -44,6 +44,7 @@ const (
 	KeyRunnerEnabled            = "runner-enabled"
 	KeyRunnerWorkspaces         = "runner-workspaces"
 	KeyRunnerPipelineTimeout    = "runner-pipeline-timeout"
+	KeyRunnerApplyGitlabToken   = "runner-apply-gitlab-token"
 )
 
 type Config struct {
@@ -79,6 +80,7 @@ type Config struct {
 	RunnerEnabled            bool          `mapstructure:"runner-enabled"`
 	RunnerWorkspaces         []string      `mapstructure:"runner-workspaces"`
 	RunnerPipelineTimeout    time.Duration `mapstructure:"runner-pipeline-timeout"`
+	RunnerApplyGitlabToken   string        `mapstructure:"runner-apply-gitlab-token"`
 }
 
 // RepoNotAllowedRepoPlaceholder is replaced with the repository's path in
@@ -139,6 +141,7 @@ var bindings = []binding{
 	{key: KeyRunnerEnabled, defaultValue: false, description: "Proof of concept. Plan and apply the workspaces on `TFBUDDY_RUNNER_WORKSPACES` whose root declares `backend \"s3\"` in a GitLab CI pipeline instead of Terraform Cloud. See Runner mode."},
 	{key: KeyRunnerWorkspaces, defaultValue: []string{}, description: "Comma-separated workspaces runner mode may take over. Entries without an organization use the default Terraform Cloud organization."},
 	{key: KeyRunnerPipelineTimeout, defaultValue: 60 * time.Minute, description: "How long a runner pipeline may take before TFBuddy reports the run as errored. TFBuddy does not cancel it."},
+	{key: KeyRunnerApplyGitlabToken, defaultValue: "", description: "GitLab token of a separate identity that runner mode uses only to create apply pipelines. When it is empty or TFBuddy's own token, every runner apply is refused."},
 }
 
 func init() {

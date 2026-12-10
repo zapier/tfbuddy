@@ -25,15 +25,41 @@ type MetadataReader interface {
 
 // Client runs and reads runner pipelines through the GitLab API.
 type Client struct {
-	api      GitLabAPI
+	api GitLabAPI
+	// apply is a separate GitLab identity, so a plan pipeline's ID token
+	// never passes an apply trust. nil refuses every apply.
+	apply    PipelineCreator
 	meta     MetadataReader
 	settings Settings
 	now      func() time.Time
 }
 
-// NewClient returns a Client.
-func NewClient(api GitLabAPI, meta MetadataReader, settings Settings) *Client {
-	return &Client{api: api, meta: meta, settings: settings, now: time.Now}
+// ErrNoApplyIdentity means there is no separate apply identity, so applies
+// are refused rather than created with TFBuddy's own token.
+var ErrNoApplyIdentity = errors.New("runner mode has no separate apply identity (TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN)")
+
+// NewClient returns a Client. apply creates apply pipelines only; nil
+// refuses applies.
+func NewClient(api GitLabAPI, apply PipelineCreator, meta MetadataReader, settings Settings) *Client {
+	return &Client{api: api, apply: apply, meta: meta, settings: settings, now: time.Now}
+}
+
+// CanApply returns ErrNoApplyIdentity when there is no apply identity.
+func (c *Client) CanApply() error {
+	if c.apply == nil {
+		return ErrNoApplyIdentity
+	}
+	return nil
+}
+
+func (c *Client) creator(action string) (PipelineCreator, error) {
+	if action != ActionApply {
+		return c.api, nil
+	}
+	if c.apply == nil {
+		return nil, ErrNoApplyIdentity
+	}
+	return c.apply, nil
 }
 
 // DetectBackend reports the backend of the root in dir at sha.
@@ -72,7 +98,11 @@ func (c *Client) StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.R
 	if err := req.Validate(); err != nil {
 		return nil, fmt.Errorf("refusing to create a pipeline: %w", err)
 	}
-	p, err := c.api.CreatePipeline(ctx, req.Project, req.Ref, req.Variables())
+	creator, err := c.creator(req.Action)
+	if err != nil {
+		return nil, fmt.Errorf("refusing to create a pipeline: %w", err)
+	}
+	p, err := creator.CreatePipeline(ctx, req.Project, req.Ref, req.Variables())
 	if err != nil {
 		return nil, err
 	}

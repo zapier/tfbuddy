@@ -321,3 +321,55 @@ func TestAllCommitJobStatusesAsksForSuperseded(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"true", ""}, allParams, "only the new call asks for superseded statuses")
 }
+
+func TestRunnerApplyAPICreatesWithApplyToken(t *testing.T) {
+	var tokens []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		require.Equal(t, "/api/v4/projects/example%2Fterraform/pipeline", rawPath(r))
+		tokens = append(tokens, r.Header.Get("PRIVATE-TOKEN"))
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"id": 789, "project_id": 123, "status": "created", "ref": "my-branch",
+			"sha": "0123456789abcdef0123456789abcdef01234567", "web_url": "https://gitlab.com/example/terraform/-/pipelines/789",
+		})
+	}))
+	defer srv.Close()
+
+	apply, err := newTestClient(t, srv.URL).RunnerApplyAPI("apply-only-token")
+	require.NoError(t, err)
+	_, isFullAPI := apply.(runner.GitLabAPI)
+	assert.False(t, isFullAPI, "the apply identity can only create pipelines")
+
+	p, err := apply.CreatePipeline(context.Background(), "example/terraform", "my-branch", []runner.Variable{{Key: "TFR_ACTION", Value: "apply"}})
+	require.NoError(t, err)
+	assert.Equal(t, 789, p.ID)
+	assert.Equal(t, []string{"apply-only-token"}, tokens)
+}
+
+func TestRunnerApplyAPIRefusesMissingOrOwnToken(t *testing.T) {
+	gl := newTestClient(t, "http://127.0.0.1:1")
+
+	_, err := gl.RunnerApplyAPI("")
+	require.ErrorIs(t, err, runner.ErrNoApplyIdentity)
+
+	_, err = gl.RunnerApplyAPI("test-token")
+	require.ErrorIs(t, err, ErrSameApplyToken)
+	assert.NotContains(t, err.Error(), "test-token")
+}
+
+func TestRunnerApplyAPICreateIsNotRetried(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	apply, err := newTestClient(t, srv.URL).RunnerApplyAPI("apply-only-token")
+	require.NoError(t, err)
+	_, err = apply.CreatePipeline(context.Background(), "p", "b", nil)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "apply-only-token")
+	assert.Equal(t, int32(1), calls.Load())
+}

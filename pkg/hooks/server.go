@@ -125,6 +125,13 @@ func gitlabAPIClient(cfg config.Config, tfc tfc_api.ApiClient, gl *gitlab.Gitlab
 		log.Error().Err(err).Msg("runner mode could not set up its lock bucket; runner applies will be refused")
 		locks = runner.UnavailableLockStore{Err: err}
 	}
-	log.Info().Strs("workspaces", settings.Workspaces).Dur("pipelineTimeout", settings.PipelineTimeout).Msg("runner mode is enabled")
-	return runner.NewRouter(tfc, runner.NewClient(gl.RunnerAPI(), rs, settings), locks, settings)
+	var apply runner.PipelineCreator
+	if a, err := gl.RunnerApplyAPI(cfg.RunnerApplyGitlabToken); err != nil {
+		log.Error().Err(err).Msg("runner mode has no apply identity; runner applies will be refused")
+	} else {
+		apply = a
+	}
+	log.Info().Strs("workspaces", settings.Workspaces).Dur("pipelineTimeout", settings.PipelineTimeout).
+		Bool("applyIdentity", apply != nil).Msg("runner mode is enabled")
+	return runner.NewRouter(tfc, runner.NewClient(gl.RunnerAPI(), apply, rs, settings), locks, settings)
 }
