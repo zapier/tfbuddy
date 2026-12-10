@@ -440,6 +440,31 @@ func TestRunnerMode_CloneFailurePostsRunnerStatus(t *testing.T) {
 	assert.Contains(t, tfr[0].Description, "could not clone the repository")
 }
 
+func TestRunnerMode_DetectionErrorOnPushPostsOneNote(t *testing.T) {
+	for name, claimed := range map[string]bool{"first event": true, "redelivered event": false} {
+		t.Run(name, func(t *testing.T) {
+			rt := newRunnerTest(t)
+			rt.noTFC()
+			rt.fake.detectErr = errors.New("could not parse terraform.tf")
+			want := runstream.MergeRequestNotice{
+				VcsProvider: "gitlab", Project: "zapier/tfbuddy", MergeRequest: 101,
+				Kind: "runner-detection:zapier-test/service-tfbuddy@" + runnerSHA,
+			}
+			rt.suite.MockStreamClient.EXPECT().ClaimMergeRequestNotice(want).Return(runstream.MergeRequestNoticeLease{Notice: want, Revision: 1}, claimed, nil)
+			if claimed {
+				rt.suite.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, "zapier/tfbuddy",
+					":no_entry: service-tfbuddy could not be run because: could not tell whether workspace service-tfbuddy runs in runner mode: could not parse terraform.tf").Return(nil)
+				rt.suite.MockStreamClient.EXPECT().ConfirmMergeRequestNotice(want).Return(nil)
+			}
+
+			result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.MergeRequestEventTrigger}).
+				TriggerTFCEvents(context.Background())
+			require.NoError(t, err)
+			require.Len(t, result.Errored, 1)
+		})
+	}
+}
+
 func TestRunnerMode_DetectionErrorFailsClosed(t *testing.T) {
 	rt := newRunnerTest(t)
 	rt.noTFC()

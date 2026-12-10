@@ -1084,6 +1084,7 @@ func (t *TFCTrigger) triggerRunForWorkspace(ctx context.Context, cfgWS *TFCWorks
 		runnerMode, err := t.runnerModeFor(ctx, b, cfgWS)
 		if err != nil {
 			t.postRunnerWorkspaceStatus(ctx, cfgWS, vcs.CommitStateFailed, err.Error())
+			t.noteRunnerDetectionFailure(ctx, cfgWS, err)
 			return &runnerDispatchError{err: err}
 		}
 		if runnerMode {

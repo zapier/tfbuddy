@@ -10,6 +10,7 @@ import (
 	"go.opentelemetry.io/otel"
 
 	"github.com/zapier/tfbuddy/pkg/runner"
+	"github.com/zapier/tfbuddy/pkg/runstream"
 	"github.com/zapier/tfbuddy/pkg/utils"
 	"github.com/zapier/tfbuddy/pkg/vcs"
 )
@@ -53,6 +54,39 @@ func (t *TFCTrigger) runnerRoots(ctx context.Context, workspaces []*TFCWorkspace
 		roots[ws.Name] = err != nil || runnerMode
 	}
 	return roots
+}
+
+// noteRunnerDetectionFailure posts the detection error on an automatic event,
+// once per workspace and commit; a tfc comment already gets it as a note.
+func (t *TFCTrigger) noteRunnerDetectionFailure(ctx context.Context, ws *TFCWorkspace, detectErr error) {
+	if t.GetTriggerSource() != MergeRequestEventTrigger {
+		return
+	}
+	notice := runstream.MergeRequestNotice{
+		VcsProvider:  t.GetVcsProvider(),
+		Project:      t.GetProjectNameWithNamespace(),
+		MergeRequest: t.GetMergeRequestIID(),
+		Kind:         fmt.Sprintf("runner-detection:%s/%s@%s", ws.Organization, ws.Name, t.GetCommitSHA()),
+	}
+	logger := log.With().Str("ws", ws.Name).Int("mergeRequestID", notice.MergeRequest).Logger()
+	lease, claimed, err := t.runstream.ClaimMergeRequestNotice(notice)
+	if err != nil || !claimed {
+		if err != nil {
+			logger.Warn().Err(err).Msg("could not check whether the detection error was posted; not posting it for an automatic event")
+		}
+		return
+	}
+	body := fmt.Sprintf(":no_entry: %s could not be run because: %v", ws.Name, detectErr)
+	if err := t.gl.CreateMergeRequestComment(ctx, notice.MergeRequest, notice.Project, body); err != nil {
+		logger.Error().Err(err).Msg("could not post the detection error")
+		if err := t.runstream.ReleaseMergeRequestNotice(lease); err != nil {
+			logger.Error().Err(err).Msg("could not release the detection error claim")
+		}
+		return
+	}
+	if err := t.runstream.ConfirmMergeRequestNotice(notice); err != nil {
+		logger.Warn().Err(err).Msg("could not record that the detection error was posted")
+	}
 }
 
 // runnerDispatchError marks an error that already has a TFR/ status, so no
