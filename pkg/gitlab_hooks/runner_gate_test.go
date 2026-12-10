@@ -50,6 +50,7 @@ func TestCheckPipelineStatusSkipsRunnerPipelines(t *testing.T) {
 	pushPipeline := fakePipeline{id: 900, source: "push", status: "failed"}
 
 	olderRunner := fakePipeline{id: 901, source: "api", status: "success"}
+	mrWithManualRunnerJob := fakePipeline{id: 903, source: vcs.PipelineSourceMergeRequestEvent, status: "failed"}
 	for _, tt := range []struct {
 		name      string
 		pipelines []vcs.ProjectPipeline
@@ -84,6 +85,14 @@ func TestCheckPipelineStatusSkipsRunnerPipelines(t *testing.T) {
 				fakeJobStatus{name: "tfr:plan", status: "success", pipelineID: 902},
 				fakeJobStatus{name: "tfr:plan", status: "success", pipelineID: 901},
 				fakeJobStatus{name: "lint", status: "failed", pipelineID: 900},
+			},
+		},
+		{
+			name:      "CI pipeline with a manual tfr job is still judged",
+			pipelines: []vcs.ProjectPipeline{mrWithManualRunnerJob},
+			statuses: []vcs.CommitJobStatus{
+				fakeJobStatus{name: "tfr:plan", status: "manual", pipelineID: 903},
+				fakeJobStatus{name: "test", status: "failed", pipelineID: 903},
 			},
 		},
 	} {

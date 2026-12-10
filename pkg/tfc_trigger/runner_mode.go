@@ -125,7 +125,10 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 }
 
 func (t *TFCTrigger) postRunnerWorkspaceStatus(ctx context.Context, ws *TFCWorkspace, state vcs.CommitState, description string) {
-	action := t.GetAction()
+	t.postRunnerStatusForAction(ctx, ws, t.GetAction(), state, description)
+}
+
+func (t *TFCTrigger) postRunnerStatusForAction(ctx context.Context, ws *TFCWorkspace, action TriggerAction, state vcs.CommitState, description string) {
 	if action != PlanAction && action != ApplyAction {
 		return
 	}

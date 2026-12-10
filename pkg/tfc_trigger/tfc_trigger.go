@@ -733,6 +733,20 @@ func (t *TFCTrigger) SkipTFCEvents(ctx context.Context, reason string) (*Trigger
 			})
 			continue
 		}
+		if b, ok := t.runnerBackend(); ok {
+			runnerMode, err := t.runnerModeFor(ctx, b, ws)
+			if err != nil {
+				t.postRunnerStatusForAction(ctx, ws, PlanAction, vcs.CommitStateFailed, err.Error())
+				status.Errored = append(status.Errored, &ErroredWorkspace{Name: ws.Name, Error: err.Error()})
+				continue
+			}
+			if runnerMode {
+				t.postRunnerStatusForAction(ctx, ws, PlanAction, vcs.CommitStatePending, reason)
+				t.postRunnerStatusForAction(ctx, ws, ApplyAction, vcs.CommitStatePending, reason)
+				status.Executed = append(status.Executed, ws.Name)
+				continue
+			}
+		}
 		t.postPendingStatusForAction(ctx, ws, PlanAction, reason)
 		t.postPendingStatusForAction(ctx, ws, ApplyAction, reason)
 		status.Executed = append(status.Executed, ws.Name)

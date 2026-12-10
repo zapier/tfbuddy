@@ -13,6 +13,9 @@ const (
 	// implicitly by the commit status API. TFBuddy produces these whenever it
 	// posts a status without a pipeline ID to attach it to.
 	PipelineSourceExternal = "external"
+	// PipelineSourceAPI is the source of pipelines created through the API,
+	// as runner mode creates them.
+	PipelineSourceAPI = "api"
 	// CommitStatusPrefix prefixes every commit status TFBuddy publishes, which is
 	// how TFBuddy's own statuses are told apart from a project's CI jobs.
 	CommitStatusPrefix = "TFC/"

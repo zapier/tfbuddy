@@ -322,20 +322,39 @@ func TestAllCommitJobStatusesAsksForSuperseded(t *testing.T) {
 	assert.Equal(t, []string{"true", ""}, allParams, "only the new call asks for superseded statuses")
 }
 
-func TestRunnerApplyAPICreatesWithApplyToken(t *testing.T) {
-	var tokens []string
+func applyServer(t *testing.T, applyUserID int, pipelineCode int) (*httptest.Server, *[]string) {
+	t.Helper()
+	var created []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, http.MethodPost, r.Method)
-		require.Equal(t, "/api/v4/projects/example%2Fterraform/pipeline", rawPath(r))
-		tokens = append(tokens, r.Header.Get("PRIVATE-TOKEN"))
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
-			"id": 789, "project_id": 123, "status": "created", "ref": "my-branch",
-			"sha": "0123456789abcdef0123456789abcdef01234567", "web_url": "https://gitlab.com/example/terraform/-/pipelines/789",
-		})
+		token := r.Header.Get("PRIVATE-TOKEN")
+		switch rawPath(r) {
+		case "/api/v4/user":
+			id := 1
+			if token == "apply-only-token" {
+				id = applyUserID
+			}
+			json.NewEncoder(w).Encode(map[string]any{"id": id, "username": "u"})
+		case "/api/v4/projects/example%2Fterraform/pipeline":
+			created = append(created, token)
+			if pipelineCode != http.StatusCreated {
+				w.WriteHeader(pipelineCode)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{
+				"id": 789, "project_id": 123, "status": "created", "ref": "my-branch",
+				"sha": "0123456789abcdef0123456789abcdef01234567", "web_url": "https://gitlab.com/example/terraform/-/pipelines/789",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
+	return srv, &created
+}
 
+func TestRunnerApplyAPICreatesWithApplyToken(t *testing.T) {
+	srv, created := applyServer(t, 2, http.StatusCreated)
 	apply, err := newTestClient(t, srv.URL).RunnerApplyAPI("apply-only-token")
 	require.NoError(t, err)
 	_, isFullAPI := apply.(runner.GitLabAPI)
@@ -344,7 +363,31 @@ func TestRunnerApplyAPICreatesWithApplyToken(t *testing.T) {
 	p, err := apply.CreatePipeline(context.Background(), "example/terraform", "my-branch", []runner.Variable{{Key: "TFR_ACTION", Value: "apply"}})
 	require.NoError(t, err)
 	assert.Equal(t, 789, p.ID)
-	assert.Equal(t, []string{"apply-only-token"}, tokens)
+	assert.Equal(t, []string{"apply-only-token"}, *created)
+}
+
+func TestRunnerApplyAPIRefusesTFBuddysOwnUser(t *testing.T) {
+	srv, created := applyServer(t, 1, http.StatusCreated)
+	apply, err := newTestClient(t, srv.URL).RunnerApplyAPI("apply-only-token")
+	require.NoError(t, err)
+
+	_, err = apply.CreatePipeline(context.Background(), "example/terraform", "my-branch", nil)
+	require.ErrorIs(t, err, ErrSameApplyToken, "a second token of TFBuddy's own user is not a separate identity")
+	assert.Empty(t, *created)
+}
+
+func TestRunnerApplyAPIRefusesWhenUserLookupFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NotEqual(t, http.MethodPost, r.Method, "no pipeline without a confirmed identity")
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	apply, err := newTestClient(t, srv.URL).RunnerApplyAPI("apply-only-token")
+	require.NoError(t, err)
+
+	_, err = apply.CreatePipeline(context.Background(), "example/terraform", "my-branch", nil)
+	require.ErrorContains(t, err, "could not confirm the runner apply identity")
+	assert.NotContains(t, err.Error(), "apply-only-token")
 }
 
 func TestRunnerApplyAPIRefusesMissingOrOwnToken(t *testing.T) {
@@ -359,17 +402,11 @@ func TestRunnerApplyAPIRefusesMissingOrOwnToken(t *testing.T) {
 }
 
 func TestRunnerApplyAPICreateIsNotRetried(t *testing.T) {
-	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		w.WriteHeader(http.StatusBadGateway)
-	}))
-	defer srv.Close()
-
+	srv, created := applyServer(t, 2, http.StatusBadGateway)
 	apply, err := newTestClient(t, srv.URL).RunnerApplyAPI("apply-only-token")
 	require.NoError(t, err)
-	_, err = apply.CreatePipeline(context.Background(), "p", "b", nil)
+	_, err = apply.CreatePipeline(context.Background(), "example/terraform", "my-branch", nil)
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "apply-only-token")
-	assert.Equal(t, int32(1), calls.Load())
+	assert.Len(t, *created, 1)
 }

@@ -348,8 +348,8 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 	return false
 }
 
-// withoutRunnerPipelines drops pipelines that run a tfr job; other API-created
-// pipelines may be real CI.
+// withoutRunnerPipelines drops API-created pipelines that run a tfr job. Other
+// pipelines may be real CI, even with a manual or skipped tfr job.
 func withoutRunnerPipelines(pipelines []vcs.ProjectPipeline, statuses []vcs.CommitJobStatus) []vcs.ProjectPipeline {
 	runnerPipelines := map[int]bool{}
 	for _, s := range statuses {
@@ -359,7 +359,7 @@ func withoutRunnerPipelines(pipelines []vcs.ProjectPipeline, statuses []vcs.Comm
 	}
 	out := make([]vcs.ProjectPipeline, 0, len(pipelines))
 	for _, p := range pipelines {
-		if !runnerPipelines[p.GetID()] {
+		if p.GetSource() != vcs.PipelineSourceAPI || !runnerPipelines[p.GetID()] {
 			out = append(out, p)
 		}
 	}

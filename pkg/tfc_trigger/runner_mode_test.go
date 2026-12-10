@@ -388,6 +388,41 @@ func TestRunnerMode_PlanWithoutApplyIdentityStillRuns(t *testing.T) {
 	assert.Equal(t, "plan", rt.fake.started[0].Action)
 }
 
+func TestRunnerMode_SkippedPlanPostsRunnerStatuses(t *testing.T) {
+	rt := newRunnerTest(t)
+	rt.noTFC()
+
+	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.MergeRequestEventTrigger}).
+		SkipTFCEvents(context.Background(), "skipped: label")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"service-tfbuddy"}, result.Executed)
+	assert.Empty(t, rt.fake.started)
+
+	tfr, tfc := rt.runnerStatuses()
+	assert.Empty(t, tfc, "no TFC/ statuses that a runner run would never clear")
+	require.Len(t, tfr, 2)
+	assert.Equal(t, "plan", tfr[0].Action)
+	assert.Equal(t, "apply", tfr[1].Action)
+	for _, s := range tfr {
+		assert.Equal(t, vcs.CommitStatePending, s.State)
+	}
+}
+
+func TestRunnerMode_SkippedPlanDetectionErrorFailsClosed(t *testing.T) {
+	rt := newRunnerTest(t)
+	rt.noTFC()
+	rt.fake.detectErr = errors.New("could not parse terraform.tf")
+
+	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.MergeRequestEventTrigger}).
+		SkipTFCEvents(context.Background(), "skipped: label")
+	require.NoError(t, err)
+	require.Len(t, result.Errored, 1)
+	tfr, tfc := rt.runnerStatuses()
+	assert.Empty(t, tfc)
+	require.Len(t, tfr, 1)
+	assert.Equal(t, vcs.CommitStateFailed, tfr[0].State)
+}
+
 func TestRunnerMode_DetectionErrorFailsClosed(t *testing.T) {
 	rt := newRunnerTest(t)
 	rt.noTFC()

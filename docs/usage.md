@@ -81,7 +81,7 @@ The full list of supported environment variables and flags is described below:
 |`TFBUDDY_RUNNER_ENABLED`|`--runner-enabled`|Proof of concept. Plan and apply the workspaces on `TFBUDDY_RUNNER_WORKSPACES` whose root declares `backend "s3"` in a GitLab CI pipeline instead of Terraform Cloud. See Runner mode.|`false`|
 |`TFBUDDY_RUNNER_WORKSPACES`|`--runner-workspaces`|Comma-separated workspaces runner mode may take over. Entries without an organization use the default Terraform Cloud organization.||
 |`TFBUDDY_RUNNER_PIPELINE_TIMEOUT`|`--runner-pipeline-timeout`|How long a runner pipeline may take before TFBuddy reports the run as errored. TFBuddy does not cancel it.|`1h0m0s`|
-|`TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN`|`--runner-apply-gitlab-token`|GitLab token of a separate identity that runner mode uses only to create apply pipelines. When it is empty or TFBuddy's own token, every runner apply is refused.||
+|`TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN`|`--runner-apply-gitlab-token`|GitLab token of a separate identity that runner mode uses only to create apply pipelines. When it is empty or belongs to TFBuddy's own user, every runner apply is refused.||
 <!-- END GENERATED CONFIGURATION -->
 
 For sensitive environment variables use `secrets.envs` which can contain a list of key/value pairs
@@ -365,14 +365,15 @@ a valid summary, it reports a failure and never falls back to Terraform Cloud.
 | `TFBUDDY_RUNNER_ENABLED` | `true` turns runner mode on. Default `false`. |
 | `TFBUDDY_RUNNER_WORKSPACES` | Workspaces runner mode may take over (`name` or `org/name`). |
 | `TFBUDDY_RUNNER_PIPELINE_TIMEOUT` | When an unfinished pipeline is reported as errored. Default `60m`. TFBuddy doesn't cancel it. |
-| `TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN` | Token of a separate GitLab identity, used only to create apply pipelines. Without it, every runner apply is refused. Set it from a secret. |
+| `TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN` | Token of a separate GitLab identity, used only to create apply pipelines. Without it, or if it belongs to TFBuddy's own user, every runner apply is refused. Set it from a secret. |
 
 #### Turning it on
 
 1. Add `tfr:plan` and `tfr:apply` jobs to the project's CI. TFBuddy creates the
    pipeline on the merge request's source branch with `TFR_ACTION` (`plan` or
-   `apply`), `TFR_DIR`, `TFR_WORKSPACE`, `TFR_MR_IID` and `TFR_SHA`. The jobs
-   must run only `TFR_SHA`, must not be `interruptible`, and must share one
+   `apply`), `TFR_DIR`, `TFR_WORKSPACE`, `TFR_MR_IID` and `TFR_SHA`. These
+   pipelines must run only the `tfr` jobs. The jobs must run only `TFR_SHA`,
+   must not be `interruptible`, and must share one
    `resource_group` per workspace with `process_mode: oldest_first`.
 2. Each job writes a `tfr-summary.json` artifact:
 

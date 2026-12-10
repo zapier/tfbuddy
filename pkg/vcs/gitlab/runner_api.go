@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 
 	"github.com/cenkalti/backoff/v4"
 	"github.com/zapier/tfbuddy/pkg/runner"
@@ -27,8 +28,8 @@ type runnerAPI struct {
 
 var _ runner.GitLabAPI = (*runnerAPI)(nil)
 
-// ErrSameApplyToken means the apply token is TFBuddy's own token.
-var ErrSameApplyToken = errors.New("the runner apply token is TFBuddy's own GitLab token: runner applies need a separate GitLab identity")
+// ErrSameApplyToken means the apply token belongs to TFBuddy's own user.
+var ErrSameApplyToken = errors.New("the runner apply token belongs to TFBuddy's own GitLab user: runner applies need a separate GitLab identity")
 
 // RunnerApplyAPI returns a pipeline creator for the apply identity, on the
 // same GitLab as c. It refuses an empty token and TFBuddy's own token.
@@ -44,16 +45,46 @@ func (c *GitlabClient) RunnerApplyAPI(token string) (runner.PipelineCreator, err
 		// The client library's error could carry request details; never the token.
 		return nil, errors.New("could not create the runner apply GitLab client")
 	}
-	return runnerApplyAPI{api: &runnerAPI{client: client}}, nil
+	return &runnerApplyAPI{api: &runnerAPI{client: client}, own: c.client}, nil
 }
 
 // runnerApplyAPI can only create pipelines.
 type runnerApplyAPI struct {
 	api *runnerAPI
+	own *gogitlab.Client
+
+	mu      sync.Mutex
+	checked bool
 }
 
-func (a runnerApplyAPI) CreatePipeline(ctx context.Context, project, ref string, vars []runner.Variable) (*runner.Pipeline, error) {
+func (a *runnerApplyAPI) CreatePipeline(ctx context.Context, project, ref string, vars []runner.Variable) (*runner.Pipeline, error) {
+	if err := a.checkSeparateUser(ctx); err != nil {
+		return nil, err
+	}
 	return a.api.CreatePipeline(ctx, project, ref, vars)
+}
+
+// checkSeparateUser refuses a second token of TFBuddy's own GitLab user,
+// which would let plan pipelines carry the apply identity.
+func (a *runnerApplyAPI) checkSeparateUser(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.checked {
+		return nil
+	}
+	own, _, err := a.own.Users.CurrentUser(gogitlab.WithContext(ctx))
+	if err != nil {
+		return fmt.Errorf("could not confirm the runner apply identity: %w", err)
+	}
+	apply, _, err := a.api.client.Users.CurrentUser(gogitlab.WithContext(ctx))
+	if err != nil {
+		return fmt.Errorf("could not confirm the runner apply identity: %w", err)
+	}
+	if own.ID == apply.ID {
+		return ErrSameApplyToken
+	}
+	a.checked = true
+	return nil
 }
 
 func notFound(resp *gogitlab.Response, err error) bool {

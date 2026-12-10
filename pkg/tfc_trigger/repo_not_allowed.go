@@ -77,11 +77,20 @@ func (t *TFCTrigger) skipPendingStatuses(ctx context.Context) {
 		return
 	}
 	for _, status := range statuses {
-		if !vcs.IsTFBuddyCommitStatus(status) || status.GetStatus() != string(vcs.CommitStatePending) {
+		if status.GetStatus() != string(vcs.CommitStatePending) {
+			continue
+		}
+		var prefix, statusPrefix string
+		switch {
+		case vcs.IsTFBuddyCommitStatus(status):
+			prefix = vcs.CommitStatusPrefix
+		case vcs.IsRunnerCommitStatus(status):
+			prefix, statusPrefix = vcs.RunnerCommitStatusPrefix, vcs.RunnerCommitStatusPrefix
+		default:
 			continue
 		}
 		// TFBuddy names its statuses TFC/<action>/<workspace>.
-		action, workspace, ok := strings.Cut(strings.TrimPrefix(status.GetName(), vcs.CommitStatusPrefix), "/")
+		action, workspace, ok := strings.Cut(strings.TrimPrefix(status.GetName(), prefix), "/")
 		if !ok || action == "" || workspace == "" {
 			continue
 		}
@@ -94,6 +103,7 @@ func (t *TFCTrigger) skipPendingStatuses(ctx context.Context) {
 			Action:          action,
 			State:           vcs.CommitStateSkipped,
 			Description:     repoNotAllowedStatus,
+			StatusPrefix:    statusPrefix,
 		})
 		cancel()
 		if err != nil {
