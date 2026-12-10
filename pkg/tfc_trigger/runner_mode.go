@@ -88,6 +88,11 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 	}
 
 	if t.GetAction() == ApplyAction {
+		// Apply pipelines are created only by the apply-only GitLab identity,
+		// never with TFBuddy's own token. Refuse before taking the lock.
+		if err := b.CanApply(); err != nil {
+			return fail(fmt.Errorf("refusing to Apply changes to runner workspace %s: %v. TFBuddy never creates an apply pipeline with its own GitLab token; ask the team that runs TFBuddy. %w", cfgWS.Name, err, utils.ErrPermanent))
+		}
 		if err := t.acquireRunnerLock(ctx, b.Locks(), cfgWS); err != nil {
 			return fail(err)
 		}
@@ -118,7 +123,12 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 		SHA:             t.GetCommitSHA(),
 	})
 	if err != nil {
-		err = fmt.Errorf("could not create the runner pipeline. %w", err)
+		// A moved branch already says what to do; anything else is a
+		// pipeline TFBuddy could not create.
+		var moved *runner.BranchMovedError
+		if !errors.As(err, &moved) {
+			err = fmt.Errorf("could not create the runner pipeline. %w", err)
+		}
 		if _, rerr := t.gl.AddMergeRequestDiscussionReply(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace(), discussionID,
 			fmt.Sprintf(":no_entry: %v", err)); rerr != nil {
 			log.Error().Err(rerr).Str("ws", cfgWS.Name).Msg("could not post the pipeline error to the MR thread")

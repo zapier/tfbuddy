@@ -17,6 +17,9 @@ type Backend interface {
 	IsRunnerWorkspace(org, name string) bool
 	// DetectBackend reads the root's backend at sha through the GitLab API.
 	DetectBackend(ctx context.Context, project, dir, sha string) (Detection, error)
+	// CanApply returns ErrNoApplyIdentity when runner mode has no apply-only
+	// GitLab identity; every apply is then refused.
+	CanApply() error
 	// StartPipeline creates a runner pipeline and returns it as a pending run.
 	StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.Run, error)
 	// Locks keeps the merge request locks of runner workspaces.
@@ -72,6 +75,10 @@ func (r *Router) IsRunnerWorkspace(org, name string) bool {
 
 func (r *Router) DetectBackend(ctx context.Context, project, dir, sha string) (Detection, error) {
 	return r.runner.DetectBackend(ctx, project, dir, sha)
+}
+
+func (r *Router) CanApply() error {
+	return r.runner.CanApply()
 }
 
 func (r *Router) StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.Run, error) {

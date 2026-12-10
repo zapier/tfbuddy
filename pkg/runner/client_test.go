@@ -24,17 +24,35 @@ type fakeGitLab struct {
 	reads     []string
 	created   []createdPipeline
 	createErr error
-	pipeline  *Pipeline
-	getErr    error
-	jobs      []Job
-	jobsErr   error
-	artifacts map[int][]byte
-	artErr    error
+	// pipelineSHA is the commit created pipelines are on; testSHA if empty.
+	pipelineSHA string
+	pipeline    *Pipeline
+	getErr      error
+	jobs        []Job
+	jobsErr     error
+	artifacts   map[int][]byte
+	artErr      error
 }
 
 type createdPipeline struct {
 	project, ref string
 	vars         []Variable
+}
+
+// fakeApplyAPI is the apply identity's PipelineCreator.
+type fakeApplyAPI struct {
+	created     []createdPipeline
+	pipelineSHA string
+}
+
+func (f *fakeApplyAPI) CreatePipeline(_ context.Context, project, ref string, vars []Variable) (*Pipeline, error) {
+	f.created = append(f.created, createdPipeline{project: project, ref: ref, vars: vars})
+	sha := f.pipelineSHA
+	if sha == "" {
+		sha = testSHA
+	}
+	return &Pipeline{ID: 789, ProjectID: 123, Status: "created", Ref: ref, SHA: sha,
+		WebURL: "https://gitlab.com/example/terraform/-/pipelines/789"}, nil
 }
 
 func (f *fakeGitLab) ListDirectoryFiles(_ context.Context, _, dir, _ string) ([]string, error) {
@@ -63,7 +81,11 @@ func (f *fakeGitLab) CreatePipeline(_ context.Context, project, ref string, vars
 	if f.createErr != nil {
 		return nil, f.createErr
 	}
-	return &Pipeline{ID: 456, ProjectID: 123, Status: "created", Ref: ref, SHA: testSHA,
+	sha := f.pipelineSHA
+	if sha == "" {
+		sha = testSHA
+	}
+	return &Pipeline{ID: 456, ProjectID: 123, Status: "created", Ref: ref, SHA: sha,
 		WebURL: "https://gitlab.com/example/terraform/-/pipelines/456"}, nil
 }
 
@@ -109,6 +131,10 @@ const runID = "tfr-123-456"
 var now = time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 
 func newTestClient(gl *fakeGitLab, action string) *Client {
+	return newTestClientWithApply(gl, &fakeApplyAPI{}, action)
+}
+
+func newTestClientWithApply(gl *fakeGitLab, apply PipelineCreator, action string) *Client {
 	meta := fakeMeta{runID: &runstream.TFRunMetadata{
 		RunID:        runID,
 		Organization: "zapier",
@@ -116,7 +142,7 @@ func newTestClient(gl *fakeGitLab, action string) *Client {
 		Action:       action,
 		CommitSHA:    testSHA,
 	}}
-	c := NewClient(gl, meta, Settings{Enabled: true, PipelineTimeout: 30 * time.Minute})
+	c := NewClient(gl, apply, meta, Settings{Enabled: true, PipelineTimeout: 30 * time.Minute})
 	c.now = func() time.Time { return now }
 	return c
 }
@@ -159,6 +185,76 @@ func TestStartPipelineError(t *testing.T) {
 	_, err := newTestClient(gl, ActionPlan).StartPipeline(context.Background(), validRequest())
 	require.ErrorContains(t, err, "Reference not found")
 	assert.Len(t, gl.created, 1, "a failed create is not retried")
+}
+
+func TestStartPipelinePlanUsesTFBuddyIdentity(t *testing.T) {
+	gl := &fakeGitLab{}
+	apply := &fakeApplyAPI{}
+	_, err := newTestClientWithApply(gl, apply, ActionPlan).StartPipeline(context.Background(), validRequest())
+	require.NoError(t, err)
+	assert.Len(t, gl.created, 1, "TFBuddy's own client creates plan pipelines")
+	assert.Empty(t, apply.created, "the apply identity never creates a plan pipeline")
+}
+
+func TestStartPipelineApplyUsesApplyIdentity(t *testing.T) {
+	gl := &fakeGitLab{}
+	apply := &fakeApplyAPI{}
+	req := validRequest()
+	req.Action = ActionApply
+
+	run, err := newTestClientWithApply(gl, apply, ActionApply).StartPipeline(context.Background(), req)
+	require.NoError(t, err)
+	assert.Equal(t, "tfr-123-789", run.ID)
+	assert.False(t, run.ConfigurationVersion.Speculative)
+	assert.Empty(t, gl.created, "TFBuddy's own client never creates an apply pipeline")
+	require.Len(t, apply.created, 1)
+	assert.Equal(t, req.Variables(), apply.created[0].vars)
+	assert.Equal(t, "apply", apply.created[0].vars[0].Value)
+}
+
+func TestStartPipelineApplyWithoutApplyIdentityIsRefused(t *testing.T) {
+	gl := &fakeGitLab{}
+	c := newTestClientWithApply(gl, nil, ActionApply)
+	req := validRequest()
+	req.Action = ActionApply
+
+	require.ErrorIs(t, c.CanApply(), ErrNoApplyIdentity)
+	_, err := c.StartPipeline(context.Background(), req)
+	require.ErrorIs(t, err, ErrNoApplyIdentity)
+	assert.Empty(t, gl.created, "never falls back to TFBuddy's own token")
+
+	// Plans still work without an apply identity.
+	_, err = c.StartPipeline(context.Background(), validRequest())
+	require.NoError(t, err)
+	assert.Len(t, gl.created, 1)
+}
+
+func TestStartPipelineBranchMoved(t *testing.T) {
+	moved := "fedcba9876543210fedcba9876543210fedcba98"
+	for _, action := range []string{ActionPlan, ActionApply} {
+		t.Run(action, func(t *testing.T) {
+			gl := &fakeGitLab{pipelineSHA: moved}
+			apply := &fakeApplyAPI{pipelineSHA: moved}
+			req := validRequest()
+			req.Action = action
+
+			run, err := newTestClientWithApply(gl, apply, action).StartPipeline(context.Background(), req)
+			assert.Nil(t, run)
+			var bm *BranchMovedError
+			require.ErrorAs(t, err, &bm)
+			assert.Equal(t, action, bm.Action)
+			assert.Equal(t, testSHA, bm.SHA)
+			assert.Equal(t, moved, bm.PipelineSHA)
+			assert.True(t, strings.HasPrefix(err.Error(), "branch moved, plan again:"), err.Error())
+			assert.Contains(t, err.Error(), shortSHA(moved))
+		})
+	}
+}
+
+func TestStartPipelineSameCommitInOtherCaseIsNotAMove(t *testing.T) {
+	gl := &fakeGitLab{pipelineSHA: strings.ToUpper(testSHA)}
+	_, err := newTestClient(gl, ActionPlan).StartPipeline(context.Background(), validRequest())
+	require.NoError(t, err)
 }
 
 func planSummary(t *testing.T) []byte {

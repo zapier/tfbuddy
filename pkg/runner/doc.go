@@ -15,6 +15,12 @@
 // run. Runner runs have IDs that start with "tfr-", and the Router sends every
 // call for such an ID here and every other call to Terraform Cloud.
 //
+// Plan pipelines are created with TFBuddy's own GitLab token. Apply pipelines
+// are created only with a separate, apply-only identity
+// (TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN), so a job in a plan pipeline never holds
+// an ID token that an apply trust accepts. Without that identity every apply
+// is refused.
+//
 // The merge request lock that a Terraform Cloud workspace keeps in a
 // tfbuddylock-<iid> tag is kept in the RUNNER_LOCKS NATS KV bucket instead.
 package runner

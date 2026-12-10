@@ -49,17 +49,26 @@ type Variable struct {
 	Value string
 }
 
-// GitLabAPI is the GitLab access runner mode needs. The GitLab client
-// implements it (gitlab.GitlabClient.RunnerAPI); tests use a fake.
+// PipelineCreator creates pipelines. Runner mode holds two: TFBuddy's own
+// GitLab client for plan pipelines, and the apply-only identity for apply
+// pipelines (gitlab.GitlabClient.RunnerApplyAPI).
+type PipelineCreator interface {
+	// CreatePipeline creates a pipeline on ref. It is not retried: a retry
+	// after a lost response would start a second pipeline.
+	CreatePipeline(ctx context.Context, project, ref string, vars []Variable) (*Pipeline, error)
+}
+
+// GitLabAPI is the GitLab access runner mode needs with TFBuddy's own token.
+// The GitLab client implements it (gitlab.GitlabClient.RunnerAPI); tests use
+// a fake.
 type GitLabAPI interface {
 	// ListDirectoryFiles returns the names of the files directly in dir at
 	// ref, not recursively. A dir that does not exist yields no names.
 	ListDirectoryFiles(ctx context.Context, project, dir, ref string) ([]string, error)
 	// GetFile returns a file's content at ref.
 	GetFile(ctx context.Context, project, file, ref string) ([]byte, error)
-	// CreatePipeline creates a pipeline on ref. It is not retried: a retry
-	// after a lost response would start a second pipeline.
-	CreatePipeline(ctx context.Context, project, ref string, vars []Variable) (*Pipeline, error)
+	// PipelineCreator creates plan pipelines only.
+	PipelineCreator
 	GetPipeline(ctx context.Context, projectID, pipelineID int) (*Pipeline, error)
 	// ListPipelineJobs returns the latest attempt of every job.
 	ListPipelineJobs(ctx context.Context, projectID, pipelineID int) ([]Job, error)
