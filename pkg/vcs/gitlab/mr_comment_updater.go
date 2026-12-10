@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/go-tfe"
 	"github.com/rs/zerolog/log"
 
+	"github.com/zapier/tfbuddy/pkg/runner"
 	"github.com/zapier/tfbuddy/pkg/runstream"
 )
 
@@ -57,10 +58,11 @@ func (p *RunStatusUpdater) postRunStatusComment(ctx context.Context, run *tfe.Ru
 	}
 
 	if commentBody != "" && !threadDeleted {
-		p.postComment(ctx, fmt.Sprintf(
-			"Status: `%s`<br>%s",
-			run.Status,
-			commentBody),
+		format := MR_COMMENT_FORMAT
+		if runner.IsRunID(run.ID) {
+			format = comment_formatter.MR_RUNNER_COMMENT_FORMAT
+		}
+		p.postComment(ctx, fmt.Sprintf(format, fmt.Sprintf("Status: `%s`<br>%s", run.Status, commentBody)),
 			rmd.GetMRProjectNameWithNamespace(),
 			rmd.GetMRInternalID(),
 			rmd.GetDiscussionID(),
@@ -97,11 +99,11 @@ func (p *RunStatusUpdater) postRunStatusComment(ctx context.Context, run *tfe.Ru
 	}
 }
 
-func (p *RunStatusUpdater) postComment(ctx context.Context, commentBody, projectID string, mrIID int, discussionID string) error {
+// postComment posts content, already wrapped in its header format, as a reply
+// in the run's thread, or as a comment when the run has no thread.
+func (p *RunStatusUpdater) postComment(ctx context.Context, content, projectID string, mrIID int, discussionID string) error {
 	ctx, span := otel.Tracer("TFC").Start(ctx, "postComment")
 	defer span.End()
-
-	content := fmt.Sprintf(MR_COMMENT_FORMAT, commentBody)
 
 	if discussionID != "" {
 		_, err := p.client.AddMergeRequestDiscussionReply(ctx, mrIID, projectID, discussionID, content)

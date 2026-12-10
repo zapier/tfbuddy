@@ -6,6 +6,7 @@ import (
 	"github.com/hashicorp/go-tfe"
 	"github.com/rs/zerolog/log"
 	"github.com/zapier/tfbuddy/internal/config"
+	"github.com/zapier/tfbuddy/pkg/runner"
 	"github.com/zapier/tfbuddy/pkg/runstream"
 	"github.com/zapier/tfbuddy/pkg/tfc_api"
 	"github.com/zapier/tfbuddy/pkg/vcs"
@@ -97,7 +98,12 @@ func (p *RunStatusUpdater) eventStreamCallback(re runstream.RunEvent) bool {
 		return false
 	}
 	if tfc_api.IsFinalRunStatus(run.Status) {
-		p.rs.RecordRunFinished("gitlab", re)
+		if runner.IsRunID(run.ID) {
+			// Not a Terraform Cloud run: keep it out of the TFC run SLO.
+			runner.RecordRunFinished(re.GetMetadata().GetAction(), string(run.Status))
+		} else {
+			p.rs.RecordRunFinished("gitlab", re)
+		}
 	}
 	return true
 }

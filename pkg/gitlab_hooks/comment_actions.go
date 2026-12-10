@@ -305,6 +305,11 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 		if vcs.IsTFBuddyCommitStatus(status) || status.GetAllowFailure() {
 			continue
 		}
+		// Runner statuses are TFBuddy's own too: a pending TFR/apply/<ws>
+		// must not block the apply meant to clear it.
+		if w.cfg.RunnerEnabled && vcs.IsRunnerCommitStatus(status) {
+			continue
+		}
 		if nonBlockingJobStatuses[status.GetStatus()] {
 			continue
 		}

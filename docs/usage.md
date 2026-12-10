@@ -78,6 +78,9 @@ The full list of supported environment variables and flags is described below:
 |`TFBUDDY_RUN_REPO_ALLOW_LIST`|`--run-repo-allow-list`|Comma-separated repositories TFBuddy plans and applies: GitLab project paths (`group/project`) or GitHub repository names (`owner/repo`), compared without regard to case. An entry that ends in `/` matches every repository under that group. A merge request in any other repository gets no Terraform Cloud runs and no pending `TFC/*` commit statuses: the workspaces it changes are marked skipped, `tfc` commands on it do nothing, and TFBuddy posts the `TFBUDDY_REPO_NOT_ALLOWED_MESSAGE` comment on it once, on the first `tfc` command or push that changes a workspace. Merging or closing it still releases the workspace locks it holds. When empty, TFBuddy plans and applies every repository it accepts webhooks from.||
 |`TFBUDDY_REPO_NOT_ALLOWED_MESSAGE`|`--repo-not-allowed-message`|Markdown comment TFBuddy posts once on each merge request in a repository that is not on `TFBUDDY_RUN_REPO_ALLOW_LIST`. `{repo}` is replaced with the repository's path. Use it to say where Terraform should live instead and who can help.|`:no_entry: TFBuddy won't plan or apply {repo}, because this repository is not on its list of repositories to run Terraform for. Ask the team that runs TFBuddy for help.`|
 |`TFBUDDY_COST_ESTIMATE_MIN_DELTA`|`--cost-estimate-min-delta`|Show the Terraform Cloud cost estimate in the plan comment when a plan changes the estimated monthly cost by at least this many US dollars, up or down. 0 turns it off. Needs cost estimation enabled for the Terraform Cloud organization.|`10`|
+|`TFBUDDY_RUNNER_ENABLED`|`--runner-enabled`|Proof of concept, off by default. Plan and apply the workspaces on `TFBUDDY_RUNNER_WORKSPACES` whose root declares `backend "s3"` in a GitLab CI pipeline of the merge request's project instead of Terraform Cloud. When false, TFBuddy never reads a root's backend and every workspace runs in Terraform Cloud. See Runner mode.|`false`|
+|`TFBUDDY_RUNNER_WORKSPACES`|`--runner-workspaces`|Comma-separated workspaces runner mode may take over, when `TFBUDDY_RUNNER_ENABLED` is true. Entries without an organization use the default Terraform Cloud organization. A listed workspace runs in a pipeline only while its root declares `backend "s3"`; otherwise it runs in Terraform Cloud as before.||
+|`TFBUDDY_RUNNER_PIPELINE_TIMEOUT`|`--runner-pipeline-timeout`|How long a runner pipeline may take, from its creation, before TFBuddy reports the run as errored. TFBuddy does not cancel the pipeline. Accepts a Go duration string (e.g. 60m).|`1h0m0s`|
 <!-- END GENERATED CONFIGURATION -->
 
 For sensitive environment variables use `secrets.envs` which can contain a list of key/value pairs
@@ -340,3 +343,97 @@ every apply attempt for an MR shares that tag and another attempt may already
 be running under it. The MR therefore holds the workspace until it merges or
 closes, as after any apply. If two MRs collide this way, both stay locked until
 one of them runs `tfc unlock -w <workspace>`.
+
+### Runner mode (proof of concept)
+
+Runner mode plans and applies a workspace in a GitLab CI pipeline of the merge
+request's project instead of Terraform Cloud. TFBuddy never runs Terraform
+itself: it creates the pipeline, waits for it, and reports the result the way
+it reports a Terraform Cloud run. It is a proof of concept, off by default, and
+GitLab only.
+
+#### Turning it on
+
+| Setting | Meaning |
+|---|---|
+| `TFBUDDY_RUNNER_ENABLED=true` | Turns runner mode on. When it is false (the default) TFBuddy behaves exactly as without it: it never reads a root's backend and creates no runner NATS bucket. |
+| `TFBUDDY_RUNNER_WORKSPACES` | The workspaces runner mode may take over, for example `services-example-staging-us-east-1`. Entries without an organization use `TFBUDDY_DEFAULT_TFC_ORGANIZATION`. |
+| `TFBUDDY_RUNNER_PIPELINE_TIMEOUT` | How long a pipeline may take before TFBuddy reports the run as errored (default `60m`). TFBuddy does not cancel it. |
+
+A listed workspace runs in runner mode only while its root directory declares
+`backend "s3"` in a `terraform` block at the merge request's head commit.
+TFBuddy reads the root's `.tf` and `.tf.json` files (not subdirectories) through
+the GitLab API and follows Terraform's rules, including override files. A
+`cloud` block, `backend "remote"`, any other backend, or no backend means
+Terraform Cloud, as before. If the files cannot be read or parsed, or declare
+more than one backend, TFBuddy runs nothing for that workspace and says why:
+running it in Terraform Cloud after its state moved to S3 would use the old
+state.
+
+#### What happens
+
+* **Plan** (a push, or `tfc plan`): TFBuddy creates a pipeline on the merge
+  request's source branch with the variables below, polls it, reads
+  `tfr-summary.json` from the `tfr:plan` job, and posts the usual plan note
+  (counts and resource lists) in a "Terraform runner (GitLab CI)" thread. Its
+  commit statuses are `TFR/plan/<workspace>` and `TFR/apply/<workspace>`, so
+  they can't be mistaken for Terraform Cloud's `TFC/*` ones. An import-only
+  plan counts as a change and waits for an apply.
+* **Apply** (`tfc apply`): the same Draft, approval, conflict and pipeline
+  checks as for Terraform Cloud, then a pipeline with `TFR_ACTION=apply` at the
+  merge request's head commit, read from the `tfr:apply` job. Auto-merge works
+  as for Terraform Cloud.
+* **Locks**: `tfc apply` locks a runner workspace for its merge request in the
+  `RUNNER_LOCKS` NATS KV bucket instead of a `tfbuddylock-<iid>` tag. Taking it
+  is atomic. It is released when the merge request merges or closes, or by
+  `tfc unlock -w <workspace>`. A lock held by a merged or closed merge request
+  is released by the next apply. `tfc lock` is not supported.
+* **Failures** become a note in the workspace's thread and a failed `TFR/*`
+  status: a pipeline that can't be created, a failed or canceled pipeline, a
+  missing `tfr:<action>` job or artifact, a summary that doesn't match, or a
+  pipeline that runs past the timeout. TFBuddy never reports a plan it can't
+  read.
+
+#### The CI contract
+
+TFBuddy creates the pipeline with `POST /projects/:id/pipeline`, `ref` = the
+merge request's source branch, and these variables:
+
+| Variable | Value |
+|---|---|
+| `TFR_ACTION` | `plan` or `apply` |
+| `TFR_DIR` | The root directory, for example `services/example/staging/us-east-1` |
+| `TFR_WORKSPACE` | The workspace name |
+| `TFR_MR_IID` | The merge request IID |
+| `TFR_SHA` | The commit the job must plan or apply. The branch may have moved since, so the job runs this commit, not the branch head. |
+
+The `tfr:plan` or `tfr:apply` job writes `tfr-summary.json` as an artifact:
+
+```json
+{
+  "workspace": "services-example-staging-us-east-1",
+  "action": "plan",
+  "sha": "<TFR_SHA>",
+  "status": "planned",
+  "add": 1, "change": 0, "destroy": 0, "import": 2,
+  "resources": [
+    {"address": "aws_s3_bucket.this", "action": "import"}
+  ]
+}
+```
+
+TFBuddy refuses a summary with a missing or unknown field, a different
+workspace, action or commit, a status other than `planned` or `success` for a
+plan (`applied` or `success` for an apply), a resource action other than
+`create`, `update`, `delete`, `replace` or `import`, or a plan with changes that
+lists no resources. The summary must never contain attribute values; plan files
+and `terraform show -json` output stay out of the artifacts.
+
+#### Not supported yet
+
+* Cost estimates, Sentinel or other policy checks, and health assessments or
+  drift detection.
+* `-t` (targeted runs) and `-v` (Terraform version) on runner workspaces.
+* `tfc lock`, and GitHub.
+* Merge requests from forks: the pipeline runs on the source branch in the
+  merge request's own project.

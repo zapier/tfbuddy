@@ -20,6 +20,7 @@ import (
 	"github.com/zapier/tfbuddy/internal/config"
 
 	"github.com/zapier/tfbuddy/pkg/allow_list"
+	"github.com/zapier/tfbuddy/pkg/runner"
 	"github.com/zapier/tfbuddy/pkg/runstream"
 	"github.com/zapier/tfbuddy/pkg/tfc_api"
 	"github.com/zapier/tfbuddy/pkg/utils"
@@ -854,8 +855,11 @@ func (t *TFCTrigger) dispatchWorkspaces(ctx context.Context, workspaces []*TFCWo
 		}
 		if err := t.triggerRunForWorkspace(ctx, ws, mr, repo.GetLocalDirectory()); err != nil {
 			log.Error().Err(err).Str("ws", ws.Name).Msg("could not trigger Run for Workspace")
+			runnerHandled := isRunnerDispatchError(err)
 			err = fmt.Errorf("could not trigger Run for Workspace. %w", err)
-			t.postWorkspaceStatus(ctx, ws, vcs.CommitStateFailed, err.Error())
+			if !runnerHandled {
+				t.postWorkspaceStatus(ctx, ws, vcs.CommitStateFailed, err.Error())
+			}
 			status.Errored = append(status.Errored, &ErroredWorkspace{Name: ws.Name, Error: err.Error()})
 			continue
 		}
@@ -882,7 +886,21 @@ func (t *TFCTrigger) TriggerCleanupEvent(ctx context.Context) error {
 	}
 	var wsNames []string
 	tag := fmt.Sprintf("%s-%d", tfPrefix, mr.GetInternalID())
+	runnerBackend, runnerWired := t.runnerBackend()
 	for _, cfgWS := range triggeredWorkspaces {
+		if runnerWired {
+			released, done, err := t.cleanupRunnerWorkspace(ctx, runnerBackend, cfgWS, mr.GetInternalID())
+			if err != nil {
+				t.handleError(ctx, err, "error releasing runner lock")
+				continue
+			}
+			if released {
+				wsNames = append(wsNames, cfgWS.Name)
+			}
+			if done {
+				continue
+			}
+		}
 		ws, err := t.tfc.GetWorkspaceByName(ctx,
 			cfgWS.Organization,
 			cfgWS.Name)
@@ -1038,6 +1056,19 @@ func (t *TFCTrigger) triggerRunForWorkspace(ctx context.Context, cfgWS *TFCWorks
 
 	if !t.claimWorkspaceDispatch(cfgWS) {
 		return nil
+	}
+
+	// Runner mode, when it is wired in, takes over the listed workspaces
+	// whose root declares backend "s3". See runner_mode.go.
+	if b, ok := t.runnerBackend(); ok {
+		runnerMode, err := t.runnerModeFor(ctx, b, cfgWS)
+		if err != nil {
+			t.postRunnerWorkspaceStatus(ctx, cfgWS, vcs.CommitStateFailed, err.Error())
+			return &runnerDispatchError{err: err}
+		}
+		if runnerMode {
+			return t.triggerRunnerRunForWorkspace(ctx, b, cfgWS, mr)
+		}
 	}
 
 	// retrieve TFC workspace details, so we can sanity check this request.
@@ -1260,8 +1291,9 @@ func (t *TFCTrigger) publishRunToStream(ctx context.Context, run *tfe.Run, cfgWS
 		}
 	}
 
-	if run.ConfigurationVersion.Speculative {
+	if run.ConfigurationVersion.Speculative || runner.IsRunID(run.ID) {
 		// TFC doesn't send Notification webhooks for speculative plans, so we need to poll for updates.
+		// A runner pipeline sends none at all, so its plans and applies are both polled.
 		task := t.runstream.NewTFRunPollingTask(rmd, 1*time.Second)
 		err := task.Schedule(ctx)
 

@@ -28,4 +28,7 @@ type WorkspaceStatus struct {
 	State           CommitState
 	Description     string // optional; falls back to a per-state default
 	TargetURL       string // optional; the TFC run URL once one exists
+	// StatusPrefix replaces CommitStatusPrefix ("TFC/") in the status name
+	// when set. Runner mode posts "TFR/" statuses.
+	StatusPrefix string
 }

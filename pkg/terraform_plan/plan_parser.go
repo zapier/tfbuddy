@@ -30,9 +30,10 @@ func PresentPlanChangesAsMarkdown(b []byte, tfcUrl string) string {
 	}
 
 	tplData := PlanTemplateData{
-		Changes:      map[string][]*ResourceChange{},
-		Replacements: map[string][]*ResourceChange{},
-		TfcUrl:       tfcUrl,
+		Changes:        map[string][]*ResourceChange{},
+		Replacements:   map[string][]*ResourceChange{},
+		TfcUrl:         tfcUrl,
+		OutputLinkText: TFCOutputLinkText,
 	}
 	for _, chg := range plan.ResourceChanges {
 
@@ -72,10 +73,21 @@ func PresentPlanChangesAsMarkdown(b []byte, tfcUrl string) string {
 		}
 	}
 
+	return RenderPlanTemplate(tplData)
+}
+
+// TFCOutputLinkText is the text of the link to a Terraform Cloud run at the
+// end of a plan note.
+const TFCOutputLinkText = "Terraform Cloud Output"
+
+// RenderPlanTemplate renders the plan note body (the counts and resource
+// lists) for data. Runner mode builds data from its summary artifact rather
+// than from plan JSON, so both kinds of run share one note format.
+func RenderPlanTemplate(data PlanTemplateData) string {
 	t := template.Must(template.New("plan").Parse(string(planTemplate)))
 
 	outputBuffer := &bytes.Buffer{}
-	t.Execute(outputBuffer, tplData)
+	t.Execute(outputBuffer, data)
 	return outputBuffer.String()
 }
 
@@ -148,6 +160,9 @@ type PlanTemplateData struct {
 	ReplacementCount int
 	Replacements     map[string][]*ResourceChange
 	TfcUrl           string
+	// OutputLinkText is the text of the TfcUrl link, TFCOutputLinkText for a
+	// Terraform Cloud run.
+	OutputLinkText string
 }
 
 type ResourceChange struct {

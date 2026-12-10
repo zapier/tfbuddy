@@ -16,6 +16,7 @@ import (
 
 	"github.com/zapier/tfbuddy/pkg/gitlab_hooks"
 	tfnats "github.com/zapier/tfbuddy/pkg/nats"
+	"github.com/zapier/tfbuddy/pkg/runner"
 	"github.com/zapier/tfbuddy/pkg/runstream"
 	"github.com/zapier/tfbuddy/pkg/tfc_api"
 	"github.com/zapier/tfbuddy/pkg/tfc_hooks"
@@ -60,6 +61,9 @@ func StartServer(cfg config.Config) {
 	gl := gitlab.NewGitlabClient(cfg)
 	gh := github.NewGithubClient(cfg)
 	tfc := tfc_api.NewTFCClient()
+	// GitLab gets runner mode when it is enabled; everything else, and
+	// GitLab without it, gets the Terraform Cloud client unchanged.
+	gitlabTFC := gitlabAPIClient(cfg, tfc, gl, rs, js)
 
 	hooksGroup := e.Group("/hooks")
 
@@ -81,7 +85,7 @@ func StartServer(cfg config.Config) {
 	//
 	// Gitlab
 	//
-	gitlabGroupHandler := gitlab_hooks.NewGitlabHooksHandler(cfg, gl, tfc, rs, js, jsc)
+	gitlabGroupHandler := gitlab_hooks.NewGitlabHooksHandler(cfg, gl, gitlabTFC, rs, js, jsc)
 	hooksGroup.POST("/gitlab/group", gitlabGroupHandler.GroupHandler())
 	hooksGroup.POST("/gitlab/project", gitlabGroupHandler.ProjectHandler())
 
@@ -90,7 +94,10 @@ func StartServer(cfg config.Config) {
 	//
 	hooksGroup.POST("/tfc/run_task", tfc_hooks.RunTaskHandler)
 	// Run Notifications Handler
-	notifHandler := tfc_hooks.NewNotificationHandler(tfc, rs)
+	// The run polling consumer lives here too, so it needs runner mode's
+	// client to poll runner pipelines. Notifications only carry TFC run IDs,
+	// which it sends to Terraform Cloud.
+	notifHandler := tfc_hooks.NewNotificationHandler(gitlabTFC, rs)
 	hooksGroup.POST("/tfc/notification", notifHandler.Handler())
 
 	// Github Run Events Processor
@@ -98,11 +105,33 @@ func StartServer(cfg config.Config) {
 	defer ghep.Close()
 
 	// Gitlab Run Events Processor
-	grsp := gitlab.NewRunStatusProcessor(cfg, gl, rs, tfc)
+	grsp := gitlab.NewRunStatusProcessor(cfg, gl, rs, gitlabTFC)
 	defer grsp.Close()
 
 	if err := e.Start(":8080"); err != nil {
 		log.Fatal().Err(err).Msg("could not start hooks server")
 	}
 
+}
+
+// gitlabAPIClient returns the Terraform Cloud client for the GitLab side, a
+// runner.Router in front of it when runner mode is enabled. When it is not,
+// it returns tfc itself, so nothing about TFBuddy changes.
+func gitlabAPIClient(cfg config.Config, tfc tfc_api.ApiClient, gl *gitlab.GitlabClient, rs runstream.StreamClient, js nats.JetStreamContext) tfc_api.ApiClient {
+	settings := runner.NewSettings(cfg)
+	if !settings.Enabled {
+		return tfc
+	}
+	if gl == nil {
+		log.Error().Msg("runner mode is enabled but there is no GitLab client; runner mode is off")
+		return tfc
+	}
+	locks, err := runner.NewNATSLockStore(js)
+	if err != nil {
+		// Plans still work; applies are refused rather than run unlocked.
+		log.Error().Err(err).Msg("runner mode could not set up its lock bucket; runner applies will be refused")
+		locks = runner.UnavailableLockStore{Err: err}
+	}
+	log.Info().Strs("workspaces", settings.Workspaces).Dur("pipelineTimeout", settings.PipelineTimeout).Msg("runner mode is enabled")
+	return runner.NewRouter(tfc, runner.NewClient(gl.RunnerAPI(), rs, settings), locks, settings)
 }
