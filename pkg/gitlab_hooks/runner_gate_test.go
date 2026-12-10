@@ -36,6 +36,9 @@ func TestCheckPipelineStatusRunnerStatuses(t *testing.T) {
 			f.worker.cfg.RunnerEnabled = tt.runnerEnabled
 			f.client.EXPECT().GetProjectSettings(gomock.Any(), gateProject).Return(fakeProjectSettings{true}, nil)
 			f.client.EXPECT().GetPipelinesForCommit(gomock.Any(), gateProject, gateCommitSHA).Return([]vcs.ProjectPipeline{mrPipeline}, nil)
+			if tt.runnerEnabled {
+				f.client.EXPECT().GetAllCommitJobStatuses(gomock.Any(), gateProject, gateCommitSHA).Return(statuses, nil)
+			}
 			f.client.EXPECT().GetCommitJobStatuses(gomock.Any(), gateProject, gateCommitSHA).Return(statuses, nil)
 			if !tt.want {
 				f.client.EXPECT().CreateMergeRequestComment(gomock.Any(), gateMRIID, gateProject, gomock.Any()).Return(nil)
@@ -54,10 +57,13 @@ func TestCheckPipelineStatusSkipsRunnerPipelines(t *testing.T) {
 	apiCI := fakePipeline{id: 901, source: "api", status: "failed"}
 	pushPipeline := fakePipeline{id: 900, source: "push", status: "failed"}
 
+	olderRunner := fakePipeline{id: 901, source: "api", status: "success"}
 	for _, tt := range []struct {
 		name      string
 		pipelines []vcs.ProjectPipeline
 		statuses  []vcs.CommitJobStatus
+		// all is every status, superseded ones included; nil means statuses.
+		all []vcs.CommitJobStatus
 	}{
 		{
 			name:      "newer runner pipeline does not hide a failed push pipeline",
@@ -76,6 +82,21 @@ func TestCheckPipelineStatusSkipsRunnerPipelines(t *testing.T) {
 				fakeJobStatus{name: "lint", status: "success", pipelineID: 900},
 			},
 		},
+		{
+			// GitLab's latest statuses keep one tfr:plan, the newer one, so
+			// the older runner pipeline is only found among all statuses.
+			name:      "two runner plans at one commit do not hide a failed push pipeline",
+			pipelines: []vcs.ProjectPipeline{runnerPipeline, olderRunner, pushPipeline},
+			statuses: []vcs.CommitJobStatus{
+				fakeJobStatus{name: "tfr:plan", status: "success", pipelineID: 902},
+				fakeJobStatus{name: "lint", status: "failed", pipelineID: 900},
+			},
+			all: []vcs.CommitJobStatus{
+				fakeJobStatus{name: "tfr:plan", status: "success", pipelineID: 902},
+				fakeJobStatus{name: "tfr:plan", status: "success", pipelineID: 901},
+				fakeJobStatus{name: "lint", status: "failed", pipelineID: 900},
+			},
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
@@ -83,6 +104,11 @@ func TestCheckPipelineStatusSkipsRunnerPipelines(t *testing.T) {
 			f.worker.cfg.RunnerEnabled = true
 			f.client.EXPECT().GetProjectSettings(gomock.Any(), gateProject).Return(fakeProjectSettings{true}, nil)
 			f.client.EXPECT().GetPipelinesForCommit(gomock.Any(), gateProject, gateCommitSHA).Return(tt.pipelines, nil)
+			all := tt.all
+			if all == nil {
+				all = tt.statuses
+			}
+			f.client.EXPECT().GetAllCommitJobStatuses(gomock.Any(), gateProject, gateCommitSHA).Return(all, nil)
 			f.client.EXPECT().GetCommitJobStatuses(gomock.Any(), gateProject, gateCommitSHA).Return(tt.statuses, nil)
 			f.client.EXPECT().CreateMergeRequestComment(gomock.Any(), gateMRIID, gateProject, gomock.Any()).Return(nil)
 			assert.False(t, f.worker.checkPipelineStatus(context.Background(), f.event, gateCommitSHA), "failed CI must refuse the apply")

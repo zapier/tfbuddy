@@ -247,9 +247,9 @@ func (t *TFCTrigger) unlockRunnerWorkspace(ctx context.Context, locks runner.Loc
 
 // cleanupRunnerWorkspace handles a runner workspace on merge or close. It
 // returns released when this merge request held the runner lock and it was
-// released, and done when the Terraform Cloud cleanup must be skipped: the
-// lock was released, or the root is in runner mode and has no Terraform
-// Cloud lock to release.
+// released, and done when the Terraform Cloud cleanup must be skipped
+// because the root is (or, when it can't be read, was) in runner mode and has
+// no Terraform Cloud lock to release.
 func (t *TFCTrigger) cleanupRunnerWorkspace(ctx context.Context, b runner.Backend, ws *TFCWorkspace, mrIID int) (released, done bool, err error) {
 	if !b.IsRunnerWorkspace(ws.Organization, ws.Name) {
 		return false, false, nil
@@ -266,6 +266,12 @@ func (t *TFCTrigger) cleanupRunnerWorkspace(ctx context.Context, b runner.Backen
 		return false, true, fmt.Errorf("could not release the runner lock on %s. %w", ws.Name, err)
 	}
 	if released {
+		// The merge request may have moved the root back to Terraform Cloud
+		// after a runner apply, and applied there too: then it also holds a
+		// Terraform Cloud lock to release.
+		if runnerMode, derr := t.runnerModeFor(ctx, b, ws); derr == nil && !runnerMode {
+			return true, false, nil
+		}
 		return true, true, nil
 	}
 	runnerMode, err := t.runnerModeFor(ctx, b, ws)

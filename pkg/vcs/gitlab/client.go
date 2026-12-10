@@ -881,7 +881,22 @@ func (gS *GitlabCommitJobStatus) GetAllowFailure() bool {
 func (g *GitlabClient) GetCommitJobStatuses(ctx context.Context, project, commitSHA string) ([]vcs.CommitJobStatus, error) {
 	_, span := otel.Tracer("TFC").Start(ctx, "GetCommitJobStatuses")
 	defer span.End()
+	return g.commitJobStatuses(ctx, project, commitSHA, false)
+}
 
+// GetAllCommitJobStatuses is GetCommitJobStatuses with superseded statuses
+// too (GitLab's all=true).
+func (g *GitlabClient) GetAllCommitJobStatuses(ctx context.Context, project, commitSHA string) ([]vcs.CommitJobStatus, error) {
+	_, span := otel.Tracer("TFC").Start(ctx, "GetAllCommitJobStatuses")
+	defer span.End()
+	return g.commitJobStatuses(ctx, project, commitSHA, true)
+}
+
+func (g *GitlabClient) commitJobStatuses(ctx context.Context, project, commitSHA string, all bool) ([]vcs.CommitJobStatus, error) {
+	var allOpt *bool
+	if all {
+		allOpt = gogitlab.Ptr(true)
+	}
 	return backoff.RetryWithData(func() ([]vcs.CommitJobStatus, error) {
 		// Paginate: a pipeline with more jobs than one page would otherwise hide a
 		// failing job, and the apply gate would let a red pipeline through.
@@ -889,6 +904,7 @@ func (g *GitlabClient) GetCommitJobStatuses(ctx context.Context, project, commit
 		for page := 1; page != 0; {
 			statuses, resp, err := g.client.Commits.GetCommitStatuses(project, commitSHA, &gogitlab.GetCommitStatusesOptions{
 				ListOptions: gogitlab.ListOptions{Page: page, PerPage: commitStatusesPerPage},
+				All:         allOpt,
 			}, gogitlab.WithContext(ctx))
 			if err != nil {
 				return nil, permanentError(resp, err)

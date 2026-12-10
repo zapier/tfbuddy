@@ -115,6 +115,21 @@ func (mr *MockGitClientMockRecorder) CreateMergeRequestDiscussion(ctx, mrID, ful
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateMergeRequestDiscussion", reflect.TypeOf((*MockGitClient)(nil).CreateMergeRequestDiscussion), ctx, mrID, fullPath, comment)
 }
 
+// GetAllCommitJobStatuses mocks base method.
+func (m *MockGitClient) GetAllCommitJobStatuses(ctx context.Context, projectWithNS, commitSHA string) ([]vcs.CommitJobStatus, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetAllCommitJobStatuses", ctx, projectWithNS, commitSHA)
+	ret0, _ := ret[0].([]vcs.CommitJobStatus)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetAllCommitJobStatuses indicates an expected call of GetAllCommitJobStatuses.
+func (mr *MockGitClientMockRecorder) GetAllCommitJobStatuses(ctx, projectWithNS, commitSHA any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAllCommitJobStatuses", reflect.TypeOf((*MockGitClient)(nil).GetAllCommitJobStatuses), ctx, projectWithNS, commitSHA)
+}
+
 // GetAuthenticatedAccountName mocks base method.
 func (m *MockGitClient) GetAuthenticatedAccountName(ctx context.Context) (string, error) {
 	m.ctrl.T.Helper()

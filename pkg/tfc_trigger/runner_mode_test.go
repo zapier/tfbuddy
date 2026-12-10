@@ -489,7 +489,29 @@ func TestRunnerMode_CleanupReleasesThisMRsLock(t *testing.T) {
 		TriggerCleanupEvent(context.Background())
 	require.NoError(t, err)
 	assert.Empty(t, rt.fake.locks.holder("zapier-test", "service-tfbuddy"))
-	assert.Empty(t, rt.fake.detected, "a released runner lock is enough to know the mode")
+	assert.Len(t, rt.fake.detected, 1, "the root is still s3, so there is no TFC lock to release")
+}
+
+func TestRunnerMode_CleanupReleasesBothLocksAfterMovingBackToTFC(t *testing.T) {
+	// The MR applied the root in runner mode, then moved it back to a
+	// remote backend and applied in Terraform Cloud too.
+	rt := newRunnerTest(t)
+	rt.fake.detection = runner.Detection{Backend: "remote", File: "terraform.tf"}
+	_, _ = rt.fake.locks.Create("zapier-test", "service-tfbuddy", runner.Lock{
+		Holder: runner.MRHolder("zapier/tfbuddy", 101), Project: "zapier/tfbuddy", MergeRequestIID: 101,
+	})
+	rt.suite.MockApiClient.EXPECT().GetWorkspaceByName(gomock.Any(), "zapier-test", "service-tfbuddy").
+		Return(&tfe.Workspace{ID: "ws-1"}, nil)
+	rt.suite.MockApiClient.EXPECT().GetTagsByQuery(gomock.Any(), "ws-1", "tfbuddylock-101").Return([]string{"tfbuddylock-101"}, nil)
+	rt.suite.MockApiClient.EXPECT().RemoveTagsByName(gomock.Any(), "ws-1", []string{"tfbuddylock-101"}).Return(nil)
+	rt.suite.MockGitClient.EXPECT().CreateMergeRequestDiscussion(gomock.Any(), 101, "zapier/tfbuddy",
+		"Released locks for workspaces: service-tfbuddy").Return(rt.suite.MockGitDisc, nil)
+
+	rt.suite.MockGitMR.EXPECT().GetState().Return("merged").AnyTimes()
+	err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.MergeRequestEventTrigger}).
+		TriggerCleanupEvent(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, rt.fake.locks.holder("zapier-test", "service-tfbuddy"), "the runner lock is released")
 }
 
 func TestRunnerMode_CleanupLeavesOtherMRsLock(t *testing.T) {

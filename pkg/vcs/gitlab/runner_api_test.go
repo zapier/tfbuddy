@@ -303,3 +303,24 @@ func TestRunnerAPICreatePipelineRetriesRateLimit(t *testing.T) {
 	assert.Equal(t, 456, p.ID)
 	assert.Equal(t, int32(2), calls.Load(), "GitLab refused the first request without acting on it, so it is retried")
 }
+
+func TestAllCommitJobStatusesAsksForSuperseded(t *testing.T) {
+	var allParams []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/api/v4/projects/p/repository/commits/abc123/statuses", rawPath(r))
+		allParams = append(allParams, r.URL.Query().Get("all"))
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "name": "tfr:plan", "status": "success", "pipeline_id": 7}})
+	}))
+	defer srv.Close()
+	gl := newTestClient(t, srv.URL)
+
+	all, err := gl.GetAllCommitJobStatuses(context.Background(), "p", "abc123")
+	require.NoError(t, err)
+	require.Len(t, all, 1)
+	assert.Equal(t, 7, all[0].GetPipelineID())
+
+	_, err = gl.GetCommitJobStatuses(context.Background(), "p", "abc123")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"true", ""}, allParams, "only the new call asks for superseded statuses")
+}

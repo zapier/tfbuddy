@@ -284,16 +284,18 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 		}
 	}
 
-	var statuses []vcs.CommitJobStatus
 	if w.cfg.RunnerEnabled {
 		// A runner pipeline is TFBuddy's own Terraform run, not the
 		// project's CI. Without a merge request pipeline it would be the
 		// newest pipeline for the commit and hide a failed push pipeline.
-		if statuses, err = w.gl.GetCommitJobStatuses(ctx, proj, commitSHA); err != nil {
+		// Every status is read, not only the latest per name, so each runner
+		// pipeline of the commit is found, not just the newest.
+		all, err := w.gl.GetAllCommitJobStatuses(ctx, proj, commitSHA)
+		if err != nil {
 			w.postErrorToMergeRequest(ctx, event, fmt.Errorf("could not get commit statuses from GitlabAPI: %v", err))
 			return false
 		}
-		candidates = withoutRunnerPipelines(candidates, statuses)
+		candidates = withoutRunnerPipelines(candidates, all)
 	}
 	pipeline := vcs.SelectPipelineForCommit(candidates)
 	if pipeline == nil {
@@ -301,11 +303,10 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 		return true
 	}
 
-	if statuses == nil {
-		if statuses, err = w.gl.GetCommitJobStatuses(ctx, proj, commitSHA); err != nil {
-			w.postErrorToMergeRequest(ctx, event, fmt.Errorf("could not get commit statuses from GitlabAPI: %v", err))
-			return false
-		}
+	statuses, err := w.gl.GetCommitJobStatuses(ctx, proj, commitSHA)
+	if err != nil {
+		w.postErrorToMergeRequest(ctx, event, fmt.Errorf("could not get commit statuses from GitlabAPI: %v", err))
+		return false
 	}
 
 	// Collect every outstanding job rather than returning on the first. Naming

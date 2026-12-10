@@ -933,7 +933,10 @@ func (t *TFCTrigger) TriggerCleanupEvent(ctx context.Context) error {
 			t.handleError(ctx, err, "Error removing locking tag from workspace")
 			continue
 		}
-		wsNames = append(wsNames, cfgWS.Name)
+		// A runner workspace may already be listed for its runner lock.
+		if !slices.Contains(wsNames, cfgWS.Name) {
+			wsNames = append(wsNames, cfgWS.Name)
+		}
 	}
 	if len(wsNames) == 0 {
 		return nil
