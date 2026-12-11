@@ -78,30 +78,97 @@ func isOverrideFile(name string) bool {
 }
 
 // DetectBackend reports the backend of one root's files, following Terraform's
-// override rules. A file that doesn't parse is an error, never a guess.
+// override rules.
 func DetectBackend(files map[string][]byte) (Detection, error) {
 	names := make([]string, 0, len(files))
 	for name := range files {
-		if IsTerraformFile(name) {
-			names = append(names, name)
+		names = append(names, name)
+	}
+	return detectRoot(names, func(name string) ([]byte, error) { return files[name], nil })
+}
+
+// conventionalFiles usually hold the terraform block; reading them first means
+// most roots need one read.
+var conventionalFiles = []string{"terraform.tf", "backend.tf", "versions.tf", "main.tf"}
+
+// detectRoot reads only what it needs. A non-S3 backend ends the read even if
+// a file before it could not be read or parsed: Terraform refuses a second
+// backend in a root, so the rest can't make it an S3 root. An S3 backend, or
+// none, needs every file read and parsed; a file that isn't is an error, never
+// a guess.
+func detectRoot(names []string, read func(name string) ([]byte, error)) (Detection, error) {
+	var overrides, primaries []string
+	for _, name := range names {
+		switch {
+		case !IsTerraformFile(name):
+		case isOverrideFile(name):
+			overrides = append(overrides, name)
+		default:
+			primaries = append(primaries, name)
 		}
 	}
-	sort.Strings(names)
-
-	var result Detection
-	var found []Detection
-	var overrides []string
-	for _, name := range names {
-		if isOverrideFile(name) {
-			overrides = append(overrides, name)
-			continue
+	sort.Strings(overrides)
+	sort.SliceStable(primaries, func(i, j int) bool {
+		pi, pj := conventionalRank(primaries[i]), conventionalRank(primaries[j])
+		if pi != pj {
+			return pi < pj
 		}
-		blocks, err := backendBlocks(name, files[name])
+		return primaries[i] < primaries[j]
+	})
+
+	reads := 0
+	blocksOf := func(name string) ([]Detection, error) {
+		if reads == maxTerraformFiles {
+			return nil, errTooManyFiles
+		}
+		reads++
+		src, err := read(name)
+		if err != nil {
+			return nil, err
+		}
+		return backendBlocks(name, src)
+	}
+
+	// An override file replaces the backend whatever the other files say.
+	var override *Detection
+	for _, name := range overrides {
+		blocks, err := blocksOf(name)
 		if err != nil {
 			return Detection{}, err
 		}
-		found = append(found, blocks...)
+		if len(blocks) > 1 {
+			return Detection{}, fmt.Errorf("%w in override file %s", ErrAmbiguousBackend, name)
+		}
+		if len(blocks) == 1 {
+			override = &blocks[0]
+		}
 	}
+	if override != nil && !override.Runner() {
+		return *override, nil
+	}
+
+	var found []Detection
+	var firstErr error
+	for _, name := range primaries {
+		blocks, err := blocksOf(name)
+		if errors.Is(err, errTooManyFiles) {
+			return Detection{}, err
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		found = append(found, blocks...)
+		if override == nil && len(found) == 1 && !found[0].Runner() {
+			return found[0], nil
+		}
+	}
+	if firstErr != nil {
+		return Detection{}, firstErr
+	}
+	var result Detection
 	switch len(found) {
 	case 0:
 	case 1:
@@ -113,20 +180,21 @@ func DetectBackend(files map[string][]byte) (Detection, error) {
 		}
 		return Detection{}, fmt.Errorf("%w: %s", ErrAmbiguousBackend, strings.Join(where, ", "))
 	}
-
-	for _, name := range overrides {
-		blocks, err := backendBlocks(name, files[name])
-		if err != nil {
-			return Detection{}, err
-		}
-		if len(blocks) > 1 {
-			return Detection{}, fmt.Errorf("%w in override file %s", ErrAmbiguousBackend, name)
-		}
-		if len(blocks) == 1 {
-			result = blocks[0]
-		}
+	if override != nil {
+		result = *override
 	}
 	return result, nil
+}
+
+var errTooManyFiles = fmt.Errorf("more than %d Terraform files to read", maxTerraformFiles)
+
+func conventionalRank(name string) int {
+	for i, c := range conventionalFiles {
+		if name == c {
+			return i
+		}
+	}
+	return len(conventionalFiles)
 }
 
 func backendBlocks(name string, src []byte) ([]Detection, error) {

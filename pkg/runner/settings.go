@@ -17,6 +17,8 @@ const DefaultPipelineTimeout = 60 * time.Minute
 // Settings is runner mode's configuration.
 type Settings struct {
 	Enabled bool
+	// AllWorkspaces is set when TFBUDDY_RUNNER_WORKSPACES is empty or "*".
+	AllWorkspaces bool
 	// Workspaces are lowercase org/name entries.
 	Workspaces      []string
 	PipelineTimeout time.Duration
@@ -36,18 +38,29 @@ func NewSettings(cfg config.Config) Settings {
 		if ws == "" {
 			continue
 		}
+		if ws == "*" {
+			s.AllWorkspaces = true
+			continue
+		}
 		if !strings.Contains(ws, "/") {
 			ws = strings.ToLower(cfg.DefaultTFCOrganization) + "/" + ws
 		}
 		s.Workspaces = append(s.Workspaces, ws)
 	}
+	if len(s.Workspaces) == 0 {
+		s.AllWorkspaces = true
+	}
 	return s
 }
 
-// IsRunnerWorkspace reports whether runner mode may take over the workspace.
+// IsRunnerWorkspace reports whether runner mode may take over the workspace;
+// its backend then decides.
 func (s Settings) IsRunnerWorkspace(org, name string) bool {
 	if !s.Enabled {
 		return false
+	}
+	if s.AllWorkspaces {
+		return true
 	}
 	full := strings.ToLower(org + "/" + name)
 	for _, ws := range s.Workspaces {

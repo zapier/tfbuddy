@@ -192,6 +192,55 @@ func TestDetectBackend(t *testing.T) {
 			files:  map[string][]byte{"terraform.tf": []byte(s3Backend), "broken.tf": []byte(`resource "x" "y" {`)},
 			anyErr: true,
 		},
+		{
+			name:        "a TFC backend is not blocked by a file that does not parse",
+			files:       map[string][]byte{"a_broken.tf": []byte(`resource "x" "y" {`), "z.tf": []byte(remoteBackend)},
+			wantBackend: "remote", wantFile: "z.tf",
+		},
+		{
+			name:   "with no backend in sight, a file that does not parse is an error",
+			files:  map[string][]byte{"main.tf": []byte(resources), "broken.tf": []byte(`resource "x" "y" {`)},
+			anyErr: true,
+		},
+		{
+			name:   "a broken file holding the terraform block is an error",
+			files:  map[string][]byte{"terraform.tf": []byte("terraform {\n  backend \"remote\" {\n"), "main.tf": []byte(resources)},
+			anyErr: true,
+		},
+		{
+			name: "a TFC backend read first ends the read; Terraform refuses the second backend itself",
+			files: map[string][]byte{
+				"terraform.tf": []byte(remoteBackend),
+				"a.tf":         []byte(s3Backend),
+			},
+			wantBackend: "remote", wantFile: "terraform.tf",
+		},
+		{
+			name: "an s3 override with a primary file that does not parse is an error",
+			files: map[string][]byte{
+				"terraform.tf": []byte(remoteBackend),
+				"broken.tf":    []byte(`resource "x" "y" {`),
+				"override.tf":  []byte(s3Backend),
+			},
+			anyErr: true,
+		},
+		{
+			name: "a cloud override is not blocked by a primary file that does not parse",
+			files: map[string][]byte{
+				"terraform.tf": []byte(s3Backend),
+				"broken.tf":    []byte(`resource "x" "y" {`),
+				"override.tf":  []byte(cloudBlock),
+			},
+			wantBackend: BackendCloud, wantFile: "override.tf",
+		},
+		{
+			name: "an override that does not parse is an error even with a TFC backend",
+			files: map[string][]byte{
+				"terraform.tf": []byte(remoteBackend),
+				"override.tf":  []byte(`terraform {`),
+			},
+			anyErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -209,6 +258,33 @@ func TestDetectBackend(t *testing.T) {
 			assert.Equal(t, tt.wantRunner, got.Runner())
 		})
 	}
+}
+
+func TestDetectRootReadsConventionalFilesFirst(t *testing.T) {
+	names := []string{"a.tf", "main.tf", "terraform.tf", "versions.tf", "z.tf"}
+	var reads []string
+	d, err := detectRoot(names, func(name string) ([]byte, error) {
+		reads = append(reads, name)
+		if name == "terraform.tf" {
+			return []byte(remoteBackend), nil
+		}
+		return []byte(resources), nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "remote", d.Backend)
+	assert.Equal(t, []string{"terraform.tf"}, reads, "a TFC root needs one read")
+
+	reads = nil
+	d, err = detectRoot(names, func(name string) ([]byte, error) {
+		reads = append(reads, name)
+		if name == "terraform.tf" {
+			return []byte(s3Backend), nil
+		}
+		return []byte(resources), nil
+	})
+	require.NoError(t, err)
+	assert.True(t, d.Runner())
+	assert.Equal(t, []string{"terraform.tf", "versions.tf", "main.tf", "a.tf", "z.tf"}, reads, "an S3 root reads every file")
 }
 
 func TestIsTerraformFile(t *testing.T) {

@@ -131,7 +131,7 @@ func gitlabAPIClient(cfg config.Config, tfc tfc_api.ApiClient, gl *gitlab.Gitlab
 	} else {
 		apply = a
 	}
-	log.Info().Strs("workspaces", settings.Workspaces).Dur("pipelineTimeout", settings.PipelineTimeout).
+	log.Info().Bool("allWorkspaces", settings.AllWorkspaces).Strs("workspaces", settings.Workspaces).Dur("pipelineTimeout", settings.PipelineTimeout).
 		Bool("applyIdentity", apply != nil).Msg("runner mode is enabled")
 	return runner.NewRouter(tfc, runner.NewClient(gl.RunnerAPI(), apply, rs, settings), locks, settings)
 }

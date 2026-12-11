@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"time"
 
 	"github.com/hashicorp/go-tfe"
@@ -68,29 +69,22 @@ func (c *Client) DetectBackend(ctx context.Context, project, dir, sha string) (D
 	if err != nil {
 		return Detection{}, fmt.Errorf("could not list %s at %s: %w", dir, shortSHA(sha), err)
 	}
-	files := map[string][]byte{}
-	for _, name := range names {
-		if !IsTerraformFile(name) {
-			continue
-		}
-		if len(files) == maxTerraformFiles {
-			return Detection{}, fmt.Errorf("%s has more than %d Terraform files", dir, maxTerraformFiles)
-		}
-		b, err := c.api.GetFile(ctx, project, path.Join(dir, name), sha, maxTerraformFileBytes+1)
-		if err != nil {
-			return Detection{}, fmt.Errorf("could not read %s at %s: %w", path.Join(dir, name), shortSHA(sha), err)
-		}
-		if len(b) > maxTerraformFileBytes {
-			return Detection{}, fmt.Errorf("%s is larger than %d bytes", path.Join(dir, name), maxTerraformFileBytes)
-		}
-		files[name] = b
-	}
-	if len(files) == 0 {
+	if !slices.ContainsFunc(names, IsTerraformFile) {
 		// Fail closed: a root without Terraform files never falls back to
 		// Terraform Cloud.
 		return Detection{}, fmt.Errorf("%s has no Terraform files at %s", dir, shortSHA(sha))
 	}
-	return DetectBackend(files)
+	return detectRoot(names, func(name string) ([]byte, error) {
+		file := path.Join(dir, name)
+		b, err := c.api.GetFile(ctx, project, file, sha, maxTerraformFileBytes+1)
+		if err != nil {
+			return nil, fmt.Errorf("could not read %s at %s: %w", file, shortSHA(sha), err)
+		}
+		if len(b) > maxTerraformFileBytes {
+			return nil, fmt.Errorf("%s is larger than %d bytes", file, maxTerraformFileBytes)
+		}
+		return b, nil
+	})
 }
 
 // StartPipeline creates the pipeline for req and returns it as a pending run.

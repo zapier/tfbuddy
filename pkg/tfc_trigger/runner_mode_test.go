@@ -30,6 +30,7 @@ const (
 type fakeRunner struct {
 	*mocks.MockApiClient
 	listed    bool
+	settings  *runner.Settings // when set, decides instead of listed
 	detection runner.Detection
 	detectErr error
 	startErr  error
@@ -41,7 +42,12 @@ type fakeRunner struct {
 	started  []runner.PipelineRequest
 }
 
-func (f *fakeRunner) IsRunnerWorkspace(_, _ string) bool { return f.listed }
+func (f *fakeRunner) IsRunnerWorkspace(org, name string) bool {
+	if f.settings != nil {
+		return f.settings.IsRunnerWorkspace(org, name)
+	}
+	return f.listed
+}
 
 func (f *fakeRunner) DetectBackend(_ context.Context, project, dir, sha string) (runner.Detection, error) {
 	f.mu.Lock()
@@ -541,6 +547,59 @@ func TestRunnerMode_UnlistedWorkspaceIsNeverDetected(t *testing.T) {
 	assert.Empty(t, result.Errored)
 	assert.Empty(t, rt.fake.detected, "no GitLab reads for a workspace off the runner list")
 	assert.Empty(t, rt.fake.started)
+}
+
+func TestRunnerMode_WorkspaceList(t *testing.T) {
+	lists := map[string]config.Config{
+		"empty list":             {RunnerEnabled: true},
+		"*":                      {RunnerEnabled: true, RunnerWorkspaces: []string{"*"}},
+		"listed":                 {RunnerEnabled: true, RunnerWorkspaces: []string{"zapier-test/service-tfbuddy"}},
+		"other workspace listed": {RunnerEnabled: true, RunnerWorkspaces: []string{"zapier-test/other"}},
+		"disabled":               {},
+		"disabled with *":        {RunnerWorkspaces: []string{"*"}},
+	}
+	eligible := map[string]bool{"empty list": true, "*": true, "listed": true}
+	backends := map[string]runner.Detection{
+		"s3":     {Backend: runner.BackendS3, File: "terraform.tf"},
+		"remote": {Backend: "remote", File: "terraform.tf"},
+		"cloud":  {Backend: runner.BackendCloud, File: "terraform.tf"},
+	}
+	for listName, cfg := range lists {
+		for backendName, d := range backends {
+			t.Run(listName+"/"+backendName, func(t *testing.T) {
+				rt := newRunnerTest(t)
+				settings := runner.NewSettings(cfg)
+				rt.fake.settings = &settings
+				rt.fake.detection = d
+				toRunner := eligible[listName] && d.Runner()
+				if toRunner {
+					rt.noTFC()
+					rt.expectStart("plan")
+					rt.suite.MockStreamClient.EXPECT().AddRunMeta(gomock.Any()).Return(nil)
+					task := mocks.NewMockRunPollingTask(rt.ctrl)
+					task.EXPECT().Schedule(gomock.Any()).Return(nil)
+					rt.suite.MockStreamClient.EXPECT().NewTFRunPollingTask(gomock.Any(), time.Second).Return(task)
+				} else {
+					expectTFCPlan(rt)
+				}
+
+				result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.CommentTrigger}).
+					TriggerTFCEvents(context.Background())
+				require.NoError(t, err)
+				assert.Empty(t, result.Errored)
+				if eligible[listName] {
+					assert.Len(t, rt.fake.detected, 1)
+				} else {
+					assert.Empty(t, rt.fake.detected, "no GitLab reads for a workspace runner mode can't take")
+				}
+				if toRunner {
+					assert.Len(t, rt.fake.started, 1)
+				} else {
+					assert.Empty(t, rt.fake.started)
+				}
+			})
+		}
+	}
 }
 
 func TestRunnerMode_GitHubNeverUsesRunner(t *testing.T) {

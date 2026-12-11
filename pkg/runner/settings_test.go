@@ -45,8 +45,33 @@ func TestSettingsGating(t *testing.T) {
 			org:  "other", ws: exampleWS, want: false,
 		},
 		{
-			name: "on with an empty list",
+			name: "on with an empty list takes every workspace",
 			cfg:  config.Config{RunnerEnabled: true, DefaultTFCOrganization: "zapier"},
+			org:  "other", ws: exampleWS, want: true,
+		},
+		{
+			name: "on with only blank entries takes every workspace",
+			cfg:  config.Config{RunnerEnabled: true, RunnerWorkspaces: []string{" ", ""}},
+			org:  "zapier", ws: exampleWS, want: true,
+		},
+		{
+			name: "on with * takes every workspace",
+			cfg:  config.Config{RunnerEnabled: true, RunnerWorkspaces: []string{" * "}, DefaultTFCOrganization: "zapier"},
+			org:  "other", ws: exampleWS, want: true,
+		},
+		{
+			name: "* among named workspaces takes every workspace",
+			cfg:  config.Config{RunnerEnabled: true, RunnerWorkspaces: []string{exampleWS, "*"}, DefaultTFCOrganization: "zapier"},
+			org:  "zapier", ws: "services-example-production-us-east-1", want: true,
+		},
+		{
+			name: "off with an empty list",
+			cfg:  config.Config{DefaultTFCOrganization: "zapier"},
+			org:  "zapier", ws: exampleWS, want: false,
+		},
+		{
+			name: "off with *",
+			cfg:  config.Config{RunnerWorkspaces: []string{"*"}},
 			org:  "zapier", ws: exampleWS, want: false,
 		},
 	}

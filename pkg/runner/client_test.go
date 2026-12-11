@@ -20,6 +20,7 @@ type fakeGitLab struct {
 	files     map[string][]byte // repo path -> content
 	listErr   error
 	readErr   error
+	readErrs  map[string]error // repo path -> error
 	reads     []string
 	created   []createdPipeline
 	createErr error
@@ -63,6 +64,9 @@ func (f *fakeGitLab) GetFile(_ context.Context, _, file, _ string, _ int64) ([]b
 	f.reads = append(f.reads, file)
 	if f.readErr != nil {
 		return nil, f.readErr
+	}
+	if err := f.readErrs[file]; err != nil {
+		return nil, err
 	}
 	return f.files[file], nil
 }
@@ -420,6 +424,49 @@ func TestDetectBackendThroughAPI(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, d.Runner())
 	assert.Equal(t, []string{dir + "/terraform.tf"}, gl.reads)
+}
+
+func TestDetectBackendThroughAPIStopsAtTFCBackend(t *testing.T) {
+	dir := "workspaces/production/global-us-east-1"
+	files := map[string][]byte{dir + "/terraform.tf": []byte(remoteBackend)}
+	for i := 0; i < 300; i++ {
+		files[fmt.Sprintf("%s/svc%03d.tf", dir, i)] = []byte(resources)
+	}
+	gl := &fakeGitLab{files: files}
+	d, err := newTestClient(gl, ActionPlan).DetectBackend(context.Background(), "p", dir, testSHA)
+	require.NoError(t, err, "a root past the file cap still reaches Terraform Cloud")
+	assert.Equal(t, "remote", d.Backend)
+	assert.Equal(t, []string{dir + "/terraform.tf"}, gl.reads, "one read for a Terraform Cloud root")
+
+	gl = &fakeGitLab{
+		files: map[string][]byte{
+			dir + "/a.tf":    []byte(resources),
+			dir + "/big.tf":  []byte(strings.Repeat("#", maxTerraformFileBytes+1)),
+			dir + "/zzz.tf":  []byte(cloudBlock),
+			dir + "/main.tf": []byte(resources),
+		},
+		readErrs: map[string]error{dir + "/a.tf": errors.New("500")},
+	}
+	d, err = newTestClient(gl, ActionPlan).DetectBackend(context.Background(), "p", dir, testSHA)
+	require.NoError(t, err, "files that can't be read don't block a Terraform Cloud root")
+	assert.Equal(t, BackendCloud, d.Backend)
+
+	gl = &fakeGitLab{
+		files: map[string][]byte{
+			dir + "/terraform.tf": []byte(s3Backend),
+			dir + "/a.tf":         []byte(resources),
+		},
+		readErrs: map[string]error{dir + "/a.tf": errors.New("500")},
+	}
+	_, err = newTestClient(gl, ActionPlan).DetectBackend(context.Background(), "p", dir, testSHA)
+	assert.ErrorContains(t, err, "could not read", "an S3 root still needs every file")
+
+	gl = &fakeGitLab{
+		files:    map[string][]byte{dir + "/terraform.tf": []byte(remoteBackend), dir + "/main.tf": []byte(resources)},
+		readErrs: map[string]error{dir + "/terraform.tf": errors.New("500")},
+	}
+	_, err = newTestClient(gl, ActionPlan).DetectBackend(context.Background(), "p", dir, testSHA)
+	assert.ErrorContains(t, err, "could not read", "an unreadable terraform block leaves the backend unknown")
 }
 
 func TestGetRunPipelineGoneIsTerminal(t *testing.T) {
