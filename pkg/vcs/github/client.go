@@ -662,6 +662,10 @@ func (c *Client) GetCommitJobStatuses(ctx context.Context, projectWithNS string,
 	return nil, nil
 }
 
+func (c *Client) GetAllCommitJobStatuses(ctx context.Context, projectWithNS string, commitSHA string) ([]vcs.CommitJobStatus, error) {
+	return nil, nil
+}
+
 func (c *Client) GetProjectSettings(ctx context.Context, projectWithNS string) (vcs.ProjectSettings, error) {
 	//TODO implement me
 	return nil, nil

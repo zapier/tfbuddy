@@ -41,6 +41,10 @@ const (
 	KeyCostEstimateMinDelta     = "cost-estimate-min-delta"
 	KeyRunRepoAllowList         = "run-repo-allow-list"
 	KeyRepoNotAllowedMessage    = "repo-not-allowed-message"
+	KeyRunnerEnabled            = "runner-enabled"
+	KeyRunnerWorkspaces         = "runner-workspaces"
+	KeyRunnerPipelineTimeout    = "runner-pipeline-timeout"
+	KeyRunnerApplyGitlabToken   = "runner-apply-gitlab-token"
 )
 
 type Config struct {
@@ -73,6 +77,10 @@ type Config struct {
 	CostEstimateMinDelta     int           `mapstructure:"cost-estimate-min-delta"`
 	RunRepoAllowList         []string      `mapstructure:"run-repo-allow-list"`
 	RepoNotAllowedMessage    string        `mapstructure:"repo-not-allowed-message"`
+	RunnerEnabled            bool          `mapstructure:"runner-enabled"`
+	RunnerWorkspaces         []string      `mapstructure:"runner-workspaces"`
+	RunnerPipelineTimeout    time.Duration `mapstructure:"runner-pipeline-timeout"`
+	RunnerApplyGitlabToken   string        `mapstructure:"runner-apply-gitlab-token"`
 }
 
 // RepoNotAllowedRepoPlaceholder is replaced with the repository's path in
@@ -130,6 +138,10 @@ var bindings = []binding{
 	{key: KeyRunRepoAllowList, defaultValue: []string{}, description: "Comma-separated repositories TFBuddy plans and applies: GitLab project paths (`group/project`) or GitHub repository names (`owner/repo`), compared without regard to case. An entry that ends in `/` matches every repository under that group. A merge request in any other repository gets no Terraform Cloud runs and no pending `TFC/*` commit statuses: the workspaces it changes are marked skipped, `tfc` commands on it do nothing, and TFBuddy posts the `TFBUDDY_REPO_NOT_ALLOWED_MESSAGE` comment on it once, on the first `tfc` command or push that changes a workspace. Merging or closing it still releases the workspace locks it holds. When empty, TFBuddy plans and applies every repository it accepts webhooks from."},
 	{key: KeyRepoNotAllowedMessage, defaultValue: DefaultRepoNotAllowedMessage, description: "Markdown comment TFBuddy posts once on each merge request in a repository that is not on `TFBUDDY_RUN_REPO_ALLOW_LIST`. `{repo}` is replaced with the repository's path. Use it to say where Terraform should live instead and who can help."},
 	{key: KeyCostEstimateMinDelta, defaultValue: 10, description: "Show the Terraform Cloud cost estimate in the plan comment when a plan changes the estimated monthly cost by at least this many US dollars, up or down. 0 turns it off. Needs cost estimation enabled for the Terraform Cloud organization."},
+	{key: KeyRunnerEnabled, defaultValue: false, description: "Proof of concept. Plan and apply the workspaces whose root declares `backend \"s3\"` in a GitLab CI pipeline instead of Terraform Cloud. See Runner mode."},
+	{key: KeyRunnerWorkspaces, defaultValue: []string{}, description: "Comma-separated workspaces runner mode may take over; empty or `*` means every workspace. Entries without an organization use the default Terraform Cloud organization."},
+	{key: KeyRunnerPipelineTimeout, defaultValue: 60 * time.Minute, description: "How long a runner pipeline may take before TFBuddy reports the run as errored. TFBuddy does not cancel it."},
+	{key: KeyRunnerApplyGitlabToken, defaultValue: "", description: "GitLab token of a separate identity that runner mode uses only to create apply pipelines. When it is empty or belongs to TFBuddy's own user, every runner apply is refused."},
 }
 
 func init() {

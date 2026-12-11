@@ -58,3 +58,4 @@ jobs:
       # intentionally avoiding --push, this is just
       # to test the command
       - run: earthly +release --GIT_COMMIT=${{ env.GIT_SHA_SHORT  }} --GIT_TAG=mr --GOLANG_VERSION=${{ env.GOLANG_TOOL_VERSION }}
+      - run: earthly +prerelease --GIT_COMMIT=${{ env.GIT_SHA_SHORT  }} --GIT_TAG=mr-rc --GOLANG_VERSION=${{ env.GOLANG_TOOL_VERSION }}

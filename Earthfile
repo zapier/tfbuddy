@@ -30,6 +30,11 @@ release:
     BUILD --platform=linux/amd64 --platform=linux/arm64 +release-docker
     BUILD +release-helm
 
+# A pre-release (vX.Y.Z-rc.N) pushes only its tag and commit images: it never
+# moves :latest and publishes no chart.
+prerelease:
+    BUILD --platform=linux/amd64 --platform=linux/arm64 +prerelease-docker
+
 go-deps:
     FROM golang:${GOLANG_VERSION}-trixie
 
@@ -90,6 +95,27 @@ release-docker:
     CMD ["/usr/bin/tfbuddy", "tfc", "handler"]
 
     SAVE IMAGE --push ${CI_REGISTRY_IMAGE}:latest
+    SAVE IMAGE --push ${CI_REGISTRY_IMAGE}:${GIT_COMMIT}
+    SAVE IMAGE --push ${CI_REGISTRY_IMAGE}:${GIT_TAG}
+
+prerelease-docker:
+    FROM --platform=$TARGETPLATFORM ubuntu
+    ARG TARGETPLATFORM
+    ARG TARGETARCH
+    ARG TARGETVARIANT
+
+    ARG --required CI_REGISTRY_IMAGE
+    ARG --required GIT_TAG
+    ARG --required GIT_COMMIT
+
+    COPY --platform=linux/amd64 \
+         (+build-binary/tfbuddy --GOARCH=$TARGETARCH --VARIANT=$TARGETVARIANT) \
+         /usr/bin/
+    RUN mkdir /var/tfbuddy
+    RUN /usr/bin/tfbuddy help
+    RUN apt update && apt install -y ca-certificates
+    CMD ["/usr/bin/tfbuddy", "tfc", "handler"]
+
     SAVE IMAGE --push ${CI_REGISTRY_IMAGE}:${GIT_COMMIT}
     SAVE IMAGE --push ${CI_REGISTRY_IMAGE}:${GIT_TAG}
 

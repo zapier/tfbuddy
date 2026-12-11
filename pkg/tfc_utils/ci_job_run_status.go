@@ -92,7 +92,7 @@ func postMissingPlanComment(ctx context.Context, gl *gitlab.GitlabClient, projec
 func tfbuddyStatuses(statuses []*gogitlab.CommitStatus) []*gogitlab.CommitStatus {
 	var out []*gogitlab.CommitStatus
 	for _, s := range statuses {
-		if strings.HasPrefix(s.Name, vcs.CommitStatusPrefix) {
+		if strings.HasPrefix(s.Name, vcs.CommitStatusPrefix) || strings.HasPrefix(s.Name, vcs.RunnerCommitStatusPrefix) {
 			out = append(out, s)
 		}
 	}

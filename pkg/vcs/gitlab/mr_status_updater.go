@@ -12,6 +12,7 @@ import (
 	"github.com/hashicorp/go-tfe"
 	"github.com/rs/zerolog/log"
 	"github.com/zapier/tfbuddy/pkg/allow_list"
+	"github.com/zapier/tfbuddy/pkg/runner"
 	"github.com/zapier/tfbuddy/pkg/runstream"
 	"github.com/zapier/tfbuddy/pkg/utils"
 	"github.com/zapier/tfbuddy/pkg/vcs"
@@ -139,7 +140,7 @@ func (p *RunStatusUpdater) updateStatusWithDescription(ctx context.Context, stat
 	ctx, span := otel.Tracer("TFC").Start(ctx, "updateStatus")
 	defer span.End()
 
-	err := p.client.SetWorkspaceStatus(ctx, vcs.WorkspaceStatus{
+	status := vcs.WorkspaceStatus{
 		Project:         rmd.GetMRProjectNameWithNamespace(),
 		CommitSHA:       rmd.GetCommitSHA(),
 		MergeRequestIID: rmd.GetMRInternalID(),
@@ -148,7 +149,12 @@ func (p *RunStatusUpdater) updateStatusWithDescription(ctx context.Context, stat
 		State:           commitStateFor(state),
 		Description:     description,
 		TargetURL:       *runUrlForTFRunMetadata(rmd),
-	})
+	}
+	if runner.IsRunID(rmd.GetRunID()) {
+		status.StatusPrefix = runner.StatusPrefix
+		status.TargetURL = runner.PipelineWebURL(WebBaseURL, rmd.GetMRProjectNameWithNamespace(), rmd.GetRunID())
+	}
+	err := p.client.SetWorkspaceStatus(ctx, status)
 	if err != nil {
 		log.Error().Str("project", rmd.GetMRProjectNameWithNamespace()).
 			Int("mergeRequestID", rmd.GetMRInternalID()).Err(err).Msg("could not update status")

@@ -1,0 +1,79 @@
+package runner
+
+import (
+	"context"
+
+	"github.com/hashicorp/go-tfe"
+	"github.com/zapier/tfbuddy/pkg/tfc_api"
+)
+
+// Backend is what the trigger needs from runner mode.
+type Backend interface {
+	IsRunnerWorkspace(org, name string) bool
+	DetectBackend(ctx context.Context, project, dir, sha string) (Detection, error)
+	StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.Run, error)
+	CanApply() error
+	Locks() LockStore
+}
+
+// Router sends runner run IDs to runner mode and every other call to Terraform
+// Cloud.
+type Router struct {
+	tfc_api.ApiClient
+	runner   *Client
+	locks    LockStore
+	settings Settings
+}
+
+var (
+	_ tfc_api.ApiClient = (*Router)(nil)
+	_ Backend           = (*Router)(nil)
+)
+
+// NewRouter wraps the Terraform Cloud client.
+func NewRouter(tfc tfc_api.ApiClient, runner *Client, locks LockStore, settings Settings) *Router {
+	return &Router{ApiClient: tfc, runner: runner, locks: locks, settings: settings}
+}
+
+func (r *Router) GetRun(ctx context.Context, id string) (*tfe.Run, error) {
+	if IsRunID(id) {
+		return r.runner.GetRun(ctx, id)
+	}
+	return r.ApiClient.GetRun(ctx, id)
+}
+
+// GetPlanOutput returns a runner run's tfr-summary.json.
+func (r *Router) GetPlanOutput(id string) ([]byte, error) {
+	if IsRunID(id) {
+		return r.runner.GetSummary(context.Background(), id)
+	}
+	return r.ApiClient.GetPlanOutput(id)
+}
+
+// GetCostEstimate has nothing for a runner run.
+func (r *Router) GetCostEstimate(ctx context.Context, id string) (*tfe.CostEstimate, error) {
+	if IsRunID(id) {
+		return nil, nil
+	}
+	return r.ApiClient.GetCostEstimate(ctx, id)
+}
+
+func (r *Router) IsRunnerWorkspace(org, name string) bool {
+	return r.settings.IsRunnerWorkspace(org, name)
+}
+
+func (r *Router) DetectBackend(ctx context.Context, project, dir, sha string) (Detection, error) {
+	return r.runner.DetectBackend(ctx, project, dir, sha)
+}
+
+func (r *Router) CanApply() error {
+	return r.runner.CanApply()
+}
+
+func (r *Router) StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.Run, error) {
+	return r.runner.StartPipeline(ctx, req)
+}
+
+func (r *Router) Locks() LockStore {
+	return r.locks
+}

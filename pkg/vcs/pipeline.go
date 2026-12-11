@@ -13,9 +13,14 @@ const (
 	// implicitly by the commit status API. TFBuddy produces these whenever it
 	// posts a status without a pipeline ID to attach it to.
 	PipelineSourceExternal = "external"
+	// PipelineSourceAPI is the source of pipelines created through the API,
+	// as runner mode creates them.
+	PipelineSourceAPI = "api"
 	// CommitStatusPrefix prefixes every commit status TFBuddy publishes, which is
 	// how TFBuddy's own statuses are told apart from a project's CI jobs.
 	CommitStatusPrefix = "TFC/"
+	// RunnerCommitStatusPrefix prefixes runner mode's commit statuses.
+	RunnerCommitStatusPrefix = "TFR/"
 )
 
 // SelectPipelineForCommit returns the pipeline that represents CI for a commit:
@@ -49,4 +54,9 @@ func DescribePipeline(p ProjectPipeline) string {
 // TFBuddy rather than by the project's CI.
 func IsTFBuddyCommitStatus(s CommitJobStatus) bool {
 	return strings.HasPrefix(s.GetName(), CommitStatusPrefix)
+}
+
+// IsRunnerCommitStatus reports whether TFBuddy posted s for a runner run.
+func IsRunnerCommitStatus(s CommitJobStatus) bool {
+	return strings.HasPrefix(s.GetName(), RunnerCommitStatusPrefix)
 }

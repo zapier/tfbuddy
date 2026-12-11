@@ -1,0 +1,315 @@
+package tfc_trigger
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/rs/zerolog/log"
+	"go.opentelemetry.io/otel"
+
+	"github.com/zapier/tfbuddy/pkg/runner"
+	"github.com/zapier/tfbuddy/pkg/runstream"
+	"github.com/zapier/tfbuddy/pkg/utils"
+	"github.com/zapier/tfbuddy/pkg/vcs"
+)
+
+// runnerBackend reports whether the server wired runner mode in; it never does
+// for GitHub.
+func (t *TFCTrigger) runnerBackend() (runner.Backend, bool) {
+	if t.GetVcsProvider() != "gitlab" {
+		return nil, false
+	}
+	b, ok := t.tfc.(runner.Backend)
+	return b, ok
+}
+
+// A listed root whose backend can't be read is not run at all: Terraform Cloud
+// would use the old state.
+func (t *TFCTrigger) runnerModeFor(ctx context.Context, b runner.Backend, ws *TFCWorkspace) (bool, error) {
+	if !b.IsRunnerWorkspace(ws.Organization, ws.Name) {
+		return false, nil
+	}
+	d, err := b.DetectBackend(ctx, t.GetProjectNameWithNamespace(), ws.Dir, t.GetCommitSHA())
+	if err != nil {
+		return false, fmt.Errorf("could not tell whether workspace %s runs in runner mode: %w", ws.Name, err)
+	}
+	log.Info().Str("ws", ws.Name).Str("dir", ws.Dir).Str("sha", t.GetCommitSHA()).
+		Str("backend", d.String()).Bool("runner", d.Runner()).Msg("detected the root's backend")
+	return d.Runner(), nil
+}
+
+// runnerRoots reports which workspaces run in runner mode, so their failure
+// statuses are TFR/ ones that a later runner run replaces. A root whose
+// backend can't be read counts as one.
+func (t *TFCTrigger) runnerRoots(ctx context.Context, workspaces []*TFCWorkspace) map[string]bool {
+	b, ok := t.runnerBackend()
+	if !ok {
+		return nil
+	}
+	roots := map[string]bool{}
+	for _, ws := range workspaces {
+		runnerMode, err := t.runnerModeFor(ctx, b, ws)
+		roots[ws.Name] = err != nil || runnerMode
+	}
+	return roots
+}
+
+// noteRunnerDetectionFailure posts the detection error on an automatic event,
+// once per workspace and commit; a tfc comment already gets it as a note.
+func (t *TFCTrigger) noteRunnerDetectionFailure(ctx context.Context, ws *TFCWorkspace, detectErr error) {
+	if t.GetTriggerSource() != MergeRequestEventTrigger {
+		return
+	}
+	notice := runstream.MergeRequestNotice{
+		VcsProvider:  t.GetVcsProvider(),
+		Project:      t.GetProjectNameWithNamespace(),
+		MergeRequest: t.GetMergeRequestIID(),
+		Kind:         fmt.Sprintf("runner-detection:%s/%s@%s", ws.Organization, ws.Name, t.GetCommitSHA()),
+	}
+	logger := log.With().Str("ws", ws.Name).Int("mergeRequestID", notice.MergeRequest).Logger()
+	lease, claimed, err := t.runstream.ClaimMergeRequestNotice(notice)
+	if err != nil || !claimed {
+		if err != nil {
+			logger.Warn().Err(err).Msg("could not check whether the detection error was posted; not posting it for an automatic event")
+		}
+		return
+	}
+	body := fmt.Sprintf(":no_entry: %s could not be run because: %v", ws.Name, detectErr)
+	if err := t.gl.CreateMergeRequestComment(ctx, notice.MergeRequest, notice.Project, body); err != nil {
+		logger.Error().Err(err).Msg("could not post the detection error")
+		if err := t.runstream.ReleaseMergeRequestNotice(lease); err != nil {
+			logger.Error().Err(err).Msg("could not release the detection error claim")
+		}
+		return
+	}
+	if err := t.runstream.ConfirmMergeRequestNotice(notice); err != nil {
+		logger.Warn().Err(err).Msg("could not record that the detection error was posted")
+	}
+}
+
+// runnerDispatchError marks an error that already has a TFR/ status, so no
+// TFC/ status is added.
+type runnerDispatchError struct {
+	err error
+}
+
+func (e *runnerDispatchError) Error() string { return e.err.Error() }
+func (e *runnerDispatchError) Unwrap() error { return e.err }
+
+func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.Backend, cfgWS *TFCWorkspace, mr vcs.DetailedMR) error {
+	ctx, span := otel.Tracer("TFC").Start(ctx, "triggerRunnerRunForWorkspace")
+	defer span.End()
+
+	switch t.GetAction() {
+	case LockAction:
+		return fmt.Errorf("`tfc lock` is not supported for runner workspace %s: runner mode has no workspace lock outside an apply. %w", cfgWS.Name, utils.ErrPermanent)
+	case UnlockAction:
+		return t.unlockRunnerWorkspace(ctx, b.Locks(), cfgWS, mr)
+	case PlanAction, ApplyAction:
+	default:
+		return fmt.Errorf("run action was not apply or plan. %w", utils.ErrPermanent)
+	}
+	// The CI job would silently ignore these.
+	if t.cfg.Target != "" || t.cfg.TFVersion != "" {
+		err := fmt.Errorf("`-t` and `-v` are not supported for runner workspace %s. %w", cfgWS.Name, utils.ErrPermanent)
+		t.postRunnerWorkspaceStatus(ctx, cfgWS, vcs.CommitStateFailed, err.Error())
+		return &runnerDispatchError{err: err}
+	}
+
+	fail := func(err error) error {
+		t.postRunnerWorkspaceStatus(ctx, cfgWS, vcs.CommitStateFailed, err.Error())
+		return &runnerDispatchError{err: err}
+	}
+
+	if t.GetAction() == ApplyAction {
+		// Never fall back to TFBuddy's own token for an apply.
+		if err := b.CanApply(); err != nil {
+			return fail(fmt.Errorf("refusing to Apply changes to runner workspace %s: %v. Ask the team that runs TFBuddy. %w", cfgWS.Name, err, utils.ErrPermanent))
+		}
+		if err := t.acquireRunnerLock(ctx, b.Locks(), cfgWS); err != nil {
+			return fail(err)
+		}
+	}
+
+	disc, err := t.gl.CreateMergeRequestDiscussion(ctx, mr.GetInternalID(),
+		t.GetProjectNameWithNamespace(),
+		fmt.Sprintf("Starting runner %v (GitLab CI) for Workspace: `%s/%s`.\n", t.GetAction(), cfgWS.Organization, cfgWS.Name)+
+			utils.FormatTFBuddyMarker(cfgWS.Name, t.GetAction().String()),
+	)
+	if err != nil {
+		return fail(fmt.Errorf("could not create MR discussion thread for runner status updates. %w", err))
+	}
+	discussionID := disc.GetDiscussionID()
+	var rootNoteID int64
+	if len(disc.GetMRNotes()) > 0 {
+		rootNoteID = disc.GetMRNotes()[0].GetNoteID()
+	}
+
+	run, err := b.StartPipeline(ctx, runner.PipelineRequest{
+		Project:         t.GetProjectNameWithNamespace(),
+		Ref:             mr.GetSourceBranch(),
+		Action:          t.GetAction().String(),
+		Dir:             cfgWS.Dir,
+		Organization:    cfgWS.Organization,
+		Workspace:       cfgWS.Name,
+		MergeRequestIID: t.GetMergeRequestIID(),
+		SHA:             t.GetCommitSHA(),
+	})
+	if err != nil {
+		err = fmt.Errorf("could not create the runner pipeline. %w", err)
+		if _, rerr := t.gl.AddMergeRequestDiscussionReply(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace(), discussionID,
+			fmt.Sprintf(":no_entry: %v", err)); rerr != nil {
+			log.Error().Err(rerr).Str("ws", cfgWS.Name).Msg("could not post the pipeline error to the MR thread")
+		}
+		return fail(err)
+	}
+	log.Info().Str("RunID", run.ID).Str("Org", cfgWS.Organization).Str("WS", cfgWS.Name).
+		Str("action", t.GetAction().String()).Msg("created runner pipeline")
+
+	if err := t.publishRunToStream(ctx, run, cfgWS, discussionID, rootNoteID); err != nil {
+		return fail(err)
+	}
+	return nil
+}
+
+func (t *TFCTrigger) postRunnerWorkspaceStatus(ctx context.Context, ws *TFCWorkspace, state vcs.CommitState, description string) {
+	t.postRunnerStatusForAction(ctx, ws, t.GetAction(), state, description)
+}
+
+func (t *TFCTrigger) postRunnerStatusForAction(ctx context.Context, ws *TFCWorkspace, action TriggerAction, state vcs.CommitState, description string) {
+	if action != PlanAction && action != ApplyAction {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, statusWriteBudget)
+	defer cancel()
+	if err := t.gl.SetWorkspaceStatus(ctx, vcs.WorkspaceStatus{
+		Project:         t.GetProjectNameWithNamespace(),
+		CommitSHA:       t.GetCommitSHA(),
+		MergeRequestIID: t.GetMergeRequestIID(),
+		Workspace:       ws.Name,
+		Action:          action.String(),
+		State:           state,
+		Description:     description,
+		StatusPrefix:    runner.StatusPrefix,
+	}); err != nil {
+		log.Error().Err(err).Str("ws", ws.Name).Str("state", string(state)).
+			Msg("could not set runner workspace commit status")
+	}
+}
+
+// A lock held by a merged or closed MR is stale. Anything unreadable refuses
+// the apply.
+func (t *TFCTrigger) acquireRunnerLock(ctx context.Context, locks runner.LockStore, ws *TFCWorkspace) error {
+	me := runner.MRHolder(t.GetProjectNameWithNamespace(), t.GetMergeRequestIID())
+	for attempt := 0; attempt < 3; attempt++ {
+		held, revision, err := locks.Get(ws.Organization, ws.Name)
+		if err != nil {
+			return fmt.Errorf("could not read the runner lock, so not applying. %v. %w", err, utils.ErrPermanent)
+		}
+		if held == nil {
+			created, err := locks.Create(ws.Organization, ws.Name, runner.Lock{
+				Holder:          me,
+				Project:         t.GetProjectNameWithNamespace(),
+				MergeRequestIID: t.GetMergeRequestIID(),
+				CommitSHA:       t.GetCommitSHA(),
+				AcquiredAt:      time.Now().UTC(),
+			})
+			if err != nil {
+				return fmt.Errorf("could not take the runner lock, so not applying. %v. %w", err, utils.ErrPermanent)
+			}
+			if created {
+				return nil
+			}
+			continue // someone took it in between; read it again
+		}
+		if held.Holder == me {
+			return nil
+		}
+		if !held.IsMergeRequest() {
+			return fmt.Errorf("refusing to Apply changes: workspace %s is locked by %s. %w", ws.Name, held.Holder, utils.ErrPermanent)
+		}
+		other, err := t.gl.GetMergeRequest(ctx, held.MergeRequestIID, held.Project)
+		if err != nil {
+			return fmt.Errorf("workspace is locked by another MR! %s!%d. %w", held.Project, held.MergeRequestIID, utils.ErrPermanent)
+		}
+		if state := other.GetState(); state != "merged" && state != "closed" {
+			return fmt.Errorf("workspace is locked by another MR! %s. %w", other.GetWebURL(), utils.ErrPermanent)
+		}
+		log.Warn().Str("workspace", ws.Name).Str("holder", held.Holder).Msg("releasing stale runner lock of a merged/closed MR")
+		if err := locks.Delete(ws.Organization, ws.Name, revision); err != nil {
+			log.Warn().Err(err).Str("workspace", ws.Name).Msg("could not release stale runner lock; reading it again")
+		}
+	}
+	return fmt.Errorf("could not take the runner lock on %s: it kept changing. Retry the apply. %w", ws.Name, utils.ErrPermanent)
+}
+
+func (t *TFCTrigger) releaseRunnerLock(locks runner.LockStore, ws *TFCWorkspace, mrIID int) (bool, error) {
+	held, revision, err := locks.Get(ws.Organization, ws.Name)
+	if err != nil {
+		return false, err
+	}
+	if held == nil || held.Holder != runner.MRHolder(t.GetProjectNameWithNamespace(), mrIID) {
+		return false, nil
+	}
+	if err := locks.Delete(ws.Organization, ws.Name, revision); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Like the Terraform Cloud unlock, this releases the lock whoever holds it.
+func (t *TFCTrigger) unlockRunnerWorkspace(ctx context.Context, locks runner.LockStore, ws *TFCWorkspace, mr vcs.DetailedMR) error {
+	held, revision, err := locks.Get(ws.Organization, ws.Name)
+	if err != nil {
+		return fmt.Errorf("could not read the runner lock. %w", err)
+	}
+	msg := fmt.Sprintf("Runner workspace `%s/%s` was not locked.", ws.Organization, ws.Name)
+	if held != nil {
+		if err := locks.Delete(ws.Organization, ws.Name, revision); err != nil {
+			return fmt.Errorf("could not release the runner lock. %w", err)
+		}
+		msg = fmt.Sprintf("Successfully unlocked runner workspace `%s/%s` (it was locked by %s).", ws.Organization, ws.Name, held.Holder)
+	}
+	if _, err := t.gl.CreateMergeRequestDiscussion(ctx, mr.GetInternalID(), t.GetProjectNameWithNamespace(), msg); err != nil {
+		return fmt.Errorf("error posting successful lock modification status. %w", err)
+	}
+	return nil
+}
+
+// done means the Terraform Cloud cleanup is skipped.
+func (t *TFCTrigger) cleanupRunnerWorkspace(ctx context.Context, b runner.Backend, ws *TFCWorkspace, mrIID int) (released, done bool, err error) {
+	if !b.IsRunnerWorkspace(ws.Organization, ws.Name) {
+		return false, false, nil
+	}
+	released, err = t.releaseRunnerLock(b.Locks(), ws, mrIID)
+	if err != nil {
+		// The root is on Terraform Cloud, so its Terraform Cloud lock still
+		// needs releasing.
+		if runnerMode, derr := t.runnerModeFor(ctx, b, ws); derr == nil && !runnerMode {
+			log.Warn().Err(err).Str("ws", ws.Name).Msg("could not check the runner lock; the root is not in runner mode, so cleaning up in Terraform Cloud")
+			return false, false, nil
+		}
+		return false, true, fmt.Errorf("could not release the runner lock on %s. %w", ws.Name, err)
+	}
+	if released {
+		// The MR may have moved the root back to Terraform Cloud and applied
+		// there too.
+		if runnerMode, derr := t.runnerModeFor(ctx, b, ws); derr == nil && !runnerMode {
+			return true, false, nil
+		}
+		return true, true, nil
+	}
+	runnerMode, err := t.runnerModeFor(ctx, b, ws)
+	if err != nil {
+		log.Warn().Err(err).Str("ws", ws.Name).Msg("could not detect the backend during cleanup")
+		return false, false, nil
+	}
+	return false, runnerMode, nil
+}
+
+func isRunnerDispatchError(err error) bool {
+	var rde *runnerDispatchError
+	return errors.As(err, &rde)
+}

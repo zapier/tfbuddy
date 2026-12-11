@@ -95,9 +95,13 @@ func (c *GitlabClient) SetWorkspaceStatus(ctx context.Context, ws vcs.WorkspaceS
 	}
 	description = truncateDescription(description)
 
+	name := statusName(ws.Workspace, ws.Action)
+	if ws.StatusPrefix != "" {
+		name = ptr(fmt.Sprintf("%s%v/%s", ws.StatusPrefix, ws.Action, ws.Workspace))
+	}
 	status := &gogitlab.SetCommitStatusOptions{
-		Name:        statusName(ws.Workspace, ws.Action),
-		Context:     statusName(ws.Workspace, ws.Action),
+		Name:        name,
+		Context:     name,
 		Description: &description,
 		State:       state,
 	}
