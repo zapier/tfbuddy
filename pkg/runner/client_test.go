@@ -149,7 +149,7 @@ func TestStartPipeline(t *testing.T) {
 	run, err := c.StartPipeline(context.Background(), validRequest())
 	require.NoError(t, err)
 	assert.Equal(t, runID, run.ID)
-	assert.Equal(t, tfe.RunPending, run.Status)
+	assert.Equal(t, tfe.RunPlanQueued, run.Status, "not pending: that would mark the apply failed")
 	assert.Equal(t, exampleWS, run.Workspace.Name)
 	assert.Equal(t, "zapier", run.Workspace.Organization.Name)
 	assert.True(t, run.ConfigurationVersion.Speculative)
@@ -196,6 +196,7 @@ func TestStartPipelineApplyUsesApplyIdentity(t *testing.T) {
 	run, err := newTestClientWithApply(gl, apply, ActionApply).StartPipeline(context.Background(), req)
 	require.NoError(t, err)
 	assert.Equal(t, "tfr-123-789", run.ID)
+	assert.Equal(t, tfe.RunApplyQueued, run.Status)
 	assert.Empty(t, gl.created, "TFBuddy's own token never creates an apply pipeline")
 	require.Len(t, apply.created, 1)
 	assert.Equal(t, req.Variables(), apply.created[0].vars)
@@ -232,9 +233,10 @@ func TestGetRunStatuses(t *testing.T) {
 		wantStatus tfe.RunStatus
 		wantMsg    string
 	}{
-		{name: "created, no job yet", action: ActionPlan, pipeline: pipelineWith("created", time.Minute), wantStatus: tfe.RunPending},
-		{name: "pending job", action: ActionPlan, pipeline: pipelineWith("pending", time.Minute), jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "pending"}}, wantStatus: tfe.RunPending},
-		{name: "waiting for resource group", action: ActionApply, pipeline: pipelineWith("waiting_for_resource", time.Minute), jobs: []Job{{ID: 7, Name: "tfr:apply", Status: "waiting_for_resource"}}, wantStatus: tfe.RunPending},
+		{name: "created, no job yet", action: ActionPlan, pipeline: pipelineWith("created", time.Minute), wantStatus: tfe.RunPlanQueued},
+		{name: "created apply, no job yet", action: ActionApply, pipeline: pipelineWith("created", time.Minute), wantStatus: tfe.RunApplyQueued},
+		{name: "pending job", action: ActionPlan, pipeline: pipelineWith("pending", time.Minute), jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "pending"}}, wantStatus: tfe.RunPlanQueued},
+		{name: "waiting for resource group", action: ActionApply, pipeline: pipelineWith("waiting_for_resource", time.Minute), jobs: []Job{{ID: 7, Name: "tfr:apply", Status: "waiting_for_resource"}}, wantStatus: tfe.RunApplyQueued},
 		{name: "running plan", action: ActionPlan, pipeline: pipelineWith("running", time.Minute), jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "running"}}, wantStatus: tfe.RunPlanning},
 		{name: "running apply", action: ActionApply, pipeline: pipelineWith("running", time.Minute), jobs: []Job{{ID: 7, Name: "tfr:apply", Status: "running"}}, wantStatus: tfe.RunApplying},
 		{name: "canceled before the job", action: ActionPlan, pipeline: pipelineWith("canceled", time.Minute), wantStatus: tfe.RunCanceled, wantMsg: "canceled"},

@@ -235,16 +235,12 @@ func TestRunnerRunStatusUsesTFRStatusAndPipelineURL(t *testing.T) {
 	testSuite.InitTestSuite()
 	r := &RunStatusUpdater{cfg: config.C, tfc: testSuite.MockApiClient, client: testSuite.MockGitClient, rs: testSuite.MockStreamClient}
 
-	require.NoError(t, r.updateCommitStatusForRun(context.Background(), &tfe.Run{ID: "tfr-123-456", Status: tfe.RunPending}, runnerRMD()))
-	require.Len(t, got, 2)
-	for _, s := range got {
-		assert.Equal(t, runner.StatusPrefix, s.StatusPrefix)
-		assert.Equal(t, "https://gitlab.com/example/terraform/-/pipelines/456", s.TargetURL)
-	}
+	require.NoError(t, r.updateCommitStatusForRun(context.Background(), &tfe.Run{ID: "tfr-123-456", Status: tfe.RunPlanning}, runnerRMD()))
+	require.Len(t, got, 1)
+	assert.Equal(t, runner.StatusPrefix, got[0].StatusPrefix)
+	assert.Equal(t, "https://gitlab.com/example/terraform/-/pipelines/456", got[0].TargetURL)
 	assert.Equal(t, "plan", got[0].Action)
-	assert.Equal(t, vcs.CommitStatePending, got[0].State)
-	assert.Equal(t, "apply", got[1].Action)
-	assert.Equal(t, vcs.CommitStateFailed, got[1].State)
+	assert.Equal(t, vcs.CommitStateRunning, got[0].State)
 
 	got = nil
 	tfcRMD := runnerRMD()
@@ -253,6 +249,75 @@ func TestRunnerRunStatusUsesTFRStatusAndPipelineURL(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Empty(t, got[0].StatusPrefix)
 	assert.Contains(t, got[0].TargetURL, "app.terraform.io")
+}
+
+// statusRecorder keeps the last commit status per action.
+func statusRecorder(t *testing.T) (*RunStatusUpdater, map[string]vcs.CommitState) {
+	ctrl := gomock.NewController(t)
+	testSuite := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{}, t)
+	last := map[string]vcs.CommitState{}
+	testSuite.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, s vcs.WorkspaceStatus) error {
+			last[s.StatusPrefix+s.Action] = s.State
+			return nil
+		}).AnyTimes()
+	testSuite.InitTestSuite()
+	return &RunStatusUpdater{cfg: config.C, tfc: testSuite.MockApiClient, client: testSuite.MockGitClient, rs: testSuite.MockStreamClient}, last
+}
+
+// The statuses runner.Client reports for a plan, in order.
+func runnerPlanLifecycle(hasChanges bool) []*tfe.Run {
+	return []*tfe.Run{
+		{ID: "tfr-123-456", Status: tfe.RunPlanQueued},
+		{ID: "tfr-123-456", Status: tfe.RunPlanning},
+		{ID: "tfr-123-456", Status: tfe.RunPlannedAndFinished, HasChanges: hasChanges},
+	}
+}
+
+func TestRunnerPlanWithoutChangesLeavesNoApplyStatus(t *testing.T) {
+	r, last := statusRecorder(t)
+	for _, run := range runnerPlanLifecycle(false) {
+		require.NoError(t, r.updateCommitStatusForRun(context.Background(), run, runnerRMD()))
+	}
+	assert.Equal(t, map[string]vcs.CommitState{"TFR/plan": vcs.CommitStateSuccess}, last,
+		"no TFR/apply status, as for a Terraform Cloud plan without changes")
+}
+
+func TestRunnerPlanWithChangesAwaitsApply(t *testing.T) {
+	r, last := statusRecorder(t)
+	for _, run := range runnerPlanLifecycle(true) {
+		require.NoError(t, r.updateCommitStatusForRun(context.Background(), run, runnerRMD()))
+	}
+	assert.Equal(t, map[string]vcs.CommitState{
+		"TFR/plan":  vcs.CommitStateSuccess,
+		"TFR/apply": vcs.CommitStatePending,
+	}, last)
+}
+
+func TestRunnerApplyWaitingForPipelineIsPending(t *testing.T) {
+	r, last := statusRecorder(t)
+	rmd := runnerRMD()
+	rmd.Action = runstream.ApplyAction
+	require.NoError(t, r.updateCommitStatusForRun(context.Background(), &tfe.Run{ID: "tfr-123-456", Status: tfe.RunApplyQueued}, rmd))
+	assert.Equal(t, map[string]vcs.CommitState{"TFR/apply": vcs.CommitStatePending}, last)
+}
+
+func TestTFCPendingStatusesAreUnchanged(t *testing.T) {
+	rmd := runnerRMD()
+	rmd.RunID = "run-abc"
+
+	r, last := statusRecorder(t)
+	require.NoError(t, r.updateCommitStatusForRun(context.Background(), &tfe.Run{ID: "run-abc", Status: tfe.RunPending}, rmd))
+	assert.Equal(t, map[string]vcs.CommitState{"plan": vcs.CommitStatePending, "apply": vcs.CommitStateFailed}, last)
+
+	r, last = statusRecorder(t)
+	require.NoError(t, r.updateCommitStatusForRun(context.Background(), &tfe.Run{ID: "run-abc", Status: tfe.RunPlanQueued}, rmd))
+	assert.Empty(t, last)
+
+	r, last = statusRecorder(t)
+	rmd.Action = runstream.ApplyAction
+	require.NoError(t, r.updateCommitStatusForRun(context.Background(), &tfe.Run{ID: "run-abc", Status: tfe.RunPending}, rmd))
+	assert.Equal(t, map[string]vcs.CommitState{"apply": vcs.CommitStatePending}, last)
 }
 
 func TestRunnerRunCommentUsesRunnerHeader(t *testing.T) {
@@ -270,13 +335,13 @@ func TestRunnerRunCommentUsesRunnerHeader(t *testing.T) {
 	r := &RunStatusUpdater{cfg: config.C, tfc: testSuite.MockApiClient, client: testSuite.MockGitClient, rs: testSuite.MockStreamClient}
 
 	run := &tfe.Run{
-		ID: "tfr-123-456", Status: tfe.RunPending,
+		ID: "tfr-123-456", Status: tfe.RunPlanQueued,
 		Workspace: &tfe.Workspace{Name: "services-example-staging-us-east-1", Organization: &tfe.Organization{Name: "zapier"}},
 		Plan:      &tfe.Plan{ID: "tfr-123-456", LogReadURL: "https://gitlab.com/example/terraform/-/pipelines/456"},
 	}
 	r.postRunStatusComment(context.Background(), run, runnerRMD())
 	require.Len(t, replies, 1)
-	assert.Equal(t, gogitlabFormat(comment_formatter.MR_RUNNER_COMMENT_FORMAT, "Status: `pending`<br>Waiting for the GitLab CI pipeline to start."), replies[0])
+	assert.Equal(t, gogitlabFormat(comment_formatter.MR_RUNNER_COMMENT_FORMAT, "Status: `plan_queued`<br>Waiting for the GitLab CI pipeline to start."), replies[0])
 }
 
 func gogitlabFormat(format, body string) string {

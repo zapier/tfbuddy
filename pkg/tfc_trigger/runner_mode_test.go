@@ -70,7 +70,7 @@ func (f *fakeRunner) StartPipeline(_ context.Context, req runner.PipelineRequest
 	}
 	return &tfe.Run{
 		ID:                   runnerRunID,
-		Status:               tfe.RunPending,
+		Status:               tfe.RunPlanQueued,
 		Workspace:            &tfe.Workspace{Name: req.Workspace, Organization: &tfe.Organization{Name: req.Organization}},
 		ConfigurationVersion: &tfe.ConfigurationVersion{Speculative: req.Action == runner.ActionPlan},
 	}, nil

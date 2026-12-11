@@ -111,8 +111,18 @@ func (c *Client) StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.R
 	}
 	pipelinesCreated.WithLabelValues(req.Action).Inc()
 	run := baseRun(NewRunID(p.ProjectID, p.ID), req.Organization, req.Workspace, req.Action, p.WebURL)
-	run.Status = tfe.RunPending
+	run.Status = queued(req.Action)
 	return run, nil
+}
+
+// queued is the status of a run whose job hasn't started. Not RunPending: for
+// a plan, the status updater marks the apply failed, and a plan without
+// changes never clears it.
+func queued(action string) tfe.RunStatus {
+	if action == ActionApply {
+		return tfe.RunApplyQueued
+	}
+	return tfe.RunPlanQueued
 }
 
 // Plan.ID and Apply.ID are the run ID, so GetPlanOutput also reaches this
@@ -212,7 +222,7 @@ func (c *Client) read(ctx context.Context, runID string) (*tfe.Run, []byte, erro
 		case !waitingStatuses[p.Status] && p.Status != "running":
 			return errored(run, fmt.Sprintf("The pipeline has status %q, which TFBuddy does not know.", p.Status)), nil, nil
 		}
-		run.Status = tfe.RunPending
+		run.Status = queued(action)
 	} else {
 		switch {
 		case job.Status == "success":
@@ -242,7 +252,7 @@ func (c *Client) read(ctx context.Context, runID string) (*tfe.Run, []byte, erro
 			if pipelineDone {
 				return errored(run, fmt.Sprintf("The %s job has status %q, and the pipeline finished (%s) without running it.", name, job.Status, p.Status)), nil, nil
 			}
-			run.Status = tfe.RunPending
+			run.Status = queued(action)
 		default:
 			return errored(run, fmt.Sprintf("The %s job has status %q, which TFBuddy does not know.", name, job.Status)), nil, nil
 		}

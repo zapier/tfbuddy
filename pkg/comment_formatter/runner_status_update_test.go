@@ -119,13 +119,17 @@ func TestRunnerOtherNotes(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	tfc := mocks.NewMockApiClient(ctrl)
 
-	main, top, resolve := FormatRunStatusCommentBody(context.Background(), config.Config{}, tfc, runnerRun(tfe.RunPending), runnerMeta(runstream.PlanAction, false))
-	assert.Contains(t, main, "Waiting for the GitLab CI pipeline")
-	assert.Contains(t, top, "**Status**: `pending`")
-	assert.False(t, resolve)
+	for _, s := range []tfe.RunStatus{tfe.RunPlanQueued, tfe.RunApplyQueued, tfe.RunPending} {
+		main, top, resolve := FormatRunStatusCommentBody(context.Background(), config.Config{}, tfc, runnerRun(s), runnerMeta(runstream.PlanAction, false))
+		assert.Contains(t, main, "Waiting for the GitLab CI pipeline", s)
+		assert.Contains(t, top, "**Status**: `"+string(s)+"`")
+		assert.False(t, resolve)
+	}
 
 	errored := runnerRun(tfe.RunErrored)
 	errored.Message = "The tfr:plan job succeeded but has no tfr-summary.json artifact."
+	var main, top string
+	var resolve bool
 	main, _, resolve = FormatRunStatusCommentBody(context.Background(), config.Config{}, tfc, errored, runnerMeta(runstream.PlanAction, false))
 	assert.Contains(t, main, ":no_entry: The tfr:plan job succeeded but has no tfr-summary.json artifact.")
 	assert.Contains(t, main, "[GitLab CI pipeline]("+runnerTestURL+")")

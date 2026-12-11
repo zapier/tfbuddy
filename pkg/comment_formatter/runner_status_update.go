@@ -42,7 +42,8 @@ func formatRunnerRunStatusCommentBody(tfc tfc_api.ApiClient, run *tfe.Run, rmd r
 	resolveDiscussion := false
 
 	switch run.Status {
-	case tfe.RunPending:
+	// RunPending is what rc.2 and earlier reported.
+	case tfe.RunPlanQueued, tfe.RunApplyQueued, tfe.RunPending:
 		extraInfo = "Waiting for the GitLab CI pipeline to start."
 	case tfe.RunPlanning, tfe.RunApplying:
 	case tfe.RunPlannedAndFinished:
