@@ -727,6 +727,50 @@ func TestRunnerMode_UnlockReleasesAnyHolder(t *testing.T) {
 	assert.Empty(t, rt.fake.locks.holder("zapier-test", "service-tfbuddy"))
 }
 
+func TestRunnerMode_TFCUnlockAlsoReleasesRunnerLock(t *testing.T) {
+	for name, held := range map[string]bool{"runner lock left after moving back to TFC": true, "no runner lock": false} {
+		t.Run(name, func(t *testing.T) {
+			rt := newRunnerTest(t)
+			rt.fake.detection = runner.Detection{Backend: runner.BackendCloud, File: "terraform.tf"}
+			want := "Successfully unlocked Workspace `zapier-test/service-tfbuddy`"
+			if held {
+				_, _ = rt.fake.locks.Create("zapier-test", "service-tfbuddy", runner.Lock{
+					Holder: runner.MRHolder("zapier/tfbuddy", 99), Project: "zapier/tfbuddy", MergeRequestIID: 99,
+				})
+				want += ", and released its runner lock (it was locked by mr:zapier/tfbuddy!99)"
+			}
+			rt.suite.MockApiClient.EXPECT().GetWorkspaceByName(gomock.Any(), "zapier-test", "service-tfbuddy").
+				Return(&tfe.Workspace{ID: "ws-1", Locked: true}, nil)
+			rt.suite.MockApiClient.EXPECT().LockUnlockWorkspace(gomock.Any(), "ws-1", gomock.Any(), gomock.Any(), false).Return(nil)
+			rt.suite.MockApiClient.EXPECT().RemoveTagsByQuery(gomock.Any(), "ws-1", "tfbuddylock").Return(nil)
+			author := mocks.NewMockMRAuthor(rt.ctrl)
+			author.EXPECT().GetUsername().Return("tester").AnyTimes()
+			rt.suite.MockGitMR.EXPECT().GetAuthor().Return(author).AnyTimes()
+			rt.suite.MockGitMR.EXPECT().GetWebURL().Return("https://gitlab.com/zapier/tfbuddy/-/merge_requests/101").AnyTimes()
+			rt.suite.MockGitClient.EXPECT().CreateMergeRequestDiscussion(gomock.Any(), 101, "zapier/tfbuddy", want).Return(rt.suite.MockGitDisc, nil)
+
+			result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.UnlockAction, TriggerSource: tfc_trigger.CommentTrigger}).
+				TriggerTFCEvents(context.Background())
+			require.NoError(t, err)
+			assert.Empty(t, result.Errored)
+			assert.Empty(t, rt.fake.locks.holder("zapier-test", "service-tfbuddy"), "Terraform Cloud applies by other MRs are no longer blocked")
+		})
+	}
+}
+
+func TestRunnerMode_TFCUnlockRefusedWhenTheRunnerLockCantBeRead(t *testing.T) {
+	rt := newRunnerTest(t)
+	rt.fake.detection = runner.Detection{Backend: runner.BackendCloud, File: "terraform.tf"}
+	rt.noTFC()
+	rt.fake.locks.err = errors.New("nats: timeout")
+
+	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.UnlockAction, TriggerSource: tfc_trigger.CommentTrigger}).
+		TriggerTFCEvents(context.Background())
+	require.NoError(t, err)
+	require.Len(t, result.Errored, 1)
+	assert.Contains(t, result.Errored[0].Error, "could not read the runner lock")
+}
+
 func TestRunnerMode_LockIsNotSupported(t *testing.T) {
 	rt := newRunnerTest(t)
 	rt.noTFC()

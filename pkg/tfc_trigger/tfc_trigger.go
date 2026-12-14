@@ -1085,6 +1085,7 @@ func (t *TFCTrigger) triggerRunForWorkspace(ctx context.Context, cfgWS *TFCWorks
 		return nil
 	}
 
+	runnerUnlocked := ""
 	if b, ok := t.runnerBackend(); ok {
 		runnerMode, err := t.runnerModeFor(ctx, b, cfgWS)
 		if err != nil {
@@ -1095,8 +1096,15 @@ func (t *TFCTrigger) triggerRunForWorkspace(ctx context.Context, cfgWS *TFCWorks
 		if runnerMode {
 			return t.triggerRunnerRunForWorkspace(ctx, b, cfgWS, mr)
 		}
-		if t.GetAction() == ApplyAction {
+		switch t.GetAction() {
+		case ApplyAction:
 			if err := t.checkRunnerLockForTFCApply(ctx, b, cfgWS); err != nil {
+				return err
+			}
+		case UnlockAction:
+			// A root moved back to Terraform Cloud can still hold a runner
+			// lock, which Terraform Cloud applies respect.
+			if runnerUnlocked, err = t.releaseRunnerLockForTFCUnlock(b, cfgWS); err != nil {
 				return err
 			}
 		}
@@ -1128,9 +1136,13 @@ func (t *TFCTrigger) triggerRunForWorkspace(ctx context.Context, cfgWS *TFCWorks
 				log.Warn().Err(removeErr).Str("workspace", wsName).Msg("failed to remove tfbuddylock tags during unlock")
 			}
 		}
+		msg := fmt.Sprintf("Successfully %sed Workspace `%s/%s`", t.GetAction(), org, wsName)
+		if runnerUnlocked != "" {
+			msg += fmt.Sprintf(", and released its runner lock (it was locked by %s)", runnerUnlocked)
+		}
 		_, err := t.gl.CreateMergeRequestDiscussion(ctx, mr.GetInternalID(),
 			t.GetProjectNameWithNamespace(),
-			fmt.Sprintf("Successfully %sed Workspace `%s/%s`", t.GetAction(), org, wsName),
+			msg,
 		)
 		if err != nil {
 			return fmt.Errorf("error posting successful lock modification status. %w", err)

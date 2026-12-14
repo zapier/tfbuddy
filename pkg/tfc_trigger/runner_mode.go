@@ -368,6 +368,26 @@ func (t *TFCTrigger) checkRunnerLockForTFCApply(ctx context.Context, b runner.Ba
 	return fmt.Errorf("workspace is locked in runner mode by another MR! %s. It is released when that MR merges or closes. %w", other.GetWebURL(), utils.ErrPermanent)
 }
 
+// releaseRunnerLockForTFCUnlock releases the workspace's runner lock, whoever
+// holds it, like the Terraform Cloud unlock. It returns the holder it
+// released, or "" when there was none or runner mode is off.
+func (t *TFCTrigger) releaseRunnerLockForTFCUnlock(b runner.Backend, ws *TFCWorkspace) (string, error) {
+	held, revision, err := b.Locks().Get(ws.Organization, ws.Name)
+	if errors.Is(err, runner.ErrRunnerOff) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("could not read the runner lock. %w", err)
+	}
+	if held == nil {
+		return "", nil
+	}
+	if err := b.Locks().Delete(ws.Organization, ws.Name, revision); err != nil {
+		return "", fmt.Errorf("could not release the runner lock. %w", err)
+	}
+	return held.Holder, nil
+}
+
 // done means the Terraform Cloud cleanup is skipped.
 func (t *TFCTrigger) cleanupRunnerWorkspace(ctx context.Context, b runner.Backend, ws *TFCWorkspace, mrIID int) (released, done bool, err error) {
 	if !b.IsRunnerWorkspace(ws.Organization, ws.Name) {
