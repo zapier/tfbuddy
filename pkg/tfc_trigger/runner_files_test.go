@@ -1,0 +1,191 @@
+package tfc_trigger_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+
+	"github.com/zapier/tfbuddy/pkg/runner"
+	"github.com/zapier/tfbuddy/pkg/runstream"
+	"github.com/zapier/tfbuddy/pkg/tfc_trigger"
+	"github.com/zapier/tfbuddy/pkg/vcs"
+)
+
+// refused is what the runner package returns for a refusal.
+type refused struct{ err error }
+
+func (r refused) Error() string   { return r.err.Error() }
+func (r refused) Unwrap() []error { return []error{r.err, runner.ErrRefused} }
+
+const movedSHA = "fedcba9876543210fedcba9876543210fedcba98"
+
+func runnerFilesRefusal() error {
+	return refused{&runner.RunnerFilesError{SHA: runnerSHA, Files: []string{".gitlab/tfr.yml"}, Unapproved: []string{"/.gitlab/"}}}
+}
+
+func TestRunnerMode_RunnerFilesRefusePushPlanWithOneNote(t *testing.T) {
+	rt := newRunnerTestWorkspaces(t, "service-tfbuddy", "service-other")
+	rt.noTFC()
+	rt.fake.filesErr = runnerFilesRefusal()
+	want := runstream.MergeRequestNotice{VcsProvider: "gitlab", Project: "zapier/tfbuddy", MergeRequest: 101, Kind: "runner-files@" + runnerSHA}
+	rt.suite.MockStreamClient.EXPECT().ClaimMergeRequestNotice(want).Return(runstream.MergeRequestNoticeLease{Notice: want, Revision: 1}, true, nil)
+	var note string
+	rt.suite.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, "zapier/tfbuddy", gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ int, _, body string) error {
+			note = body
+			return nil
+		})
+	rt.suite.MockStreamClient.EXPECT().ConfirmMergeRequestNotice(want).Return(nil)
+
+	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.MergeRequestEventTrigger}).
+		TriggerTFCEvents(context.Background())
+	require.NoError(t, err)
+	require.Len(t, result.Errored, 2)
+	assert.Empty(t, rt.fake.started, "no plan pipeline before the code owners approve")
+	assert.Equal(t, []string{"zapier/tfbuddy!101@" + runnerSHA}, rt.fake.filesChecks, "checked once per trigger, at the trigger's commit")
+	assert.Contains(t, note, ":no_entry: TFBuddy did not start runner pipelines for "+runnerSHA)
+	assert.Contains(t, note, ".gitlab/tfr.yml")
+	assert.Contains(t, note, "these code owner rules are not approved: /.gitlab/")
+
+	tfr, tfc := rt.runnerStatuses()
+	assert.Empty(t, tfc)
+	require.Len(t, tfr, 2)
+	for _, s := range tfr {
+		assert.Equal(t, vcs.CommitStateFailed, s.State)
+		assert.Equal(t, "plan", s.Action)
+		assert.Contains(t, s.Description, "refusing to run runner plan for workspace "+s.Workspace)
+	}
+}
+
+func TestRunnerMode_RunnerFilesRefuseApplyBeforeLock(t *testing.T) {
+	rt := newRunnerTest(t)
+	rt.noTFC()
+	rt.fake.filesErr = runnerFilesRefusal()
+
+	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.ApplyAction, TriggerSource: tfc_trigger.CommentTrigger}).
+		TriggerTFCEvents(context.Background())
+	require.NoError(t, err)
+	require.Len(t, result.Errored, 1)
+	assert.Contains(t, result.Errored[0].Error, "refusing to run runner apply for workspace service-tfbuddy: this merge request changes files that decide what runner pipelines run (.gitlab/tfr.yml)")
+	assert.Contains(t, result.Errored[0].Error, "After the code owners approve, comment `tfc plan`.")
+	assert.Empty(t, rt.fake.started)
+	assert.Empty(t, rt.fake.locks.holder("zapier-test", "service-tfbuddy"), "refused before the lock")
+
+	tfr, _ := rt.runnerStatuses()
+	require.Len(t, tfr, 1)
+	assert.Equal(t, "apply", tfr[0].Action)
+	assert.Equal(t, vcs.CommitStateFailed, tfr[0].State)
+}
+
+func TestRunnerMode_HeadMovedOnPushIsStatusOnly(t *testing.T) {
+	rt := newRunnerTest(t)
+	rt.noTFC()
+	rt.fake.filesErr = refused{&runner.HeadMovedError{Want: runnerSHA, Head: movedSHA}}
+
+	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.MergeRequestEventTrigger}).
+		TriggerTFCEvents(context.Background())
+	require.NoError(t, err)
+	require.Len(t, result.Errored, 1)
+	assert.Empty(t, rt.fake.started)
+	tfr, _ := rt.runnerStatuses()
+	require.Len(t, tfr, 1)
+	assert.Equal(t, vcs.CommitStateFailed, tfr[0].State)
+	assert.Contains(t, tfr[0].Description, "the merge request's head is fedcba98, not 01234567")
+	assert.Contains(t, result.Errored[0].Error, "The new head gets its own plan")
+}
+
+func TestRunnerMode_RunnerFilesReadFailureFailsClosed(t *testing.T) {
+	rt := newRunnerTest(t)
+	rt.noTFC()
+	rt.fake.filesErr = errors.New("could not read merge request !101: 502 Bad Gateway")
+
+	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.CommentTrigger}).
+		TriggerTFCEvents(context.Background())
+	require.NoError(t, err)
+	require.Len(t, result.Errored, 1)
+	assert.Contains(t, result.Errored[0].Error, "refusing to run runner plan for workspace service-tfbuddy: could not read merge request !101: 502 Bad Gateway. Comment `tfc plan` again.")
+	assert.Empty(t, rt.fake.started)
+}
+
+func TestRunnerMode_RunnerFilesDoNotTouchTFCWorkspaces(t *testing.T) {
+	rt := newRunnerTest(t)
+	rt.fake.detection = runner.Detection{Backend: "remote", File: "terraform.tf"}
+	rt.fake.filesErr = runnerFilesRefusal()
+	expectTFCPlan(rt)
+
+	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.CommentTrigger}).
+		TriggerTFCEvents(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, result.Errored, "a Terraform Cloud workspace runs as before")
+	assert.Empty(t, rt.fake.filesChecks, "runner files are not checked for a Terraform Cloud workspace")
+	assert.Empty(t, rt.fake.started)
+}
+
+func TestRunnerMode_RefusedPipelineExplainsWhy(t *testing.T) {
+	tests := []struct {
+		name    string
+		action  tfc_trigger.TriggerAction
+		source  tfc_trigger.TriggerSource
+		err     error
+		want    string
+		wantNot string
+	}{
+		{
+			name:   "apply not approved at its head",
+			action: tfc_trigger.ApplyAction, source: tfc_trigger.CommentTrigger,
+			err:  refused{fmt.Errorf("merge request !101 is %w at 01234567", runner.ErrNotApproved)},
+			want: ":no_entry: refusing to run runner apply for workspace service-tfbuddy: merge request !101 is not approved at 01234567. Get it approved at its head, then comment `tfc apply` again.",
+		},
+		{
+			name:   "apply after a push",
+			action: tfc_trigger.ApplyAction, source: tfc_trigger.CommentTrigger,
+			err:  refused{&runner.HeadMovedError{Want: runnerSHA, Head: movedSHA}},
+			want: ":no_entry: refusing to run runner apply for workspace service-tfbuddy: the merge request's head is fedcba98, not 01234567. TFBuddy applies only the commit `tfc apply` was run on.",
+		},
+		{
+			name:   "plan pipeline on another commit",
+			action: tfc_trigger.PlanAction, source: tfc_trigger.MergeRequestEventTrigger,
+			err:  refused{&runner.PipelineCommitError{Pipeline: 456, Want: runnerSHA, Got: movedSHA}},
+			want: ":no_entry: refusing to run runner plan for workspace service-tfbuddy: GitLab created pipeline 456 on fedcba98, not 01234567, so TFBuddy canceled it. Comment `tfc plan` again.",
+		},
+		{
+			name:   "a failure is not a refusal",
+			action: tfc_trigger.PlanAction, source: tfc_trigger.MergeRequestEventTrigger,
+			err:     errors.New("400 Reference not found"),
+			want:    ":no_entry: could not create the runner pipeline. 400 Reference not found",
+			wantNot: "refusing",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rt := newRunnerTest(t)
+			rt.noTFC()
+			rt.expectStart(tt.action.String())
+			rt.fake.startErr = tt.err
+			var reply string
+			rt.suite.MockGitClient.EXPECT().AddMergeRequestDiscussionReply(gomock.Any(), 101, "zapier/tfbuddy", "201", gomock.Any()).
+				DoAndReturn(func(_ context.Context, _ int, _, _, body string) (vcs.MRNote, error) {
+					reply = body
+					return nil, nil
+				})
+
+			result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tt.action, TriggerSource: tt.source}).
+				TriggerTFCEvents(context.Background())
+			require.NoError(t, err)
+			require.Len(t, result.Errored, 1)
+			assert.Contains(t, reply, tt.want)
+			if tt.wantNot != "" {
+				assert.NotContains(t, reply, tt.wantNot)
+			}
+			tfr, tfc := rt.runnerStatuses()
+			assert.Empty(t, tfc)
+			require.NotEmpty(t, tfr)
+			assert.Equal(t, vcs.CommitStateFailed, tfr[len(tfr)-1].State)
+		})
+	}
+}

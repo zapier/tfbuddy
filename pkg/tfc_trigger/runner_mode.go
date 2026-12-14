@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -59,6 +60,12 @@ func (t *TFCTrigger) runnerRoots(ctx context.Context, workspaces []*TFCWorkspace
 // noteRunnerDetectionFailure posts the detection error on an automatic event,
 // once per workspace and commit; a tfc comment already gets it as a note.
 func (t *TFCTrigger) noteRunnerDetectionFailure(ctx context.Context, ws *TFCWorkspace, detectErr error) {
+	t.noteOnceForAutomaticEvent(ctx, fmt.Sprintf("runner-detection:%s/%s@%s", ws.Organization, ws.Name, t.GetCommitSHA()),
+		fmt.Sprintf(":no_entry: %s could not be run because: %v", ws.Name, detectErr))
+}
+
+// noteOnceForAutomaticEvent posts body once per kind on an automatic event.
+func (t *TFCTrigger) noteOnceForAutomaticEvent(ctx context.Context, kind, body string) {
 	if t.GetTriggerSource() != MergeRequestEventTrigger {
 		return
 	}
@@ -66,27 +73,70 @@ func (t *TFCTrigger) noteRunnerDetectionFailure(ctx context.Context, ws *TFCWork
 		VcsProvider:  t.GetVcsProvider(),
 		Project:      t.GetProjectNameWithNamespace(),
 		MergeRequest: t.GetMergeRequestIID(),
-		Kind:         fmt.Sprintf("runner-detection:%s/%s@%s", ws.Organization, ws.Name, t.GetCommitSHA()),
+		Kind:         kind,
 	}
-	logger := log.With().Str("ws", ws.Name).Int("mergeRequestID", notice.MergeRequest).Logger()
+	logger := log.With().Str("kind", kind).Int("mergeRequestID", notice.MergeRequest).Logger()
 	lease, claimed, err := t.runstream.ClaimMergeRequestNotice(notice)
 	if err != nil || !claimed {
 		if err != nil {
-			logger.Warn().Err(err).Msg("could not check whether the detection error was posted; not posting it for an automatic event")
+			logger.Warn().Err(err).Msg("could not check whether the note was posted; not posting it for an automatic event")
 		}
 		return
 	}
-	body := fmt.Sprintf(":no_entry: %s could not be run because: %v", ws.Name, detectErr)
 	if err := t.gl.CreateMergeRequestComment(ctx, notice.MergeRequest, notice.Project, body); err != nil {
-		logger.Error().Err(err).Msg("could not post the detection error")
+		logger.Error().Err(err).Msg("could not post the note")
 		if err := t.runstream.ReleaseMergeRequestNotice(lease); err != nil {
-			logger.Error().Err(err).Msg("could not release the detection error claim")
+			logger.Error().Err(err).Msg("could not release the note claim")
 		}
 		return
 	}
 	if err := t.runstream.ConfirmMergeRequestNotice(notice); err != nil {
-		logger.Warn().Err(err).Msg("could not record that the detection error was posted")
+		logger.Warn().Err(err).Msg("could not record that the note was posted")
 	}
+}
+
+// runnerFilesCheck holds one trigger's CheckRunnerFiles result: every
+// workspace of a trigger runs the same commit.
+type runnerFilesCheck struct {
+	once sync.Once
+	err  error
+}
+
+func (t *TFCTrigger) checkRunnerFiles(ctx context.Context, b runner.Backend) error {
+	t.runnerFiles.once.Do(func() {
+		t.runnerFiles.err = b.CheckRunnerFiles(ctx, t.GetProjectNameWithNamespace(), t.GetMergeRequestIID(), t.GetCommitSHA())
+		if t.runnerFiles.err == nil {
+			return
+		}
+		log.Warn().Err(t.runnerFiles.err).Int("mergeRequestID", t.GetMergeRequestIID()).Str("sha", t.GetCommitSHA()).
+			Msg("runner pipelines refused for this commit")
+		// A moved head is planned on its own push.
+		var moved *runner.HeadMovedError
+		if !errors.As(t.runnerFiles.err, &moved) {
+			t.noteOnceForAutomaticEvent(ctx, fmt.Sprintf("runner-files@%s", t.GetCommitSHA()),
+				fmt.Sprintf(":no_entry: TFBuddy did not start runner pipelines for %s: %v", t.GetCommitSHA(), t.runnerFiles.err))
+		}
+	})
+	return t.runnerFiles.err
+}
+
+// runnerRefusal explains a refused runner run and what to do next.
+func (t *TFCTrigger) runnerRefusal(ws *TFCWorkspace, err error) error {
+	action := t.GetAction()
+	hint := ""
+	var moved *runner.HeadMovedError
+	var commit *runner.PipelineCommitError
+	switch {
+	case errors.As(err, &moved) && action == ApplyAction:
+		hint = " TFBuddy applies only the commit `tfc apply` was run on. Comment `tfc apply` again once the merge request is approved at its head."
+	case errors.As(err, &moved):
+		hint = " The new head gets its own plan when it is pushed, or comment `tfc plan`."
+	case errors.Is(err, runner.ErrNotApproved):
+		hint = " Get it approved at its head, then comment `tfc apply` again."
+	case errors.As(err, &commit) || !errors.Is(err, runner.ErrRefused):
+		hint = fmt.Sprintf(" Comment `tfc %v` again.", action)
+	}
+	return fmt.Errorf("refusing to run runner %v for workspace %s: %w.%s", action, ws.Name, err, hint)
 }
 
 // runnerDispatchError marks an error that already has a TFR/ status, so no
@@ -128,6 +178,13 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 		if err := b.CanApply(); err != nil {
 			return fail(fmt.Errorf("refusing to Apply changes to runner workspace %s: %v. Ask the team that runs TFBuddy. %w", cfgWS.Name, err, utils.ErrPermanent))
 		}
+	}
+	// A merge request must not change its own runner before its code owners
+	// approve.
+	if err := t.checkRunnerFiles(ctx, b); err != nil {
+		return fail(t.runnerRefusal(cfgWS, err))
+	}
+	if t.GetAction() == ApplyAction {
 		if err := t.acquireRunnerLock(ctx, b.Locks(), cfgWS); err != nil {
 			return fail(err)
 		}
@@ -158,7 +215,11 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 		SHA:             t.GetCommitSHA(),
 	})
 	if err != nil {
-		err = fmt.Errorf("could not create the runner pipeline. %w", err)
+		if errors.Is(err, runner.ErrRefused) {
+			err = t.runnerRefusal(cfgWS, err)
+		} else {
+			err = fmt.Errorf("could not create the runner pipeline. %w", err)
+		}
 		if _, rerr := t.gl.AddMergeRequestDiscussionReply(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace(), discussionID,
 			fmt.Sprintf(":no_entry: %v", err)); rerr != nil {
 			log.Error().Err(rerr).Str("ws", cfgWS.Name).Msg("could not post the pipeline error to the MR thread")

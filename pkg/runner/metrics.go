@@ -9,6 +9,10 @@ var (
 		Name: "tfbuddy_runner_pipelines_created",
 		Help: "Count of runner pipelines TFBuddy created, by action",
 	}, []string{"action"})
+	pipelinesCanceled = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "tfbuddy_runner_pipelines_canceled",
+		Help: "Count of runner pipelines TFBuddy canceled because GitLab created them on another commit, by action",
+	}, []string{"action"})
 	runsFinished = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "tfbuddy_runner_runs_finished",
 		Help: "Count of runner run events with a final status, by action and status",
@@ -16,7 +20,7 @@ var (
 )
 
 func init() {
-	prometheus.MustRegister(pipelinesCreated, runsFinished)
+	prometheus.MustRegister(pipelinesCreated, pipelinesCanceled, runsFinished)
 }
 
 // RecordRunFinished counts a runner run event with a final status.

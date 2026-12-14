@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/cenkalti/backoff/v4"
@@ -279,4 +280,152 @@ func toRunnerPipeline(p *gogitlab.Pipeline) *runner.Pipeline {
 		out.FinishedAt = *p.FinishedAt
 	}
 	return out
+}
+
+func (a *runnerAPI) CancelPipeline(ctx context.Context, projectID, pipelineID int) error {
+	ctx, span := otel.Tracer("TFC").Start(ctx, "runner.CancelPipeline")
+	defer span.End()
+
+	return backoff.Retry(func() error {
+		_, resp, err := a.client.Pipelines.CancelPipelineBuild(projectID, pipelineID, gogitlab.WithContext(ctx))
+		return permanentError(resp, err)
+	}, createBackOffWithRetries(ctx))
+}
+
+func (a *runnerAPI) GetMergeRequest(ctx context.Context, project string, iid int) (*runner.MergeRequest, error) {
+	ctx, span := otel.Tracer("TFC").Start(ctx, "runner.GetMergeRequest")
+	defer span.End()
+
+	return backoff.RetryWithData(func() (*runner.MergeRequest, error) {
+		mr, resp, err := a.client.MergeRequests.GetMergeRequest(project, iid, nil, gogitlab.WithContext(ctx))
+		if err != nil {
+			if notFound(resp, err) {
+				return nil, backoff.Permanent(runner.ErrNotFound)
+			}
+			return nil, permanentError(resp, err)
+		}
+		return &runner.MergeRequest{
+			State:           mr.State,
+			SHA:             mr.SHA,
+			ProjectID:       mr.ProjectID,
+			SourceProjectID: mr.SourceProjectID,
+			// GitLab writes "1000+" when the diff has more files than it keeps.
+			Overflow: strings.HasSuffix(mr.ChangesCount, "+"),
+		}, nil
+	}, createBackOffWithRetries(ctx))
+}
+
+func (a *runnerAPI) MergeRequestApproved(ctx context.Context, project string, iid int) (bool, error) {
+	ctx, span := otel.Tracer("TFC").Start(ctx, "runner.MergeRequestApproved")
+	defer span.End()
+
+	return backoff.RetryWithData(func() (bool, error) {
+		approvals, resp, err := a.client.MergeRequestApprovals.GetConfiguration(project, iid, gogitlab.WithContext(ctx))
+		if err != nil {
+			return false, permanentError(resp, err)
+		}
+		return approvals.Approved, nil
+	}, createBackOffWithRetries(ctx))
+}
+
+func (a *runnerAPI) ListApprovalRules(ctx context.Context, project string, iid int) ([]runner.ApprovalRule, error) {
+	ctx, span := otel.Tracer("TFC").Start(ctx, "runner.ListApprovalRules")
+	defer span.End()
+
+	return backoff.RetryWithData(func() ([]runner.ApprovalRule, error) {
+		state, resp, err := a.client.MergeRequestApprovals.GetApprovalState(project, iid, gogitlab.WithContext(ctx))
+		if err != nil {
+			return nil, permanentError(resp, err)
+		}
+		rules := make([]runner.ApprovalRule, 0, len(state.Rules))
+		for _, r := range state.Rules {
+			rules = append(rules, runner.ApprovalRule{
+				Name:              r.Name,
+				Section:           r.Section,
+				CodeOwner:         r.RuleType == "code_owner",
+				ApprovalsRequired: r.ApprovalsRequired,
+				Approved:          r.Approved,
+				ApprovedBy:        len(r.ApprovedBy),
+			})
+		}
+		return rules, nil
+	}, createBackOffWithRetries(ctx))
+}
+
+func (a *runnerAPI) ListMergeRequestFiles(ctx context.Context, project string, iid int) ([]string, error) {
+	ctx, span := otel.Tracer("TFC").Start(ctx, "runner.ListMergeRequestFiles")
+	defer span.End()
+
+	return backoff.RetryWithData(func() ([]string, error) {
+		var files []string
+		opts := &gogitlab.ListMergeRequestDiffsOptions{ListOptions: gogitlab.ListOptions{PerPage: 100, Page: 1}}
+		for {
+			diffs, resp, err := a.client.MergeRequests.ListMergeRequestDiffs(project, iid, opts, gogitlab.WithContext(ctx))
+			if err != nil {
+				return nil, permanentError(resp, err)
+			}
+			for _, d := range diffs {
+				files = append(files, d.NewPath)
+				if d.OldPath != "" && d.OldPath != d.NewPath {
+					files = append(files, d.OldPath)
+				}
+			}
+			if resp.NextPage == 0 {
+				return files, nil
+			}
+			opts.Page = resp.NextPage
+		}
+	}, createBackOffWithRetries(ctx))
+}
+
+func (a *runnerAPI) GetBranchCommit(ctx context.Context, project, branch string) (string, error) {
+	ctx, span := otel.Tracer("TFC").Start(ctx, "runner.GetBranchCommit")
+	defer span.End()
+
+	return backoff.RetryWithData(func() (string, error) {
+		b, resp, err := a.client.Branches.GetBranch(project, branch, gogitlab.WithContext(ctx))
+		if err != nil {
+			if notFound(resp, err) {
+				return "", backoff.Permanent(fmt.Errorf("branch %s: %w", branch, runner.ErrNotFound))
+			}
+			return "", permanentError(resp, err)
+		}
+		if b.Commit == nil {
+			return "", backoff.Permanent(fmt.Errorf("GitLab returned branch %s without a commit", branch))
+		}
+		return b.Commit.ID, nil
+	}, createBackOffWithRetries(ctx))
+}
+
+func (a *runnerAPI) CreateBranch(ctx context.Context, project, branch, sha string) (string, error) {
+	ctx, span := otel.Tracer("TFC").Start(ctx, "runner.CreateBranch")
+	defer span.End()
+
+	b, resp, err := a.client.Branches.CreateBranch(project, &gogitlab.CreateBranchOptions{
+		Branch: gogitlab.Ptr(branch),
+		Ref:    gogitlab.Ptr(sha),
+	}, gogitlab.WithContext(ctx), gogitlab.WithRequestRetry(noRetryAfterServerError))
+	if err != nil {
+		return "", permanentError(resp, err)
+	}
+	if b.Commit == nil {
+		return "", fmt.Errorf("GitLab returned branch %s without a commit", branch)
+	}
+	return b.Commit.ID, nil
+}
+
+func (a *runnerAPI) DeleteBranch(ctx context.Context, project, branch string) error {
+	ctx, span := otel.Tracer("TFC").Start(ctx, "runner.DeleteBranch")
+	defer span.End()
+
+	return backoff.Retry(func() error {
+		resp, err := a.client.Branches.DeleteBranch(project, branch, gogitlab.WithContext(ctx))
+		if err != nil {
+			if notFound(resp, err) {
+				return backoff.Permanent(runner.ErrNotFound)
+			}
+			return permanentError(resp, err)
+		}
+		return nil
+	}, createBackOffWithRetries(ctx))
 }

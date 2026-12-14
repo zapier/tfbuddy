@@ -13,7 +13,15 @@ type Backend interface {
 	DetectBackend(ctx context.Context, project, dir, sha string) (Detection, error)
 	StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.Run, error)
 	CanApply() error
+	// CheckRunnerFiles refuses (ErrRefused) a merge request whose changed
+	// runner files lack code owner approval at sha.
+	CheckRunnerFiles(ctx context.Context, project string, iid int, sha string) error
 	Locks() LockStore
+}
+
+// RefReleaser deletes what a finished runner run no longer needs.
+type RefReleaser interface {
+	ReleaseRef(ctx context.Context, runID string) error
 }
 
 // Router sends runner run IDs to runner mode and every other call to Terraform
@@ -28,6 +36,7 @@ type Router struct {
 var (
 	_ tfc_api.ApiClient = (*Router)(nil)
 	_ Backend           = (*Router)(nil)
+	_ RefReleaser       = (*Router)(nil)
 )
 
 // NewRouter wraps the Terraform Cloud client.
@@ -72,6 +81,17 @@ func (r *Router) CanApply() error {
 
 func (r *Router) StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.Run, error) {
 	return r.runner.StartPipeline(ctx, req)
+}
+
+func (r *Router) CheckRunnerFiles(ctx context.Context, project string, iid int, sha string) error {
+	return r.runner.CheckRunnerFiles(ctx, project, iid, sha)
+}
+
+func (r *Router) ReleaseRef(ctx context.Context, runID string) error {
+	if !IsRunID(runID) {
+		return nil
+	}
+	return r.runner.ReleaseRef(ctx, runID)
 }
 
 func (r *Router) Locks() LockStore {

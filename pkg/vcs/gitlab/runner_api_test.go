@@ -522,3 +522,175 @@ func TestRunnerAPIGetJobArtifactIsCapped(t *testing.T) {
 	_, err = api.GetJobArtifact(context.Background(), 123, 8, "tfr-summary.json", 101)
 	assert.True(t, errors.Is(err, runner.ErrNotFound), "got %v", err)
 }
+
+func jsonServer(t *testing.T, handle func(w http.ResponseWriter, r *http.Request) any) *httptest.Server {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := handle(w, r)
+		if body == nil {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		require.NoError(t, json.NewEncoder(w).Encode(body))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestRunnerAPIGetMergeRequest(t *testing.T) {
+	changes := "12"
+	srv := jsonServer(t, func(w http.ResponseWriter, r *http.Request) any {
+		require.Equal(t, "/api/v4/projects/example%2Fterraform/merge_requests/42", rawPath(r))
+		if changes == "" {
+			w.WriteHeader(http.StatusNotFound)
+			return nil
+		}
+		return map[string]any{"state": "opened", "sha": "0123456789abcdef0123456789abcdef01234567",
+			"project_id": 123, "source_project_id": 124, "changes_count": changes}
+	})
+	api := newTestClient(t, srv.URL).RunnerAPI()
+
+	mr, err := api.GetMergeRequest(context.Background(), "example/terraform", 42)
+	require.NoError(t, err)
+	assert.Equal(t, runner.MergeRequest{State: "opened", SHA: "0123456789abcdef0123456789abcdef01234567", ProjectID: 123, SourceProjectID: 124}, *mr)
+
+	changes = "1000+"
+	mr, err = api.GetMergeRequest(context.Background(), "example/terraform", 42)
+	require.NoError(t, err)
+	assert.True(t, mr.Overflow, "GitLab lists only part of an overflowing diff")
+
+	changes = ""
+	_, err = api.GetMergeRequest(context.Background(), "example/terraform", 42)
+	assert.ErrorIs(t, err, runner.ErrNotFound)
+}
+
+func TestRunnerAPIApprovals(t *testing.T) {
+	srv := jsonServer(t, func(w http.ResponseWriter, r *http.Request) any {
+		switch rawPath(r) {
+		case "/api/v4/projects/example%2Fterraform/merge_requests/42/approvals":
+			return map[string]any{"approved": true}
+		case "/api/v4/projects/example%2Fterraform/merge_requests/42/approval_state":
+			return map[string]any{"rules": []map[string]any{
+				{"name": "All Members", "rule_type": "any_approver", "approvals_required": 1, "approved": true,
+					"approved_by": []map[string]any{{"id": 1}}},
+				{"name": "/scripts/tfr/", "rule_type": "code_owner", "section": "codeowners", "approvals_required": 1, "approved": true,
+					"approved_by": []map[string]any{{"id": 1}, {"id": 2}}},
+				{"name": "/ci/", "rule_type": "code_owner", "section": "codeowners", "approvals_required": 1, "approved": false},
+			}}
+		}
+		t.Errorf("unexpected request %s", rawPath(r))
+		return nil
+	})
+	api := newTestClient(t, srv.URL).RunnerAPI()
+
+	approved, err := api.MergeRequestApproved(context.Background(), "example/terraform", 42)
+	require.NoError(t, err)
+	assert.True(t, approved)
+
+	rules, err := api.ListApprovalRules(context.Background(), "example/terraform", 42)
+	require.NoError(t, err)
+	assert.Equal(t, []runner.ApprovalRule{
+		{Name: "All Members", ApprovalsRequired: 1, Approved: true, ApprovedBy: 1},
+		{Name: "/scripts/tfr/", Section: "codeowners", CodeOwner: true, ApprovalsRequired: 1, Approved: true, ApprovedBy: 2},
+		{Name: "/ci/", Section: "codeowners", CodeOwner: true, ApprovalsRequired: 1},
+	}, rules)
+}
+
+func TestRunnerAPIListMergeRequestFiles(t *testing.T) {
+	srv := jsonServer(t, func(w http.ResponseWriter, r *http.Request) any {
+		require.Equal(t, "/api/v4/projects/example%2Fterraform/merge_requests/42/diffs", rawPath(r))
+		if r.URL.Query().Get("page") == "1" {
+			w.Header().Set("X-Next-Page", "2")
+			return []map[string]any{
+				{"old_path": "services/a/main.tf", "new_path": "services/a/main.tf"},
+				{"old_path": "scripts/tfr/old.py", "new_path": "scripts/other.py", "renamed_file": true},
+			}
+		}
+		return []map[string]any{{"old_path": "ci/tfr-env.sh", "new_path": "ci/tfr-env.sh", "deleted_file": true}}
+	})
+	files, err := newTestClient(t, srv.URL).RunnerAPI().ListMergeRequestFiles(context.Background(), "example/terraform", 42)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"services/a/main.tf", "scripts/other.py", "scripts/tfr/old.py", "ci/tfr-env.sh"}, files,
+		"a rename counts for the path it leaves too")
+}
+
+func TestRunnerAPIBranches(t *testing.T) {
+	const branch = "tfr/apply/42-0123456789ab-a1b2c3d4"
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	var created struct {
+		Branch string `json:"branch"`
+		Ref    string `json:"ref"`
+	}
+	var deletes atomic.Int32
+	srv := jsonServer(t, func(w http.ResponseWriter, r *http.Request) any {
+		switch {
+		case r.Method == http.MethodPost && rawPath(r) == "/api/v4/projects/example%2Fterraform/repository/branches":
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&created))
+			return map[string]any{"name": created.Branch, "commit": map[string]any{"id": created.Ref}}
+		case r.Method == http.MethodGet && rawPath(r) == "/api/v4/projects/example%2Fterraform/repository/branches/runner-migration":
+			return map[string]any{"name": "runner-migration", "commit": map[string]any{"id": sha}}
+		case r.Method == http.MethodDelete && rawPath(r) == "/api/v4/projects/123/repository/branches/tfr%2Fapply%2F42-0123456789ab-a1b2c3d4":
+			if deletes.Add(1) > 1 {
+				w.WriteHeader(http.StatusNotFound)
+				return nil
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return nil
+		case r.Method == http.MethodPost && rawPath(r) == "/api/v4/projects/123/pipelines/456/cancel":
+			return map[string]any{"id": 456, "status": "canceled"}
+		}
+		t.Errorf("unexpected request %s %s", r.Method, rawPath(r))
+		return nil
+	})
+	api := newTestClient(t, srv.URL).RunnerAPI()
+	ctx := context.Background()
+
+	at, err := api.CreateBranch(ctx, "example/terraform", branch, sha)
+	require.NoError(t, err)
+	assert.Equal(t, sha, at)
+	assert.Equal(t, branch, created.Branch)
+	assert.Equal(t, sha, created.Ref, "the branch is created at the commit, not at a branch name")
+
+	tip, err := api.GetBranchCommit(ctx, "example/terraform", "runner-migration")
+	require.NoError(t, err)
+	assert.Equal(t, sha, tip)
+
+	require.NoError(t, api.DeleteBranch(ctx, "123", branch))
+	assert.ErrorIs(t, api.DeleteBranch(ctx, "123", branch), runner.ErrNotFound)
+
+	require.NoError(t, api.CancelPipeline(ctx, 123, 456))
+}
+
+func TestRunnerAPICreateBranchIsNotRetried(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	_, err := newTestClient(t, srv.URL).RunnerAPI().CreateBranch(context.Background(), "example/terraform", "tfr/apply/x", "0123456789abcdef0123456789abcdef01234567")
+	require.Error(t, err)
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+type fakeReleaser struct {
+	runner.Router
+	released []string
+}
+
+func (f *fakeReleaser) ReleaseRef(_ context.Context, runID string) error {
+	f.released = append(f.released, runID)
+	return errors.New("still running")
+}
+
+func TestRunStatusUpdaterReleasesApplyBranch(t *testing.T) {
+	rel := &fakeReleaser{}
+	p := &RunStatusUpdater{tfc: rel}
+	p.releaseRunnerRef(context.Background(), "tfr-123-456", &runstream.TFRunMetadata{Action: "plan"})
+	assert.Empty(t, rel.released, "a plan runs on the merge request's own branch")
+	p.releaseRunnerRef(context.Background(), "tfr-123-789", &runstream.TFRunMetadata{Action: "apply"})
+	assert.Equal(t, []string{"tfr-123-789"}, rel.released, "an error is only logged")
+
+	p = &RunStatusUpdater{tfc: mocks.NewMockApiClient(gomock.NewController(t))}
+	p.releaseRunnerRef(context.Background(), "tfr-123-789", &runstream.TFRunMetadata{Action: "apply"})
+}

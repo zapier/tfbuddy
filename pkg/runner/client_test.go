@@ -30,6 +30,30 @@ type fakeGitLab struct {
 	jobsErr   error
 	artifacts map[int][]byte
 	artErr    error
+
+	// calls records the merge request, branch and pipeline calls in order.
+	calls []string
+	// mrs are returned in turn; the last one repeats. Empty means an open
+	// merge request at testSHA.
+	mrs             []MergeRequest
+	mrReads         int
+	mrErr           error
+	notApproved     bool
+	approvedErr     error
+	rules           []ApprovalRule
+	rulesErr        error
+	mrFiles         []string
+	mrFilesErr      error
+	branchTip       string // "" means testSHA
+	branchErr       error
+	branchAt        string // overrides the commit CreateBranch reports
+	createBranchErr error
+	branches        []string
+	deleted         []string
+	deleteErr       error
+	canceled        []int
+	cancelErr       error
+	pipelineSHA     string // overrides the commit CreatePipeline reports
 }
 
 type createdPipeline struct {
@@ -39,12 +63,84 @@ type createdPipeline struct {
 
 type fakeApplyAPI struct {
 	created []createdPipeline
+	sha     string // "" means testSHA
+	gl      *fakeGitLab
 }
 
 func (f *fakeApplyAPI) CreatePipeline(_ context.Context, project, ref string, vars []Variable) (*Pipeline, error) {
 	f.created = append(f.created, createdPipeline{project: project, ref: ref, vars: vars})
-	return &Pipeline{ID: 789, ProjectID: 123, Status: "created", Ref: ref, SHA: testSHA,
+	if f.gl != nil {
+		f.gl.calls = append(f.gl.calls, "apply.CreatePipeline "+ref)
+	}
+	sha := testSHA
+	if f.sha != "" {
+		sha = f.sha
+	}
+	return &Pipeline{ID: 789, ProjectID: 123, Status: "created", Ref: ref, SHA: sha,
 		WebURL: "https://gitlab.com/example/terraform/-/pipelines/789"}, nil
+}
+
+func (f *fakeGitLab) CancelPipeline(_ context.Context, _, pipelineID int) error {
+	f.calls = append(f.calls, fmt.Sprintf("CancelPipeline %d", pipelineID))
+	f.canceled = append(f.canceled, pipelineID)
+	return f.cancelErr
+}
+
+func (f *fakeGitLab) GetMergeRequest(context.Context, string, int) (*MergeRequest, error) {
+	f.calls = append(f.calls, "GetMergeRequest")
+	if f.mrErr != nil {
+		return nil, f.mrErr
+	}
+	mr := MergeRequest{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123}
+	if len(f.mrs) > 0 {
+		mr = f.mrs[min(f.mrReads, len(f.mrs)-1)]
+	}
+	f.mrReads++
+	return &mr, nil
+}
+
+func (f *fakeGitLab) MergeRequestApproved(context.Context, string, int) (bool, error) {
+	f.calls = append(f.calls, "MergeRequestApproved")
+	return !f.notApproved, f.approvedErr
+}
+
+func (f *fakeGitLab) ListApprovalRules(context.Context, string, int) ([]ApprovalRule, error) {
+	f.calls = append(f.calls, "ListApprovalRules")
+	return f.rules, f.rulesErr
+}
+
+func (f *fakeGitLab) ListMergeRequestFiles(context.Context, string, int) ([]string, error) {
+	f.calls = append(f.calls, "ListMergeRequestFiles")
+	return f.mrFiles, f.mrFilesErr
+}
+
+func (f *fakeGitLab) GetBranchCommit(_ context.Context, _, branch string) (string, error) {
+	f.calls = append(f.calls, "GetBranchCommit "+branch)
+	if f.branchErr != nil {
+		return "", f.branchErr
+	}
+	if f.branchTip != "" {
+		return f.branchTip, nil
+	}
+	return testSHA, nil
+}
+
+func (f *fakeGitLab) CreateBranch(_ context.Context, _, branch, sha string) (string, error) {
+	f.calls = append(f.calls, "CreateBranch "+branch)
+	f.branches = append(f.branches, branch+"@"+sha)
+	if f.createBranchErr != nil {
+		return "", f.createBranchErr
+	}
+	if f.branchAt != "" {
+		return f.branchAt, nil
+	}
+	return sha, nil
+}
+
+func (f *fakeGitLab) DeleteBranch(_ context.Context, project, branch string) error {
+	f.calls = append(f.calls, "DeleteBranch "+branch)
+	f.deleted = append(f.deleted, project+" "+branch)
+	return f.deleteErr
 }
 
 func (f *fakeGitLab) ListDirectoryFiles(_ context.Context, _, dir, _ string) ([]string, error) {
@@ -72,11 +168,16 @@ func (f *fakeGitLab) GetFile(_ context.Context, _, file, _ string, _ int64) ([]b
 }
 
 func (f *fakeGitLab) CreatePipeline(_ context.Context, project, ref string, vars []Variable) (*Pipeline, error) {
+	f.calls = append(f.calls, "CreatePipeline "+ref)
 	f.created = append(f.created, createdPipeline{project: project, ref: ref, vars: vars})
 	if f.createErr != nil {
 		return nil, f.createErr
 	}
-	return &Pipeline{ID: 456, ProjectID: 123, Status: "created", Ref: ref, SHA: testSHA,
+	sha := testSHA
+	if f.pipelineSHA != "" {
+		sha = f.pipelineSHA
+	}
+	return &Pipeline{ID: 456, ProjectID: 123, Status: "created", Ref: ref, SHA: sha,
 		WebURL: "https://gitlab.com/example/terraform/-/pipelines/456"}, nil
 }
 
@@ -133,8 +234,9 @@ func newTestClientWithApply(gl *fakeGitLab, apply PipelineCreator, action string
 		Action:       action,
 		CommitSHA:    testSHA,
 	}}
-	c := NewClient(gl, apply, meta, Settings{Enabled: true, PipelineTimeout: 30 * time.Minute})
+	c := NewClient(gl, apply, meta, Settings{Enabled: true, PipelineTimeout: 30 * time.Minute, GuardedPaths: DefaultGuardedPaths})
 	c.now = func() time.Time { return now }
+	c.nonce = func() string { return "a1b2c3d4" }
 	return c
 }
 
@@ -200,6 +302,7 @@ func TestStartPipelineApplyUsesApplyIdentity(t *testing.T) {
 	assert.Empty(t, gl.created, "TFBuddy's own token never creates an apply pipeline")
 	require.Len(t, apply.created, 1)
 	assert.Equal(t, req.Variables(), apply.created[0].vars)
+	assert.Equal(t, "tfr/apply/42-0123456789ab-a1b2c3d4", apply.created[0].ref, "an apply runs on a branch pinned to the commit")
 }
 
 func TestStartPipelineApplyWithoutApplyIdentityIsRefused(t *testing.T) {

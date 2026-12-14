@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-tfe"
-	"github.com/rs/zerolog/log"
 	"github.com/zapier/tfbuddy/pkg/runstream"
 )
 
@@ -33,6 +32,7 @@ type Client struct {
 	meta     MetadataReader
 	settings Settings
 	now      func() time.Time
+	nonce    func() string
 }
 
 // ErrNoApplyIdentity means there is no separate apply identity, so applies
@@ -42,7 +42,7 @@ var ErrNoApplyIdentity = errors.New("runner mode has no separate apply identity 
 // NewClient returns a Client. apply creates apply pipelines only; nil
 // refuses applies.
 func NewClient(api GitLabAPI, apply PipelineCreator, meta MetadataReader, settings Settings) *Client {
-	return &Client{api: api, apply: apply, meta: meta, settings: settings, now: time.Now}
+	return &Client{api: api, apply: apply, meta: meta, settings: settings, now: time.Now, nonce: randomNonce}
 }
 
 // CanApply returns ErrNoApplyIdentity when there is no apply identity.
@@ -51,16 +51,6 @@ func (c *Client) CanApply() error {
 		return ErrNoApplyIdentity
 	}
 	return nil
-}
-
-func (c *Client) creator(action string) (PipelineCreator, error) {
-	if action != ActionApply {
-		return c.api, nil
-	}
-	if c.apply == nil {
-		return nil, ErrNoApplyIdentity
-	}
-	return c.apply, nil
 }
 
 // DetectBackend reports the backend of the root in dir at sha.
@@ -88,26 +78,21 @@ func (c *Client) DetectBackend(ctx context.Context, project, dir, sha string) (D
 }
 
 // StartPipeline creates the pipeline for req and returns it as a pending run.
+// A pipeline GitLab creates on any commit but req.SHA is canceled.
 func (c *Client) StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.Run, error) {
 	if err := req.Validate(); err != nil {
 		return nil, fmt.Errorf("refusing to create a pipeline: %w", err)
 	}
-	creator, err := c.creator(req.Action)
-	if err != nil {
-		return nil, fmt.Errorf("refusing to create a pipeline: %w", err)
+	start := c.startPlan
+	if req.Action == ActionApply {
+		start = c.startApply
 	}
-	p, err := creator.CreatePipeline(ctx, req.Project, req.Ref, req.Variables())
+	p, err := start(ctx, req)
 	if err != nil {
+		if errors.Is(err, ErrNoApplyIdentity) {
+			return nil, fmt.Errorf("refusing to create a pipeline: %w", err)
+		}
 		return nil, err
-	}
-	if p.ID <= 0 || p.ProjectID <= 0 {
-		return nil, fmt.Errorf("GitLab returned a pipeline without an ID")
-	}
-	if p.SHA != "" && p.SHA != req.SHA {
-		// The branch moved after the event; the job only runs TFR_SHA.
-		log.Warn().Str("project", req.Project).Int("pipeline", p.ID).
-			Str("pipelineSHA", p.SHA).Str("sha", req.SHA).
-			Msg("runner pipeline was created on a newer commit than the one it runs")
 	}
 	pipelinesCreated.WithLabelValues(req.Action).Inc()
 	run := baseRun(NewRunID(p.ProjectID, p.ID), req.Organization, req.Workspace, req.Action, p.WebURL)

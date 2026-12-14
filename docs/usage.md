@@ -82,6 +82,7 @@ The full list of supported environment variables and flags is described below:
 |`TFBUDDY_RUNNER_WORKSPACES`|`--runner-workspaces`|Comma-separated workspaces runner mode may take over; empty or `*` means every workspace. Entries without an organization use the default Terraform Cloud organization.||
 |`TFBUDDY_RUNNER_PIPELINE_TIMEOUT`|`--runner-pipeline-timeout`|How long a runner pipeline may take before TFBuddy reports the run as errored. TFBuddy does not cancel it.|`1h0m0s`|
 |`TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN`|`--runner-apply-gitlab-token`|GitLab token of a separate identity that runner mode uses only to create apply pipelines. When it is empty or belongs to TFBuddy's own user, every runner apply is refused.||
+|`TFBUDDY_RUNNER_GUARDED_PATHS`|`--runner-guarded-paths`|Comma-separated paths whose change keeps runner mode from planning or applying a merge request until the GitLab code owner rules covering them are approved at its head. `dir/**` is everything under dir. Empty means `.gitlab-ci.yml,.gitlab/**,scripts/tfr/**,ci/**,cells/**`.||
 <!-- END GENERATED CONFIGURATION -->
 
 For sensitive environment variables use `secrets.envs` which can contain a list of key/value pairs
@@ -362,6 +363,24 @@ file it can't read doesn't keep that root from Terraform Cloud. If it can't
 tell the backend, or the pipeline doesn't produce a valid summary, it reports a
 failure and never falls back to Terraform Cloud.
 
+A runner pipeline only ever runs the commit TFBuddy was asked to run:
+
+- A plan runs on the merge request's source branch, and only while that branch
+  is still at the commit.
+- An apply runs only while the merge request is approved and its head is the
+  commit `tfc apply` was run on. TFBuddy reads both from GitLab right before it
+  creates the pipeline, on a branch it creates at that commit
+  (`tfr/apply/<mr>-<sha>-<random>`) and deletes once the apply job finishes.
+  This relies on the project resetting approvals when commits are pushed.
+- A pipeline GitLab creates on any other commit is canceled, and the run fails.
+
+When a merge request changes a file in `TFBUDDY_RUNNER_GUARDED_PATHS` (the CI
+configuration, the tfr scripts and what they read), TFBuddy runs no runner plan
+or apply for it until every GitLab code owner rule covering those files has an
+approval at the merge request's head. It reads the rules from GitLab's approval
+state, so CODEOWNERS on the target branch must name owners for every guarded
+path, or merge requests that change it are refused.
+
 #### Settings
 
 | Setting | Meaning |
@@ -370,11 +389,13 @@ failure and never falls back to Terraform Cloud.
 | `TFBUDDY_RUNNER_WORKSPACES` | Workspaces runner mode may take over (`name` or `org/name`). Empty or `*` means every workspace with `backend "s3"`. |
 | `TFBUDDY_RUNNER_PIPELINE_TIMEOUT` | When an unfinished pipeline is reported as errored. Default `60m`. TFBuddy doesn't cancel it. |
 | `TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN` | Token of a separate GitLab identity, used only to create apply pipelines. Without it, or if it belongs to TFBuddy's own user, every runner apply is refused. Set it from a secret. |
+| `TFBUDDY_RUNNER_GUARDED_PATHS` | Paths (`dir/**` or a `path.Match` pattern) whose change needs code owner approval before runner pipelines run. Default `.gitlab-ci.yml,.gitlab/**,scripts/tfr/**,ci/**,cells/**`. |
 
 #### Turning it on
 
 1. Add `tfr:plan` and `tfr:apply` jobs to the project's CI. TFBuddy creates the
-   pipeline on the merge request's source branch with `TFR_ACTION` (`plan` or
+   pipeline (a plan on the source branch, an apply on its `tfr/apply/` branch)
+   with `TFR_ACTION` (`plan` or
    `apply`), `TFR_DIR`, `TFR_WORKSPACE`, `TFR_MR_IID` and `TFR_SHA`. These
    pipelines must run only the `tfr` jobs. The jobs must run only `TFR_SHA`,
    must not be `interruptible`, and must share one
@@ -403,7 +424,8 @@ failure and never falls back to Terraform Cloud.
    service account with the Developer role and `api` scope). Make it the only
    deployer of the protected environment `tfr:apply` uses, and bind the cloud
    apply credentials to its `user_id` claim, never to TFBuddy's own user.
-   Plans, notes and statuses keep TFBuddy's own token.
+   Plans, notes and statuses keep TFBuddy's own token, which also creates and
+   deletes the `tfr/apply/` branches and cancels pipelines on the wrong commit.
 4. Set the settings above and deploy TFBuddy.
 
 Not supported: cost estimates, policy checks, `-t`/`-v`, `tfc lock`, GitHub,

@@ -51,6 +51,29 @@ type Variable struct {
 	Value string
 }
 
+// MergeRequest is the part of a GitLab merge request runner mode checks.
+type MergeRequest struct {
+	State string
+	// SHA is the head of the merge request's latest diff.
+	SHA             string
+	ProjectID       int
+	SourceProjectID int
+	// Overflow means the diff has more files than GitLab lists.
+	Overflow bool
+}
+
+// ApprovalRule is one rule of a merge request's approval state.
+type ApprovalRule struct {
+	// Name is the CODEOWNERS pattern of a code owner rule.
+	Name              string
+	Section           string
+	CodeOwner         bool
+	ApprovalsRequired int
+	Approved          bool
+	// ApprovedBy counts the rule's eligible approvers who approved.
+	ApprovedBy int
+}
+
 // GitLabAPI is the GitLab access runner mode needs.
 type GitLabAPI interface {
 	// A missing or unreadable dir is an error, never an empty listing.
@@ -62,6 +85,24 @@ type GitLabAPI interface {
 	GetPipeline(ctx context.Context, projectID, pipelineID int) (*Pipeline, error)
 	ListPipelineJobs(ctx context.Context, projectID, pipelineID int) ([]Job, error)
 	GetJobArtifact(ctx context.Context, projectID, jobID int, file string, maxBytes int64) ([]byte, error)
+	CancelPipeline(ctx context.Context, projectID, pipelineID int) error
+
+	GetMergeRequest(ctx context.Context, project string, iid int) (*MergeRequest, error)
+	// MergeRequestApproved is GitLab's verdict on all of the merge request's
+	// approval rules.
+	MergeRequestApproved(ctx context.Context, project string, iid int) (bool, error)
+	ListApprovalRules(ctx context.Context, project string, iid int) ([]ApprovalRule, error)
+	// Old and new paths of every file in the merge request's latest diff.
+	ListMergeRequestFiles(ctx context.Context, project string, iid int) ([]string, error)
+
+	// Returns the commit the branch points at.
+	GetBranchCommit(ctx context.Context, project, branch string) (string, error)
+	// Returns the commit the new branch points at. Not retried, like
+	// CreatePipeline.
+	CreateBranch(ctx context.Context, project, branch, sha string) (string, error)
+	// Returns ErrNotFound when the branch is already gone. project is a path
+	// or a numeric ID.
+	DeleteBranch(ctx context.Context, project, branch string) error
 }
 
 // PipelineCreator creates pipelines.
@@ -73,7 +114,9 @@ type PipelineCreator interface {
 
 // PipelineRequest is one runner run TFBuddy asks for.
 type PipelineRequest struct {
-	Project         string
+	Project string
+	// Ref is the merge request's source branch. A plan runs there; an apply
+	// runs on a branch TFBuddy creates at SHA.
 	Ref             string
 	Action          string
 	Dir             string

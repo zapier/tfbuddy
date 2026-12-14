@@ -45,6 +45,7 @@ const (
 	KeyRunnerWorkspaces         = "runner-workspaces"
 	KeyRunnerPipelineTimeout    = "runner-pipeline-timeout"
 	KeyRunnerApplyGitlabToken   = "runner-apply-gitlab-token"
+	KeyRunnerGuardedPaths       = "runner-guarded-paths"
 )
 
 type Config struct {
@@ -81,6 +82,7 @@ type Config struct {
 	RunnerWorkspaces         []string      `mapstructure:"runner-workspaces"`
 	RunnerPipelineTimeout    time.Duration `mapstructure:"runner-pipeline-timeout"`
 	RunnerApplyGitlabToken   string        `mapstructure:"runner-apply-gitlab-token"`
+	RunnerGuardedPaths       []string      `mapstructure:"runner-guarded-paths"`
 }
 
 // RepoNotAllowedRepoPlaceholder is replaced with the repository's path in
@@ -142,6 +144,7 @@ var bindings = []binding{
 	{key: KeyRunnerWorkspaces, defaultValue: []string{}, description: "Comma-separated workspaces runner mode may take over; empty or `*` means every workspace. Entries without an organization use the default Terraform Cloud organization."},
 	{key: KeyRunnerPipelineTimeout, defaultValue: 60 * time.Minute, description: "How long a runner pipeline may take before TFBuddy reports the run as errored. TFBuddy does not cancel it."},
 	{key: KeyRunnerApplyGitlabToken, defaultValue: "", description: "GitLab token of a separate identity that runner mode uses only to create apply pipelines. When it is empty or belongs to TFBuddy's own user, every runner apply is refused."},
+	{key: KeyRunnerGuardedPaths, defaultValue: []string{}, description: "Comma-separated paths whose change keeps runner mode from planning or applying a merge request until the GitLab code owner rules covering them are approved at its head. `dir/**` is everything under dir. Empty means `.gitlab-ci.yml,.gitlab/**,scripts/tfr/**,ci/**,cells/**`."},
 }
 
 func init() {

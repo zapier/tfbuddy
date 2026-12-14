@@ -22,6 +22,9 @@ type Settings struct {
 	// Workspaces are lowercase org/name entries.
 	Workspaces      []string
 	PipelineTimeout time.Duration
+	// GuardedPaths are files whose change needs code owner approval before
+	// runner pipelines run (DefaultGuardedPaths when not set).
+	GuardedPaths []string
 }
 
 // NewSettings reads runner mode's settings.
@@ -49,6 +52,14 @@ func NewSettings(cfg config.Config) Settings {
 	}
 	if len(s.Workspaces) == 0 {
 		s.AllWorkspaces = true
+	}
+	for _, p := range cfg.RunnerGuardedPaths {
+		if p = strings.TrimPrefix(strings.TrimSpace(p), "/"); p != "" {
+			s.GuardedPaths = append(s.GuardedPaths, p)
+		}
+	}
+	if len(s.GuardedPaths) == 0 {
+		s.GuardedPaths = DefaultGuardedPaths
 	}
 	return s
 }

@@ -3,6 +3,7 @@ package tfc_trigger_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -35,11 +36,20 @@ type fakeRunner struct {
 	detectErr error
 	startErr  error
 	applyErr  error
+	filesErr  error
 	locks     *memLocks
 
-	mu       sync.Mutex
-	detected []string
-	started  []runner.PipelineRequest
+	mu          sync.Mutex
+	detected    []string
+	started     []runner.PipelineRequest
+	filesChecks []string
+}
+
+func (f *fakeRunner) CheckRunnerFiles(_ context.Context, project string, iid int, sha string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.filesChecks = append(f.filesChecks, fmt.Sprintf("%s!%d@%s", project, iid, sha))
+	return f.filesErr
 }
 
 func (f *fakeRunner) IsRunnerWorkspace(org, name string) bool {
@@ -146,14 +156,28 @@ type runnerTest struct {
 }
 
 func newRunnerTest(t *testing.T) *runnerTest {
-	ws := &tfc_trigger.ProjectConfig{
-		Workspaces: []*tfc_trigger.TFCWorkspace{{
-			Name:         "service-tfbuddy",
+	return newRunnerTestWorkspaces(t, "service-tfbuddy")
+}
+
+// newRunnerTestWorkspaces configures one changed workspace per name; the
+// first is in runnerDir.
+func newRunnerTestWorkspaces(t *testing.T, names ...string) *runnerTest {
+	ws := &tfc_trigger.ProjectConfig{}
+	var modified []string
+	for i, name := range names {
+		dir := runnerDir
+		if i > 0 {
+			dir = fmt.Sprintf("%s-%d", runnerDir, i)
+		}
+		modified = append(modified, dir+"/main.tf")
+		ws.Workspaces = append(ws.Workspaces, &tfc_trigger.TFCWorkspace{
+			Name:         name,
 			Organization: "zapier-test",
 			Mode:         "apply-before-merge",
-			Dir:          runnerDir,
+			Dir:          dir,
 			AutoMerge:    true,
-		}}}
+		})
+	}
 	ctrl := gomock.NewController(t)
 	suite := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: ws}, t)
 	rt := &runnerTest{
@@ -168,7 +192,7 @@ func newRunnerTest(t *testing.T) *runnerTest {
 		},
 	}
 	suite.MockGitClient.EXPECT().GetMergeRequestModifiedFiles(gomock.Any(), suite.MetaData.MRIID, suite.MetaData.ProjectNameNS).
-		Return([]string{runnerDir + "/main.tf"}, nil).AnyTimes()
+		Return(modified, nil).AnyTimes()
 	suite.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, s vcs.WorkspaceStatus) error {
 			rt.mu.Lock()
@@ -240,6 +264,7 @@ func TestRunnerMode_PlanS3RootRunsPipeline(t *testing.T) {
 	assert.Equal(t, []string{"service-tfbuddy"}, result.Executed)
 
 	assert.Equal(t, []string{"zapier/tfbuddy " + runnerDir + " " + runnerSHA}, rt.fake.detected, "the backend is read at the trigger's commit")
+	assert.Equal(t, []string{"zapier/tfbuddy!101@" + runnerSHA}, rt.fake.filesChecks, "runner files are checked at the trigger's commit")
 	require.Len(t, rt.fake.started, 1)
 	assert.Equal(t, runner.PipelineRequest{
 		Project:         "zapier/tfbuddy",

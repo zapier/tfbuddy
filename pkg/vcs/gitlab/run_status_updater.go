@@ -101,9 +101,22 @@ func (p *RunStatusUpdater) eventStreamCallback(re runstream.RunEvent) bool {
 		if runner.IsRunID(run.ID) {
 			// Runner runs stay out of the Terraform Cloud run metrics.
 			runner.RecordRunFinished(re.GetMetadata().GetAction(), string(run.Status))
+			p.releaseRunnerRef(ctx, run.ID, re.GetMetadata())
 		} else {
 			p.rs.RecordRunFinished("gitlab", re)
 		}
 	}
 	return true
+}
+
+// releaseRunnerRef deletes the branch a finished runner apply ran on. A
+// branch left behind is harmless: TFBuddy never runs a pipeline on it again.
+func (p *RunStatusUpdater) releaseRunnerRef(ctx context.Context, runID string, rmd runstream.RunMetadata) {
+	r, ok := p.tfc.(runner.RefReleaser)
+	if !ok || rmd.GetAction() != runner.ActionApply {
+		return
+	}
+	if err := r.ReleaseRef(ctx, runID); err != nil {
+		log.Warn().Err(err).Str("runID", runID).Msg("could not delete the runner apply branch")
+	}
 }

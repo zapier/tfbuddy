@@ -102,6 +102,8 @@ type TFCTrigger struct {
 	gl        vcs.GitClient
 	tfc       tfc_api.ApiClient
 	runstream runstream.StreamClient
+
+	runnerFiles runnerFilesCheck
 }
 
 type TFCTriggerOptions struct {
