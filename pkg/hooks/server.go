@@ -109,15 +109,20 @@ func StartServer(cfg config.Config) {
 
 }
 
-// gitlabAPIClient returns tfc itself unless runner mode is enabled.
+// gitlabAPIClient wraps tfc in a runner router whenever there is a GitLab
+// client. With runner mode off, the router starts nothing in runner mode but
+// still reports runner runs that started before it was turned off, and
+// deletes their apply branches.
 func gitlabAPIClient(cfg config.Config, tfc tfc_api.ApiClient, gl *gitlab.GitlabClient, rs runstream.StreamClient, js nats.JetStreamContext) tfc_api.ApiClient {
 	settings := runner.NewSettings(cfg)
-	if !settings.Enabled {
+	if gl == nil {
+		if settings.Enabled {
+			log.Error().Msg("runner mode is enabled but there is no GitLab client; runner mode is off")
+		}
 		return tfc
 	}
-	if gl == nil {
-		log.Error().Msg("runner mode is enabled but there is no GitLab client; runner mode is off")
-		return tfc
+	if !settings.Enabled {
+		return runner.NewRouter(tfc, runner.NewClient(gl.RunnerAPI(), nil, rs, settings), runner.UnavailableLockStore{Err: runner.ErrRunnerOff}, settings)
 	}
 	locks, err := runner.NewNATSLockStore(js)
 	if err != nil {

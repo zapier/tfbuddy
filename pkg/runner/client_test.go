@@ -714,6 +714,24 @@ func TestRouter(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestRouterWithRunnerModeOff(t *testing.T) {
+	tfc := &fakeTFC{}
+	gl := &fakeGitLab{pipeline: pipelineWith("running", time.Minute), jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "running"}}}
+	settings := Settings{Enabled: false, AllWorkspaces: true, PipelineTimeout: time.Hour}
+	r := NewRouter(tfc, newTestClient(gl, ActionPlan), UnavailableLockStore{Err: ErrRunnerOff}, settings)
+	ctx := context.Background()
+
+	got, err := r.GetRun(ctx, runID)
+	require.NoError(t, err)
+	assert.Equal(t, tfe.RunPlanning, got.Status, "a run started before runner mode was turned off is still read from GitLab")
+	assert.Empty(t, tfc.calls)
+
+	assert.False(t, r.IsRunnerWorkspace("zapier", exampleWS), "nothing new runs in runner mode")
+	_, err = r.StartPipeline(ctx, validRequest())
+	require.ErrorIs(t, err, ErrRunnerOff)
+	assert.Empty(t, gl.created)
+}
+
 func TestGetRunTimeoutIsStable(t *testing.T) {
 	created := 40 * time.Minute // pipeline age; the timeout is 30m
 	late := now.Add(-5 * time.Minute)

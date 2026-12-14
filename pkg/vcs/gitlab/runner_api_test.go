@@ -294,6 +294,13 @@ func TestRunnerPlanWithChangesAwaitsApply(t *testing.T) {
 	}, last)
 }
 
+func TestRunnerPlanWaitingForPipelineIsPending(t *testing.T) {
+	r, last := statusRecorder(t)
+	require.NoError(t, r.updateCommitStatusForRun(context.Background(), &tfe.Run{ID: "tfr-123-456", Status: tfe.RunPlanQueued}, runnerRMD()))
+	assert.Equal(t, map[string]vcs.CommitState{"TFR/plan": vcs.CommitStatePending}, last,
+		"a status for `tfc status` to see, and no apply status")
+}
+
 func TestRunnerApplyWaitingForPipelineIsPending(t *testing.T) {
 	r, last := statusRecorder(t)
 	rmd := runnerRMD()

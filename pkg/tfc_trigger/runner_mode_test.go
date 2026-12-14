@@ -431,12 +431,9 @@ func TestRunnerMode_SkippedPlanPostsRunnerStatuses(t *testing.T) {
 
 	tfr, tfc := rt.runnerStatuses()
 	assert.Empty(t, tfc, "no TFC/ statuses that a runner run would never clear")
-	require.Len(t, tfr, 2)
+	require.Len(t, tfr, 1, "no apply placeholder that a runner plan without changes would never clear")
 	assert.Equal(t, "plan", tfr[0].Action)
-	assert.Equal(t, "apply", tfr[1].Action)
-	for _, s := range tfr {
-		assert.Equal(t, vcs.CommitStatePending, s.State)
-	}
+	assert.Equal(t, vcs.CommitStatePending, tfr[0].State)
 }
 
 func TestRunnerMode_SkippedPlanDetectionErrorFailsClosed(t *testing.T) {

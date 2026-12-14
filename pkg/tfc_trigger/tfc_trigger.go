@@ -743,8 +743,11 @@ func (t *TFCTrigger) SkipTFCEvents(ctx context.Context, reason string) (*Trigger
 				continue
 			}
 			if runnerMode {
+				// Only the plan: the pending plan already holds the merge
+				// request until someone plans, and a runner plan without
+				// changes posts no apply status that would clear an apply
+				// placeholder. A plan with changes asks for the apply.
 				t.postRunnerStatusForAction(ctx, ws, PlanAction, vcs.CommitStatePending, reason)
-				t.postRunnerStatusForAction(ctx, ws, ApplyAction, vcs.CommitStatePending, reason)
 				status.Executed = append(status.Executed, ws.Name)
 				continue
 			}

@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 
 	"github.com/hashicorp/go-tfe"
 	"github.com/zapier/tfbuddy/pkg/tfc_api"
@@ -24,8 +25,12 @@ type RefReleaser interface {
 	ReleaseRef(ctx context.Context, runID string) error
 }
 
+// ErrRunnerOff refuses runner work while runner mode is turned off.
+var ErrRunnerOff = errors.New("runner mode is off")
+
 // Router sends runner run IDs to runner mode and every other call to Terraform
-// Cloud.
+// Cloud. With runner mode off it still reads runner runs, so runs that started
+// before it was turned off are reported and cleaned up, but starts none.
 type Router struct {
 	tfc_api.ApiClient
 	runner   *Client
@@ -80,6 +85,9 @@ func (r *Router) CanApply() error {
 }
 
 func (r *Router) StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.Run, error) {
+	if !r.settings.Enabled {
+		return nil, ErrRunnerOff
+	}
 	return r.runner.StartPipeline(ctx, req)
 }
 

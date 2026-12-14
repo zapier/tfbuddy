@@ -38,6 +38,16 @@ func (p *RunStatusUpdater) updateCommitStatusForRun(ctx context.Context, run *tf
 			p.updateStatus(ctx, gogitlab.Pending, "apply", rmd)
 		}
 
+	case tfe.RunPlanQueued:
+		// A runner plan waits for its pipeline's job, which can take longer
+		// than `tfc status` waits for a status. Only the plan is set: the
+		// apply status stays as it is. Terraform Cloud runs are unchanged.
+		if !runner.IsRunID(run.ID) {
+			log.Debug().Str("project", rmd.GetMRProjectNameWithNamespace()).Int("mergeRequestID", rmd.GetMRInternalID()).Str("status", string(run.Status)).Msg("ignoring run status")
+			return nil
+		}
+		p.updateStatus(ctx, gogitlab.Pending, rmd.GetAction(), rmd)
+
 	case tfe.RunApplyQueued:
 		// Once the changes in the plan have been confirmed, the run run will transition to apply_queued.
 		// This status indicates that the run should start as soon as the backend services have available capacity.

@@ -1,10 +1,12 @@
 package hooks
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"testing"
 
+	"github.com/hashicorp/go-tfe"
 	natstest "github.com/nats-io/nats-server/v2/test"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
@@ -43,6 +45,27 @@ func TestGitlabAPIClientRunnerOffIsTFC(t *testing.T) {
 	assert.Same(t, tfc, got)
 	_, isRunner := got.(runner.Backend)
 	assert.False(t, isRunner)
+}
+
+func TestGitlabAPIClientRunnerOffStillRoutesRunnerRuns(t *testing.T) {
+	t.Setenv("GITLAB_TOKEN", "tfbuddy-own-token")
+	gl := gitlab.NewGitlabClient(config.Config{})
+	require.NotNil(t, gl)
+	tfc := mocks.NewMockApiClient(gomock.NewController(t))
+	tfc.EXPECT().GetRun(gomock.Any(), "run-abc").Return(&tfe.Run{ID: "run-abc"}, nil)
+	cfg := config.Config{RunnerEnabled: false, RunnerApplyGitlabToken: "apply-only-token"}
+
+	got := gitlabAPIClient(cfg, tfc, gl, nil, nil)
+	b, ok := got.(runner.Backend)
+	require.True(t, ok, "runner runs that started before runner mode was turned off still need reading")
+	_, ok = got.(runner.RefReleaser)
+	assert.True(t, ok, "and their apply branches deleting")
+	assert.False(t, b.IsRunnerWorkspace("example", "services-example-staging-us-east-1"))
+	assert.ErrorIs(t, b.CanApply(), runner.ErrNoApplyIdentity)
+
+	run, err := got.GetRun(context.Background(), "run-abc")
+	require.NoError(t, err)
+	assert.Equal(t, "run-abc", run.ID, "Terraform Cloud runs still reach Terraform Cloud")
 }
 
 func TestGitlabAPIClientApplyIdentity(t *testing.T) {
