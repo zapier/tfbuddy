@@ -234,7 +234,10 @@ func (c *Client) read(ctx context.Context, runID string) (*tfe.Run, []byte, erro
 				run.Status = tfe.RunApplying
 			}
 		case waitingStatuses[job.Status]:
-			if pipelineDone {
+			// A manual job never starts by itself. Any other waiting job can
+			// still run whatever the pipeline's status says, so the job's own
+			// status or the timeout decides.
+			if pipelineDone && job.Status == "manual" {
 				return errored(run, fmt.Sprintf("The %s job has status %q, and the pipeline finished (%s) without running it.", name, job.Status, p.Status)), nil, nil
 			}
 			run.Status = queued(action)

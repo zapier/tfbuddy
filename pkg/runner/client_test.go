@@ -422,6 +422,14 @@ func TestGetRunStatuses(t *testing.T) {
 			jobs: []Job{{ID: 7, Name: "fmt", Status: "success"}}, wantStatus: tfe.RunErrored, wantMsg: "without a tfr:plan job",
 		},
 		{
+			name: "job still waiting for its resource group in a failed pipeline", action: ActionApply, pipeline: pipelineWith("failed", time.Minute),
+			jobs: []Job{{ID: 7, Name: "tfr:apply", Status: "waiting_for_resource"}}, wantStatus: tfe.RunApplyQueued,
+		},
+		{
+			name: "job still waiting past the timeout in a finished pipeline", action: ActionApply, pipeline: pipelineWith("failed", 31*time.Minute),
+			jobs: []Job{{ID: 7, Name: "tfr:apply", Status: "pending"}}, wantStatus: tfe.RunErrored, wantMsg: "did not finish within 30m0s",
+		},
+		{
 			name: "pipeline finished without running a manual job", action: ActionPlan, pipeline: pipelineWith("success", time.Minute),
 			jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "manual"}}, wantStatus: tfe.RunErrored, wantMsg: `status "manual", and the pipeline finished (success)`,
 		},
