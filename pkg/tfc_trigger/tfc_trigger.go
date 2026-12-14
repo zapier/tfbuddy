@@ -1095,6 +1095,11 @@ func (t *TFCTrigger) triggerRunForWorkspace(ctx context.Context, cfgWS *TFCWorks
 		if runnerMode {
 			return t.triggerRunnerRunForWorkspace(ctx, b, cfgWS, mr)
 		}
+		if t.GetAction() == ApplyAction {
+			if err := t.checkRunnerLockForTFCApply(ctx, b, cfgWS); err != nil {
+				return err
+			}
+		}
 	}
 
 	// retrieve TFC workspace details, so we can sanity check this request.

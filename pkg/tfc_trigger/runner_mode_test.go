@@ -537,6 +537,78 @@ func expectTFCPlan(rt *runnerTest) {
 	rt.suite.MockStreamClient.EXPECT().NewTFRunPollingTask(gomock.Any(), time.Second).Return(task)
 }
 
+func TestRunnerMode_TFCApplyRefusedWhileOpenMRHoldsRunnerLock(t *testing.T) {
+	rt := newRunnerTest(t)
+	rt.fake.detection = runner.Detection{Backend: runner.BackendCloud, File: "terraform.tf"}
+	rt.noTFC()
+	_, _ = rt.fake.locks.Create("zapier-test", "service-tfbuddy", runner.Lock{
+		Holder: runner.MRHolder("zapier/tfbuddy", 99), Project: "zapier/tfbuddy", MergeRequestIID: 99,
+	})
+	other := mocks.NewMockDetailedMR(rt.ctrl)
+	other.EXPECT().GetState().Return("opened")
+	other.EXPECT().GetWebURL().Return("https://gitlab.com/zapier/tfbuddy/-/merge_requests/99")
+	rt.suite.MockGitClient.EXPECT().GetMergeRequest(gomock.Any(), 99, "zapier/tfbuddy").Return(other, nil)
+
+	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.ApplyAction, TriggerSource: tfc_trigger.CommentTrigger}).
+		TriggerTFCEvents(context.Background())
+	require.NoError(t, err)
+	require.Len(t, result.Errored, 1)
+	assert.Contains(t, result.Errored[0].Error, "workspace is locked in runner mode by another MR! https://gitlab.com/zapier/tfbuddy/-/merge_requests/99")
+	assert.Equal(t, "mr:zapier/tfbuddy!99", rt.fake.locks.holder("zapier-test", "service-tfbuddy"), "the other MR keeps its lock")
+}
+
+func TestRunnerMode_TFCApplyGoesOnWhenTheRunnerLockAllowsIt(t *testing.T) {
+	tests := map[string]struct {
+		lock     *runner.Lock
+		state    string
+		lockErr  error
+		wantLock string
+	}{
+		"no runner lock":            {},
+		"runner lock of this MR":    {lock: &runner.Lock{Holder: runner.MRHolder("zapier/tfbuddy", 101), Project: "zapier/tfbuddy", MergeRequestIID: 101}, wantLock: "mr:zapier/tfbuddy!101"},
+		"stale lock of a merged MR": {lock: &runner.Lock{Holder: runner.MRHolder("zapier/tfbuddy", 99), Project: "zapier/tfbuddy", MergeRequestIID: 99}, state: "merged", wantLock: "mr:zapier/tfbuddy!99"},
+		"runner mode off":           {lockErr: runner.ErrRunnerOff},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			rt := newRunnerTest(t)
+			rt.fake.detection = runner.Detection{Backend: runner.BackendCloud, File: "terraform.tf"}
+			if tt.lock != nil {
+				_, _ = rt.fake.locks.Create("zapier-test", "service-tfbuddy", *tt.lock)
+			}
+			rt.fake.locks.err = tt.lockErr
+			if tt.state != "" {
+				other := mocks.NewMockDetailedMR(rt.ctrl)
+				other.EXPECT().GetState().Return(tt.state)
+				rt.suite.MockGitClient.EXPECT().GetMergeRequest(gomock.Any(), tt.lock.MergeRequestIID, tt.lock.Project).Return(other, nil)
+			}
+			rt.suite.MockApiClient.EXPECT().GetWorkspaceByName(gomock.Any(), "zapier-test", "service-tfbuddy").
+				Return(nil, errors.New("reached Terraform Cloud"))
+
+			result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.ApplyAction, TriggerSource: tfc_trigger.CommentTrigger}).
+				TriggerTFCEvents(context.Background())
+			require.NoError(t, err)
+			require.Len(t, result.Errored, 1)
+			assert.Contains(t, result.Errored[0].Error, "reached Terraform Cloud", "the apply goes on to Terraform Cloud")
+			rt.fake.locks.err = nil
+			assert.Equal(t, tt.wantLock, rt.fake.locks.holder("zapier-test", "service-tfbuddy"), "a Terraform Cloud apply neither takes nor releases the runner lock")
+		})
+	}
+}
+
+func TestRunnerMode_TFCApplyRefusedWhenTheRunnerLockCantBeRead(t *testing.T) {
+	rt := newRunnerTest(t)
+	rt.fake.detection = runner.Detection{Backend: runner.BackendCloud, File: "terraform.tf"}
+	rt.noTFC()
+	rt.fake.locks.err = errors.New("nats: timeout")
+
+	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.ApplyAction, TriggerSource: tfc_trigger.CommentTrigger}).
+		TriggerTFCEvents(context.Background())
+	require.NoError(t, err)
+	require.Len(t, result.Errored, 1)
+	assert.Contains(t, result.Errored[0].Error, "could not read the runner lock, so not applying")
+}
+
 func TestRunnerMode_CloudBackendStaysOnTFC(t *testing.T) {
 	for name, d := range map[string]runner.Detection{
 		"cloud block":    {Backend: runner.BackendCloud, File: "terraform.tf"},

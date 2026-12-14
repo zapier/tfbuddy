@@ -339,6 +339,35 @@ func (t *TFCTrigger) unlockRunnerWorkspace(ctx context.Context, locks runner.Loc
 	return nil
 }
 
+// checkRunnerLockForTFCApply refuses a Terraform Cloud apply while another
+// open merge request holds the workspace's runner lock. During a backend
+// migration one merge request can apply in runner mode and another in
+// Terraform Cloud. It reads nothing from Terraform Cloud, so runner mode
+// keeps working while Terraform Cloud is down.
+func (t *TFCTrigger) checkRunnerLockForTFCApply(ctx context.Context, b runner.Backend, ws *TFCWorkspace) error {
+	held, _, err := b.Locks().Get(ws.Organization, ws.Name)
+	if errors.Is(err, runner.ErrRunnerOff) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("could not read the runner lock, so not applying. %v. %w", err, utils.ErrPermanent)
+	}
+	if held == nil || held.Holder == runner.MRHolder(t.GetProjectNameWithNamespace(), t.GetMergeRequestIID()) {
+		return nil
+	}
+	if !held.IsMergeRequest() {
+		return fmt.Errorf("refusing to Apply changes: workspace %s is locked in runner mode by %s. %w", ws.Name, held.Holder, utils.ErrPermanent)
+	}
+	other, err := t.gl.GetMergeRequest(ctx, held.MergeRequestIID, held.Project)
+	if err != nil {
+		return fmt.Errorf("workspace is locked in runner mode by another MR! %s!%d. %w", held.Project, held.MergeRequestIID, utils.ErrPermanent)
+	}
+	if state := other.GetState(); state == "merged" || state == "closed" {
+		return nil
+	}
+	return fmt.Errorf("workspace is locked in runner mode by another MR! %s. It is released when that MR merges or closes. %w", other.GetWebURL(), utils.ErrPermanent)
+}
+
 // done means the Terraform Cloud cleanup is skipped.
 func (t *TFCTrigger) cleanupRunnerWorkspace(ctx context.Context, b runner.Backend, ws *TFCWorkspace, mrIID int) (released, done bool, err error) {
 	if !b.IsRunnerWorkspace(ws.Organization, ws.Name) {

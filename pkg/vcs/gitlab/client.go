@@ -797,15 +797,22 @@ func (g *GitlabClient) GetPipelinesForCommit(ctx context.Context, project, commi
 	defer span.End()
 
 	return backoff.RetryWithData(func() ([]vcs.ProjectPipeline, error) {
-		pipelines, resp, err := g.client.Pipelines.ListProjectPipelines(project, &gogitlab.ListProjectPipelinesOptions{
-			SHA: &commitSHA,
-		}, gogitlab.WithContext(ctx))
-		if err != nil {
-			return nil, permanentError(resp, err)
-		}
-		output := make([]vcs.ProjectPipeline, len(pipelines))
-		for idx, pipeline := range pipelines {
-			output[idx] = &GitlabPipeline{pipeline}
+		// Paginate: runner pipelines can fill a page and push the merge
+		// request's CI pipeline off it, and the apply gate would then find
+		// no CI to judge.
+		var output []vcs.ProjectPipeline
+		for page := 1; page != 0; {
+			pipelines, resp, err := g.client.Pipelines.ListProjectPipelines(project, &gogitlab.ListProjectPipelinesOptions{
+				ListOptions: gogitlab.ListOptions{Page: page, PerPage: commitStatusesPerPage},
+				SHA:         &commitSHA,
+			}, gogitlab.WithContext(ctx))
+			if err != nil {
+				return nil, permanentError(resp, err)
+			}
+			for _, pipeline := range pipelines {
+				output = append(output, &GitlabPipeline{pipeline})
+			}
+			page = resp.NextPage
 		}
 		return output, nil
 	}, createBackOffWithRetries(ctx))

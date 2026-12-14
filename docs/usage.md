@@ -354,8 +354,11 @@ TFBuddy plans and applies in a GitLab CI pipeline it creates in
 the merge request's project, instead of in Terraform Cloud. The plan note,
 the `tfc apply` checks and auto-merge work as usual; commit statuses are named
 `TFR/<action>/<workspace>`, and `tfc apply` locks the workspace in the
-`RUNNER_LOCKS` NATS bucket until the merge request merges or closes. A runner
-plan waiting for its job gets a pending `TFR/plan` status. On a merge request
+`RUNNER_LOCKS` NATS bucket until the merge request merges or closes. A
+Terraform Cloud `tfc apply` is refused while another open merge request holds
+that lock, so a workspace being moved between backends isn't applied from both;
+TFBuddy doesn't read Terraform Cloud locks for a runner apply, which must work
+while Terraform Cloud is down. A runner plan waiting for its job gets a pending `TFR/plan` status. On a merge request
 with a skip-plan label, a runner workspace gets only a pending `TFR/plan`
 status: a plan with changes then asks for the apply as usual. Turning runner
 mode off starts nothing new in it, but runs that already started are still
