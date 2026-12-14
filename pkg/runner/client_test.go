@@ -325,6 +325,17 @@ func planSummary(t *testing.T) []byte {
 	return summaryJSON(t, nil)
 }
 
+func erroredSummary(t *testing.T, sha string, errs ...string) []byte {
+	return summaryJSON(t, func(m map[string]any) {
+		for _, f := range []string{"add", "change", "destroy", "import", "resources"} {
+			delete(m, f)
+		}
+		m["sha"] = sha
+		m["status"] = StatusErrored
+		m["errors"] = errs
+	})
+}
+
 func TestGetRunStatuses(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -351,6 +362,33 @@ func TestGetRunStatuses(t *testing.T) {
 		{
 			name: "failed job", action: ActionPlan, pipeline: pipelineWith("failed", time.Minute),
 			jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "failed"}}, wantStatus: tfe.RunErrored, wantMsg: "The tfr:plan job failed",
+		},
+		{
+			name: "failed job lists the errors of its summary", action: ActionPlan, pipeline: pipelineWith("failed", time.Minute),
+			jobs:       []Job{{ID: 7, Name: "tfr:plan", Status: "failed"}},
+			artifacts:  map[int][]byte{7: erroredSummary(t, testSHA, "Error: creating S3 bucket: `BucketAlreadyExists`")},
+			wantStatus: tfe.RunErrored, wantMsg: "The tfr:plan job failed:\n\n```text\nError: creating S3 bucket: 'BucketAlreadyExists'\n```",
+		},
+		{
+			name: "failed job ignores a summary that reports success", action: ActionPlan, pipeline: pipelineWith("failed", time.Minute),
+			jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "failed"}}, artifacts: map[int][]byte{7: nil},
+			wantStatus: tfe.RunErrored, wantMsg: "The tfr:plan job failed. Its log is in the pipeline.",
+		},
+		{
+			name: "failed job ignores a summary for another commit", action: ActionPlan, pipeline: pipelineWith("failed", time.Minute),
+			jobs:       []Job{{ID: 7, Name: "tfr:plan", Status: "failed"}},
+			artifacts:  map[int][]byte{7: erroredSummary(t, strings.Repeat("f", 40), "Error: x")},
+			wantStatus: tfe.RunErrored, wantMsg: "The tfr:plan job failed. Its log is in the pipeline.",
+		},
+		{
+			name: "failed job whose summary can't be read", action: ActionPlan, pipeline: pipelineWith("failed", time.Minute),
+			jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "failed"}}, artErr: errors.New("502"),
+			wantStatus: tfe.RunErrored, wantMsg: "The tfr:plan job failed. Its log is in the pipeline.",
+		},
+		{
+			name: "successful job whose summary reports errors", action: ActionPlan, pipeline: pipelineWith("success", time.Minute),
+			jobs: []Job{{ID: 7, Name: "tfr:plan", Status: "success"}}, artifacts: map[int][]byte{7: erroredSummary(t, testSHA, "Error: x")},
+			wantStatus: tfe.RunErrored, wantMsg: "The tfr:plan job succeeded, but its tfr-summary.json reports errors:\n\n```text\nError: x\n```",
 		},
 		{
 			name: "failed pipeline without the job", action: ActionPlan, pipeline: pipelineWith("failed", time.Minute),

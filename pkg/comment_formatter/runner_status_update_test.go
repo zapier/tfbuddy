@@ -115,6 +115,23 @@ func TestRunnerPlanNoteFallsBackToCounts(t *testing.T) {
 	assert.Contains(t, main, "tfc apply")
 }
 
+func TestRunnerPlanNoteWithoutResourceList(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	tfc := mocks.NewMockApiClient(ctrl)
+	tfc.EXPECT().GetPlanOutput(runnerTestRunID).Return([]byte(`{"workspace":"`+runnerTestWS+`","action":"plan","sha":"`+runnerTestSHA+`","status":"planned","add":2,"change":1,"destroy":0,"import":1}`), nil)
+
+	run := runnerRun(tfe.RunPlannedAndFinished)
+	run.HasChanges = true
+	main, _, resolve := FormatRunStatusCommentBody(context.Background(), config.Config{}, tfc, run, runnerMeta(runstream.PlanAction, false))
+	assert.False(t, resolve)
+	assert.Contains(t, main, "* Imports: 1")
+	assert.Contains(t, main, "* Additions: 2")
+	assert.Contains(t, main, "* Changes: 1")
+	assert.Contains(t, main, "The resources are in the [GitLab CI pipeline]("+runnerTestURL+").")
+	assert.NotContains(t, main, "Could not list the resources")
+	assert.Contains(t, main, "tfc apply")
+}
+
 func TestRunnerOtherNotes(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	tfc := mocks.NewMockApiClient(ctrl)

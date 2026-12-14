@@ -221,7 +221,7 @@ func (c *Client) read(ctx context.Context, runID string) (*tfe.Run, []byte, erro
 			fillCounts(run, sum)
 			return run, raw, nil
 		case job.Status == "failed":
-			return errored(run, fmt.Sprintf("The %s job failed. Its log is in the pipeline.", name)), nil, nil
+			return errored(run, c.failureReason(ctx, projectID, job, rmd)), nil, nil
 		case job.Status == "canceled":
 			run.Status = tfe.RunCanceled
 			run.Message = fmt.Sprintf("The %s job was canceled.", name)
@@ -293,7 +293,27 @@ func (c *Client) fetchSummary(ctx context.Context, projectID int, job *Job, rmd 
 	if err != nil {
 		return nil, nil, fmt.Sprintf("The %s job's %s was refused: %v.", name, SummaryArtifactPath, err), nil
 	}
+	if sum.Status == StatusErrored {
+		return nil, nil, fmt.Sprintf("The %s job succeeded, but its %s reports errors:\n\n%s", name, SummaryArtifactPath, sum.ErrorText()), nil
+	}
 	return raw, sum, "", nil
+}
+
+// failureReason says why a job failed, with the errors its summary lists
+// when it wrote one with StatusErrored. The run fails either way, so a
+// summary that can't be read or is refused only leaves the errors out.
+func (c *Client) failureReason(ctx context.Context, projectID int, job *Job, rmd runstream.RunMetadata) string {
+	name := JobName(rmd.GetAction())
+	reason := fmt.Sprintf("The %s job failed. Its log is in the pipeline.", name)
+	raw, err := c.api.GetJobArtifact(ctx, projectID, job.ID, SummaryArtifactPath, MaxSummaryBytes+1)
+	if err != nil {
+		return reason
+	}
+	sum, err := ParseSummary(raw, ExpectationFor(rmd))
+	if err != nil || sum.Status != StatusErrored {
+		return reason
+	}
+	return fmt.Sprintf("The %s job failed:\n\n%s", name, sum.ErrorText())
 }
 
 func (c *Client) job(ctx context.Context, projectID, pipelineID int, action string) (*Job, error) {

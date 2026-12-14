@@ -81,7 +81,7 @@ The full list of supported environment variables and flags is described below:
 |`TFBUDDY_RUNNER_ENABLED`|`--runner-enabled`|Proof of concept. Plan and apply the workspaces whose root declares `backend "s3"` in a GitLab CI pipeline instead of Terraform Cloud. See Runner mode.|`false`|
 |`TFBUDDY_RUNNER_WORKSPACES`|`--runner-workspaces`|Comma-separated workspaces runner mode may take over; empty or `*` means every workspace. Entries without an organization use the default Terraform Cloud organization.||
 |`TFBUDDY_RUNNER_PIPELINE_TIMEOUT`|`--runner-pipeline-timeout`|How long a runner pipeline may take before TFBuddy reports the run as errored. TFBuddy does not cancel it.|`1h0m0s`|
-|`TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN`|`--runner-apply-gitlab-token`|GitLab token of a separate identity that runner mode uses only to create apply pipelines. When it is empty or belongs to TFBuddy's own user, every runner apply is refused.||
+|`TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN`|`--runner-apply-gitlab-token`|GitLab token of a separate identity that runner mode uses only to create the pipelines that run `terraform apply`. Plans, notes and statuses use `GITLAB_TOKEN`. When it is empty or belongs to TFBuddy's own user, every runner apply is refused.||
 |`TFBUDDY_RUNNER_GUARDED_PATHS`|`--runner-guarded-paths`|Comma-separated paths whose change keeps runner mode from planning or applying a merge request until the GitLab code owner rules covering them are approved at its head. `dir/**` is everything under dir. Empty means `.gitlab-ci.yml,.gitlab/**,scripts/tfr/**,ci/**,cells/**`.||
 <!-- END GENERATED CONFIGURATION -->
 
@@ -351,9 +351,8 @@ one of them runs `tfc unlock -w <workspace>`.
 Off by default, GitLab only. For workspaces whose root declares
 `backend "s3"` (all of them, unless `TFBUDDY_RUNNER_WORKSPACES` names some),
 TFBuddy plans and applies in a GitLab CI pipeline it creates in
-the merge request's project, instead of in Terraform Cloud. Every other
-workspace runs in Terraform Cloud as before. The plan note, the `tfc apply`
-checks and auto-merge work as usual; commit statuses are named
+the merge request's project, instead of in Terraform Cloud. The plan note,
+the `tfc apply` checks and auto-merge work as usual; commit statuses are named
 `TFR/<action>/<workspace>`, and `tfc apply` locks the workspace in the
 `RUNNER_LOCKS` NATS bucket until the merge request merges or closes.
 
@@ -388,7 +387,7 @@ path, or merge requests that change it are refused.
 | `TFBUDDY_RUNNER_ENABLED` | `true` turns runner mode on. Default `false`. |
 | `TFBUDDY_RUNNER_WORKSPACES` | Workspaces runner mode may take over (`name` or `org/name`). Empty or `*` means every workspace with `backend "s3"`. |
 | `TFBUDDY_RUNNER_PIPELINE_TIMEOUT` | When an unfinished pipeline is reported as errored. Default `60m`. TFBuddy doesn't cancel it. |
-| `TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN` | Token of a separate GitLab identity, used only to create apply pipelines. Without it, or if it belongs to TFBuddy's own user, every runner apply is refused. Set it from a secret. |
+| `TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN` | Token of a separate GitLab identity, used only to create the pipelines that run `terraform apply`. Without it, or if it belongs to TFBuddy's own user, every runner apply is refused. Set it from a secret. |
 | `TFBUDDY_RUNNER_GUARDED_PATHS` | Paths (`dir/**` or a `path.Match` pattern) whose change needs code owner approval before runner pipelines run. Default `.gitlab-ci.yml,.gitlab/**,scripts/tfr/**,ci/**,cells/**`. |
 
 #### Turning it on
@@ -417,9 +416,18 @@ path, or merge requests that change it are refused.
    ```
 
    `status` is `planned` or `success` (`applied` or `success` for an apply).
-   Resource actions are `create`, `update`, `delete`, `replace` and `import`,
-   and the counts must match the list (`add` = creates + replaces, `destroy` =
-   deletes + replaces). No attribute values.
+   `resources` is optional: without it the note shows only the counts and
+   links the pipeline. With it, resource actions are `create`, `update`,
+   `delete`, `replace` and `import`, and the counts must match the list
+   (`add` = creates + replaces, `destroy` = deletes + replaces). No attribute
+   values.
+
+   A job that fails can say why: it writes `"status": "errored"` and
+   `"errors"`, a list of up to 20 messages, in place of the counts, and keeps
+   the artifact with `artifacts: when: always`. TFBuddy shows the first 10 in
+   a code block in the note. The run fails either way; without such a
+   summary the note says the job failed and links the pipeline. Errors, like
+   the rest of the summary, must not hold attribute values.
 3. Create a GitLab identity used only for applies (a project access token or
    service account with the Developer role and `api` scope). Make it the only
    deployer of the protected environment `tfr:apply` uses, and bind the cloud

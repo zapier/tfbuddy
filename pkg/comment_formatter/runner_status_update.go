@@ -90,5 +90,9 @@ func runnerPlanSummary(tfc tfc_api.ApiClient, run *tfe.Run, rmd runstream.RunMet
 		return fmt.Sprintf(successPlanSummaryFormat, run.Plan.ResourceImports, run.Plan.ResourceAdditions, run.Plan.ResourceChanges, run.Plan.ResourceDestructions) +
 			fmt.Sprintf("\n\n:warning: Could not list the resources. See the [%s](%s).\n", RunnerOutputLinkText, url)
 	}
+	if !sum.ListsResources() {
+		return fmt.Sprintf(successPlanSummaryFormat, sum.Import, sum.Add, sum.Change, sum.Destroy) +
+			fmt.Sprintf("\n\nThe resources are in the [%s](%s).\n", RunnerOutputLinkText, url)
+	}
 	return "<br>" + terraform_plan.RenderPlanTemplate(sum.TemplateData(url, RunnerOutputLinkText)) + "</br>"
 }

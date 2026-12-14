@@ -22,16 +22,24 @@ const MaxSummaryBytes = 1 << 20
 // Summary is the tfr-summary.json artifact. It never holds attribute values,
 // which can be secret.
 type Summary struct {
-	Workspace string            `json:"workspace"`
-	Action    string            `json:"action"`
-	SHA       string            `json:"sha"`
-	Status    string            `json:"status"`
-	Add       int               `json:"add"`
-	Change    int               `json:"change"`
-	Destroy   int               `json:"destroy"`
-	Import    int               `json:"import"`
-	Resources []SummaryResource `json:"resources"`
+	Workspace string `json:"workspace"`
+	Action    string `json:"action"`
+	SHA       string `json:"sha"`
+	Status    string `json:"status"`
+	Add       int    `json:"add"`
+	Change    int    `json:"change"`
+	Destroy   int    `json:"destroy"`
+	Import    int    `json:"import"`
+	// Resources is optional. Without it the note shows only the counts.
+	Resources []SummaryResource `json:"resources,omitempty"`
+	// Errors is required when Status is StatusErrored, and refused otherwise.
+	Errors []string `json:"errors,omitempty"`
+
+	listed bool
 }
+
+// StatusErrored is the status of a summary that reports why a job failed.
+const StatusErrored = "errored"
 
 // SummaryResource is one resource the plan or apply touches.
 type SummaryResource struct {
@@ -56,14 +64,27 @@ var resourceActions = map[string]bool{
 	ResourceImport:  true,
 }
 
-// A summary is only read from a job that succeeded, so any other status means
-// the job and TFBuddy disagree.
+// The statuses of a successful job's summary. A failed job's summary may use
+// StatusErrored to say why.
 var successStatuses = map[string][]string{
 	ActionPlan:  {"planned", "success"},
 	ActionApply: {"applied", "success"},
 }
 
-var summaryFields = []string{"workspace", "action", "sha", "status", "add", "change", "destroy", "import", "resources"}
+// Fields every summary must have, the counts a successful one must have, and
+// every field a summary may have.
+var (
+	baseFields    = []string{"workspace", "action", "sha", "status"}
+	countFields   = []string{"add", "change", "destroy", "import"}
+	summaryFields = append(append(slices.Clone(baseFields), countFields...), "resources", "errors")
+)
+
+// Limits on the errors an errored summary may list.
+const (
+	maxSummaryErrors   = 20
+	shownSummaryErrors = 10
+	maxErrorRunes      = 1000
+)
 
 var shaPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
@@ -91,22 +112,33 @@ func ParseSummary(b []byte, want Expectation) (*Summary, error) {
 	if err := json.Unmarshal(b, &fields); err != nil {
 		return nil, invalid("it is not a JSON object: %v", err)
 	}
+	// The status decides which fields are required, so read it first; a
+	// missing or malformed status is reported below.
+	var status string
+	if raw, ok := fields["status"]; ok {
+		_ = json.Unmarshal(raw, &status)
+	}
+	required := append(slices.Clone(baseFields), countFields...)
+	if status == StatusErrored {
+		required = append(slices.Clone(baseFields), "errors")
+	}
+
 	var missing, null, unknown []string
-	for _, f := range summaryFields {
-		raw, ok := fields[f]
-		switch {
-		case !ok:
+	for _, f := range required {
+		if _, ok := fields[f]; !ok {
 			missing = append(missing, f)
+		}
+	}
+	for f, raw := range fields {
+		switch {
+		case !slices.Contains(summaryFields, f):
+			unknown = append(unknown, f)
 		case bytes.Equal(bytes.TrimSpace(raw), []byte("null")):
 			// Go would decode null into a zero count or an empty list.
 			null = append(null, f)
 		}
 	}
-	for f := range fields {
-		if !slices.Contains(summaryFields, f) {
-			unknown = append(unknown, f)
-		}
-	}
+	sort.Strings(null)
 	sort.Strings(unknown)
 	if len(missing) > 0 {
 		return nil, invalid("missing field(s) %s", strings.Join(missing, ", "))
@@ -119,6 +151,7 @@ func ParseSummary(b []byte, want Expectation) (*Summary, error) {
 	}
 
 	s := &Summary{}
+	_, s.listed = fields["resources"]
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(s); err != nil {
@@ -134,8 +167,19 @@ func ParseSummary(b []byte, want Expectation) (*Summary, error) {
 	if !shaPattern.MatchString(s.SHA) || !strings.EqualFold(s.SHA, want.SHA) {
 		return nil, invalid("it is for commit %q, not %q", s.SHA, want.SHA)
 	}
+	// An errored summary only adds why the job failed: its counts and
+	// resources, if any, are not read.
+	if s.Status == StatusErrored {
+		if err := validateErrors(s.Errors); err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
 	if !slices.Contains(successStatuses[s.Action], s.Status) {
-		return nil, invalid("status %q is not one of %s for a %s", s.Status, strings.Join(successStatuses[s.Action], ", "), s.Action)
+		return nil, invalid("status %q is not one of %s for a %s", s.Status, strings.Join(append(slices.Clone(successStatuses[s.Action]), StatusErrored), ", "), s.Action)
+	}
+	if _, ok := fields["errors"]; ok {
+		return nil, invalid("errors is only allowed with status %q", StatusErrored)
 	}
 	if s.Add < 0 || s.Change < 0 || s.Destroy < 0 || s.Import < 0 {
 		return nil, invalid("negative count")
@@ -150,11 +194,77 @@ func ParseSummary(b []byte, want Expectation) (*Summary, error) {
 	}
 	// Counts must match the list as Terraform counts it, so the note shows
 	// what the run reports.
+	if !s.listed {
+		return s, nil
+	}
 	if add, change, destroy, imp := s.listedCounts(); add != s.Add || change != s.Change || destroy != s.Destroy || imp != s.Import {
 		return nil, invalid("counts (%d to import, %d to add, %d to change, %d to destroy) disagree with the %d listed resource(s) (%d to import, %d to add, %d to change, %d to destroy)",
 			s.Import, s.Add, s.Change, s.Destroy, len(s.Resources), imp, add, change, destroy)
 	}
 	return s, nil
+}
+
+func validateErrors(errs []string) error {
+	if len(errs) == 0 {
+		return invalid("status %q needs at least one error", StatusErrored)
+	}
+	if len(errs) > maxSummaryErrors {
+		return invalid("it lists %d errors, more than the %d allowed", len(errs), maxSummaryErrors)
+	}
+	for i, e := range errs {
+		if strings.TrimSpace(e) == "" {
+			return invalid("error %d is empty", i)
+		}
+	}
+	return nil
+}
+
+// ListsResources reports whether the summary has a resources list.
+func (s *Summary) ListsResources() bool {
+	return s.listed
+}
+
+// ErrorText renders an errored summary's errors as a Markdown code block.
+// Backticks are replaced, so the text can't end the block, and long errors
+// are cut.
+func (s *Summary) ErrorText() string {
+	var b strings.Builder
+	b.WriteString("```text\n")
+	for i, e := range s.Errors {
+		if i == shownSummaryErrors {
+			fmt.Fprintf(&b, "... and %d more\n", len(s.Errors)-shownSummaryErrors)
+			break
+		}
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString(cleanError(e))
+		b.WriteString("\n")
+	}
+	b.WriteString("```")
+	return b.String()
+}
+
+func cleanError(e string) string {
+	e = strings.TrimSpace(strings.ReplaceAll(e, "\r\n", "\n"))
+	var b strings.Builder
+	n := 0
+	for _, r := range e {
+		if n == maxErrorRunes {
+			b.WriteString("...")
+			break
+		}
+		switch {
+		case r == '`':
+			r = '\''
+		case r == '\n' || r == '\t':
+		case r < 0x20 || r == 0x7f:
+			r = ' '
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return b.String()
 }
 
 func (s *Summary) listedCounts() (add, change, destroy, imp int) {
