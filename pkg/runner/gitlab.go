@@ -1,0 +1,165 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Actions a runner pipeline can run (TFR_ACTION).
+const (
+	ActionPlan  = "plan"
+	ActionApply = "apply"
+)
+
+// JobName is the CI job that runs action and writes the summary artifact.
+func JobName(action string) string {
+	return "tfr:" + action
+}
+
+// ErrNotFound means the object doesn't exist or can no longer be read.
+var ErrNotFound = errors.New("not found")
+
+// Pipeline is the part of a GitLab pipeline runner mode reads.
+type Pipeline struct {
+	ID         int
+	ProjectID  int
+	Status     string
+	Ref        string
+	SHA        string
+	WebURL     string
+	CreatedAt  time.Time
+	FinishedAt time.Time
+}
+
+// Job is the part of a GitLab CI job runner mode reads.
+type Job struct {
+	ID         int
+	Name       string
+	Status     string
+	FinishedAt time.Time
+}
+
+// Variable is one pipeline variable.
+type Variable struct {
+	Key   string
+	Value string
+}
+
+// MergeRequest is the part of a GitLab merge request runner mode checks.
+type MergeRequest struct {
+	State string
+	// SHA is the head of the merge request's latest diff.
+	SHA             string
+	ProjectID       int
+	SourceProjectID int
+	// Overflow means the diff has more files than GitLab lists.
+	Overflow bool
+}
+
+// ApprovalRule is one rule of a merge request's approval state.
+type ApprovalRule struct {
+	// Name is the CODEOWNERS pattern of a code owner rule.
+	Name              string
+	Section           string
+	CodeOwner         bool
+	ApprovalsRequired int
+	Approved          bool
+	// ApprovedBy counts the rule's eligible approvers who approved.
+	ApprovedBy int
+}
+
+// GitLabAPI is the GitLab access runner mode needs.
+type GitLabAPI interface {
+	// A missing or unreadable dir is an error, never an empty listing.
+	ListDirectoryFiles(ctx context.Context, project, dir, ref string) ([]string, error)
+	// Returns at most maxBytes bytes.
+	GetFile(ctx context.Context, project, file, ref string, maxBytes int64) ([]byte, error)
+	PipelineCreator
+	// Returns ErrNotFound when the pipeline is gone or unreadable.
+	GetPipeline(ctx context.Context, projectID, pipelineID int) (*Pipeline, error)
+	ListPipelineJobs(ctx context.Context, projectID, pipelineID int) ([]Job, error)
+	GetJobArtifact(ctx context.Context, projectID, jobID int, file string, maxBytes int64) ([]byte, error)
+	CancelPipeline(ctx context.Context, projectID, pipelineID int) error
+
+	GetMergeRequest(ctx context.Context, project string, iid int) (*MergeRequest, error)
+	// MergeRequestApproved is GitLab's verdict on all of the merge request's
+	// approval rules.
+	MergeRequestApproved(ctx context.Context, project string, iid int) (bool, error)
+	ListApprovalRules(ctx context.Context, project string, iid int) ([]ApprovalRule, error)
+	// Old and new paths of every file in the merge request's latest diff.
+	ListMergeRequestFiles(ctx context.Context, project string, iid int) ([]string, error)
+
+	// Returns the commit the branch points at.
+	GetBranchCommit(ctx context.Context, project, branch string) (string, error)
+	// Returns the commit the new branch points at. Not retried, like
+	// CreatePipeline.
+	CreateBranch(ctx context.Context, project, branch, sha string) (string, error)
+	// Returns ErrNotFound when the branch is already gone. project is a path
+	// or a numeric ID.
+	DeleteBranch(ctx context.Context, project, branch string) error
+}
+
+// PipelineCreator creates pipelines.
+type PipelineCreator interface {
+	// Not retried: a retry after a lost response could start a second
+	// pipeline.
+	CreatePipeline(ctx context.Context, project, ref string, vars []Variable) (*Pipeline, error)
+}
+
+// PipelineRequest is one runner run TFBuddy asks for.
+type PipelineRequest struct {
+	Project string
+	// Ref is the merge request's source branch. A plan runs there; an apply
+	// runs on a branch TFBuddy creates at SHA.
+	Ref             string
+	Action          string
+	Dir             string
+	Organization    string
+	Workspace       string
+	MergeRequestIID int
+	// SHA is the exact commit the job must run.
+	SHA string
+}
+
+var workspacePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// Validate refuses a request the CI job could misread.
+func (r PipelineRequest) Validate() error {
+	switch {
+	case r.Project == "":
+		return errors.New("no project")
+	case r.Ref == "":
+		return errors.New("no source branch")
+	case r.Action != ActionPlan && r.Action != ActionApply:
+		return fmt.Errorf("action %q is neither plan nor apply", r.Action)
+	case !workspacePattern.MatchString(r.Workspace):
+		return fmt.Errorf("workspace name %q has characters other than letters, digits, - and _", r.Workspace)
+	case r.MergeRequestIID <= 0:
+		return errors.New("no merge request")
+	case !shaPattern.MatchString(strings.ToLower(r.SHA)):
+		return fmt.Errorf("commit %q is not a full SHA", r.SHA)
+	}
+	clean := path.Clean(r.Dir)
+	if r.Dir == "" || clean == "." || clean != strings.TrimSuffix(r.Dir, "/") || path.IsAbs(clean) ||
+		clean == ".." || strings.HasPrefix(clean, "../") {
+		return fmt.Errorf("directory %q is not a clean path inside the repository", r.Dir)
+	}
+	return nil
+}
+
+// Variables returns the TFR_* pipeline variables in a fixed order.
+func (r PipelineRequest) Variables() []Variable {
+	return []Variable{
+		{Key: "TFR_ACTION", Value: r.Action},
+		{Key: "TFR_DIR", Value: path.Clean(r.Dir)},
+		{Key: "TFR_WORKSPACE", Value: r.Workspace},
+		{Key: "TFR_MR_IID", Value: strconv.Itoa(r.MergeRequestIID)},
+		{Key: "TFR_SHA", Value: strings.ToLower(r.SHA)},
+	}
+}

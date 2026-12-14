@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/go-tfe"
 	"github.com/rs/zerolog/log"
 	"github.com/zapier/tfbuddy/internal/config"
+	"github.com/zapier/tfbuddy/pkg/runner"
 	"github.com/zapier/tfbuddy/pkg/runstream"
 	"github.com/zapier/tfbuddy/pkg/terraform_plan"
 	"github.com/zapier/tfbuddy/pkg/tfc_api"
@@ -33,6 +34,9 @@ func getProperTargetedApplyText(rmd runstream.RunMetadata, run *tfe.Run, wsName 
 	}
 }
 func FormatRunStatusCommentBody(ctx context.Context, cfg config.Config, tfc tfc_api.ApiClient, run *tfe.Run, rmd runstream.RunMetadata) (main, toplevel string, resolve bool) {
+	if runner.IsRunID(run.ID) {
+		return formatRunnerRunStatusCommentBody(tfc, run, rmd)
+	}
 	wsName := run.Workspace.Name
 	org := run.Workspace.Organization.Name
 	runUrl := fmt.Sprintf("https://app.terraform.io/app/%s/workspaces/%s/runs/%s", org, wsName, run.ID)

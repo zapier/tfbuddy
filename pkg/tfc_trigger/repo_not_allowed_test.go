@@ -176,6 +176,29 @@ func TestDeclineTFCEvents_MarksLeftoverPendingStatusesSkipped(t *testing.T) {
 	require.NoError(t, trigger.DeclineTFCEvents(context.Background()))
 }
 
+func TestDeclineTFCEvents_MarksLeftoverRunnerStatusSkipped(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{}, t)
+	ts.MockGitClient.EXPECT().GetCommitJobStatuses(gomock.Any(), ts.MetaData.ProjectNameNS, declineSHA).Return([]vcs.CommitJobStatus{
+		declineJobStatus{name: "TFR/apply/service-a", status: "pending"},
+		declineJobStatus{name: "TFR/plan/service-a", status: "success"},
+	}, nil)
+	ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), vcs.WorkspaceStatus{
+		Project:         ts.MetaData.ProjectNameNS,
+		CommitSHA:       declineSHA,
+		MergeRequestIID: ts.MetaData.MRIID,
+		Workspace:       "service-a",
+		Action:          "apply",
+		State:           vcs.CommitStateSkipped,
+		Description:     declineStatus,
+		StatusPrefix:    vcs.RunnerCommitStatusPrefix,
+	}).Return(nil)
+	ts.MockStreamClient.EXPECT().ClaimMergeRequestNotice(gomock.Any()).Return(runstream.MergeRequestNoticeLease{}, false, nil)
+
+	trigger := declineTrigger(t, ts, notAllowedConfig(), tfc_trigger.CommentTrigger)
+	require.NoError(t, trigger.DeclineTFCEvents(context.Background()))
+}
+
 // When the claim store can't be reached, a command still gets its answer,
 // while a push does not risk a comment every time.
 func TestDeclineTFCEvents_ClaimStoreUnavailable(t *testing.T) {

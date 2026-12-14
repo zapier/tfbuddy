@@ -30,9 +30,10 @@ func PresentPlanChangesAsMarkdown(b []byte, tfcUrl string) string {
 	}
 
 	tplData := PlanTemplateData{
-		Changes:      map[string][]*ResourceChange{},
-		Replacements: map[string][]*ResourceChange{},
-		TfcUrl:       tfcUrl,
+		Changes:        map[string][]*ResourceChange{},
+		Replacements:   map[string][]*ResourceChange{},
+		TfcUrl:         tfcUrl,
+		OutputLinkText: TFCOutputLinkText,
 	}
 	for _, chg := range plan.ResourceChanges {
 
@@ -72,10 +73,18 @@ func PresentPlanChangesAsMarkdown(b []byte, tfcUrl string) string {
 		}
 	}
 
+	return RenderPlanTemplate(tplData)
+}
+
+// TFCOutputLinkText is the link text for a Terraform Cloud run.
+const TFCOutputLinkText = "Terraform Cloud Output"
+
+// RenderPlanTemplate renders the plan note body for data.
+func RenderPlanTemplate(data PlanTemplateData) string {
 	t := template.Must(template.New("plan").Parse(string(planTemplate)))
 
 	outputBuffer := &bytes.Buffer{}
-	t.Execute(outputBuffer, tplData)
+	t.Execute(outputBuffer, data)
 	return outputBuffer.String()
 }
 
@@ -148,6 +157,8 @@ type PlanTemplateData struct {
 	ReplacementCount int
 	Replacements     map[string][]*ResourceChange
 	TfcUrl           string
+	// OutputLinkText is the text of the TfcUrl link.
+	OutputLinkText string
 }
 
 type ResourceChange struct {

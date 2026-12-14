@@ -52,9 +52,15 @@ jobs:
 
       - name: Build and push the Docker image
         run: |
+          # Only a plain vX.Y.Z release moves :latest and publishes the chart;
+          # any other tag, such as v0.10.0-rc.1, is built as a pre-release.
+          target=+prerelease
+          if [[ "$GIT_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            target=+release
+          fi
           earthly \
             --push \
-            +release \
+            "$target" \
             --GIT_TAG=${{ env.GIT_RELEASE_TAG }} \
             --GIT_COMMIT=${{ env.GIT_SHA_SHORT }} \
             --CI_REGISTRY_IMAGE=ghcr.io/zapier/tfbuddy \

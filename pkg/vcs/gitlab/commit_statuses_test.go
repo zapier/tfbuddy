@@ -79,6 +79,52 @@ func TestGetCommitJobStatusesPaginates(t *testing.T) {
 	}
 }
 
+// TestGetPipelinesForCommitPaginates guards the apply gate: a full page of
+// runner pipelines must not hide the merge request's failed CI pipeline behind
+// it, or the gate finds no CI and lets the apply through.
+func TestGetPipelinesForCommitPaginates(t *testing.T) {
+	const runnerPipelines = 100
+	var pages []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/pipelines") || r.URL.Query().Get("sha") != "abc123" {
+			t.Logf("unhandled request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		page := r.URL.Query().Get("page")
+		pages = append(pages, page)
+		var result []map[string]any
+		switch page {
+		case "", "1":
+			// Newest first: the runner pipelines TFBuddy created.
+			for i := 0; i < runnerPipelines; i++ {
+				result = append(result, map[string]any{"id": 1000 - i, "sha": "abc123", "source": "api", "status": "success"})
+			}
+			w.Header().Set("X-Next-Page", "2")
+		case "2":
+			result = []map[string]any{{"id": 10, "sha": "abc123", "source": "merge_request_event", "status": "failed"}}
+			w.Header().Set("X-Next-Page", "")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(result); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer srv.Close()
+
+	pipelines, err := newTestClient(t, srv.URL).GetPipelinesForCommit(context.Background(), testProject, "abc123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pipelines) != runnerPipelines+1 {
+		t.Fatalf("expected %d pipelines across both pages, got %d (pages requested: %v)", runnerPipelines+1, len(pipelines), pages)
+	}
+	last := pipelines[len(pipelines)-1]
+	if last.GetID() != 10 || last.GetSource() != "merge_request_event" || last.GetStatus() != "failed" {
+		t.Errorf("expected the failed merge request pipeline from page 2, got id=%d source=%s status=%s", last.GetID(), last.GetSource(), last.GetStatus())
+	}
+}
+
 func TestGetProjectSettingsReadsOnlyAllowMergeIfPipelineSucceeds(t *testing.T) {
 	tests := []struct {
 		name string

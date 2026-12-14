@@ -9,6 +9,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/zapier/tfbuddy/pkg/allow_list"
 	"github.com/zapier/tfbuddy/pkg/comment_actions"
+	"github.com/zapier/tfbuddy/pkg/runner"
 	"github.com/zapier/tfbuddy/pkg/tfc_trigger"
 	"github.com/zapier/tfbuddy/pkg/vcs"
 	gitlab "gitlab.com/gitlab-org/api/client-go"
@@ -282,6 +283,17 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 			candidates = append(candidates, p)
 		}
 	}
+
+	if w.cfg.RunnerEnabled {
+		// A runner pipeline is TFBuddy's own run, not CI. All statuses are
+		// read so every runner pipeline of the commit is found.
+		all, err := w.gl.GetAllCommitJobStatuses(ctx, proj, commitSHA)
+		if err != nil {
+			w.postErrorToMergeRequest(ctx, event, fmt.Errorf("could not get commit statuses from GitlabAPI: %v", err))
+			return false
+		}
+		candidates = withoutRunnerPipelines(candidates, all)
+	}
 	pipeline := vcs.SelectPipelineForCommit(candidates)
 	if pipeline == nil {
 		log.Debug().Str("project", proj).Str("commitSHA", commitSHA).Msg("no CI pipeline for commit, not gating apply")
@@ -303,6 +315,11 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 			continue
 		}
 		if vcs.IsTFBuddyCommitStatus(status) || status.GetAllowFailure() {
+			continue
+		}
+		// A pending TFR/apply status must not block the apply meant to clear
+		// it.
+		if w.cfg.RunnerEnabled && vcs.IsRunnerCommitStatus(status) {
 			continue
 		}
 		if nonBlockingJobStatuses[status.GetStatus()] {
@@ -329,4 +346,25 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 		vcs.DescribePipeline(pipeline), pipeline.GetStatus(), strings.Join(blocking, ", "),
 	))
 	return false
+}
+
+// withoutRunnerPipelines drops API-created pipelines whose tfr job ran. Other
+// pipelines may be real CI, even with a manual or skipped tfr job.
+func withoutRunnerPipelines(pipelines []vcs.ProjectPipeline, statuses []vcs.CommitJobStatus) []vcs.ProjectPipeline {
+	runnerPipelines := map[int]bool{}
+	for _, s := range statuses {
+		if s.GetStatus() == "manual" || s.GetStatus() == "skipped" {
+			continue
+		}
+		if s.GetName() == runner.JobName(runner.ActionPlan) || s.GetName() == runner.JobName(runner.ActionApply) {
+			runnerPipelines[s.GetPipelineID()] = true
+		}
+	}
+	out := make([]vcs.ProjectPipeline, 0, len(pipelines))
+	for _, p := range pipelines {
+		if p.GetSource() != vcs.PipelineSourceAPI || !runnerPipelines[p.GetID()] {
+			out = append(out, p)
+		}
+	}
+	return out
 }

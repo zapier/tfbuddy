@@ -39,5 +39,5 @@
 <b>Plan: </b> {{.ImportCount}} to import, {{.AdditionCount}} to add, {{.ChangeCount}} to change, {{.ReplacementCount}} to replace and {{.DestructionCount}} to destroy.
 </br>
 
-See [Terraform Cloud Output]({{.TfcUrl}}) for more info.
+See [{{.OutputLinkText}}]({{.TfcUrl}}) for more info.
 
