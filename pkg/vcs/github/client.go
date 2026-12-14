@@ -188,16 +188,7 @@ func (c *Client) GetOldRunUrls(ctx context.Context, prID int, fullName string, r
 		}
 
 		runUrl := utils.CaptureSubstring(body, utils.URL_RUN_PREFIX, utils.URL_RUN_SUFFIX)
-		runUrlRaw := utils.CaptureSubstring(runUrl, "[", "]")
-		runUrlSplit := strings.Split(runUrlRaw, "/")
-		commentRunID := ""
-		if len(runUrlSplit) > 0 {
-			commentRunID = runUrlSplit[len(runUrlSplit)-1]
-		} else {
-			log.Warn().Msg("Unable to obtain Terraform cloud run ID. The run URL(s) on the previous comments may be malformed.")
-			commentRunID = runUrl
-			runUrlRaw = runUrl
-		}
+		commentRunID, runLink := utils.ParseRunLink(runUrl)
 
 		ownStatus := runID != "" && commentRunID == runID
 		if superseded {
@@ -213,7 +204,7 @@ func (c *Client) GetOldRunUrls(ctx context.Context, prID int, fullName string, r
 		// Only collect run URL info from comments that match workspace+action.
 		runStatus := utils.CaptureSubstring(body, utils.URL_RUN_STATUS_PREFIX, utils.URL_RUN_SUFFIX)
 		if runUrl != "" && runStatus != "" {
-			oldRunUrls = append(oldRunUrls, fmt.Sprintf("|[%s](%s)|%s|%s|", commentRunID, runUrlRaw, runStatus, comment.CreatedAt))
+			oldRunUrls = append(oldRunUrls, fmt.Sprintf("|[%s](%s)|%s|%s|", commentRunID, runLink, runStatus, comment.CreatedAt))
 		}
 
 		oldRunBlockTest := utils.CaptureSubstring(body, utils.URL_RUN_GROUP_PREFIX, utils.URL_RUN_GROUP_SUFFIX)

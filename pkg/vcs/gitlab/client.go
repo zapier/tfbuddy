@@ -349,19 +349,10 @@ func (c *GitlabClient) GetOldRunUrls(ctx context.Context, mrIID int, project str
 				continue
 			}
 			runUrl := utils.CaptureSubstring(note.Body, utils.URL_RUN_PREFIX, utils.URL_RUN_SUFFIX)
-			runUrlRaw := utils.CaptureSubstring(runUrl, "[", "]")
-			runUrlSplit := strings.Split(runUrlRaw, "/")
-			runID := ""
-			if len(runUrlSplit) > 0 {
-				runID = runUrlSplit[len(runUrlSplit)-1]
-			} else {
-				log.Warn().Msg("Unable to obtain Terraform cloud run ID. The run URL(s) on the previous comments may be malformed.")
-				runID = runUrl
-				runUrlRaw = runUrl
-			}
+			runID, runLink := utils.ParseRunLink(runUrl)
 			runStatus := utils.CaptureSubstring(note.Body, utils.URL_RUN_STATUS_PREFIX, utils.URL_RUN_SUFFIX)
 			if runUrl != "" && runStatus != "" {
-				oldRunUrls = append(oldRunUrls, fmt.Sprintf("|[%s](%s)|%s|%s|", runID, runUrlRaw, utils.FormatStatus(runStatus), note.CreatedAt))
+				oldRunUrls = append(oldRunUrls, fmt.Sprintf("|[%s](%s)|%s|%s|", runID, runLink, utils.FormatStatus(runStatus), note.CreatedAt))
 			}
 
 			oldRunBlockTest := utils.CaptureSubstring(note.Body, utils.URL_RUN_GROUP_PREFIX, utils.URL_RUN_GROUP_SUFFIX)

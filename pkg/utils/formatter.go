@@ -46,6 +46,22 @@ func ParseTFBuddyMarker(body string) (workspace, action string, found bool) {
 	return parts[0], parts[1], true
 }
 
+// ParseRunLink splits the `[text](url)` value of a Run URL line into the run
+// ID and the link target. Notes written as `[url](url)` give the ID from the
+// last path segment; a value with no target uses the text as the URL.
+func ParseRunLink(link string) (runID, url string) {
+	text := CaptureSubstring(link, "[", "]")
+	if text == "" {
+		// A value without a closing bracket is still a URL.
+		text = strings.TrimSuffix(strings.TrimPrefix(link, "["), ")")
+	}
+	url = CaptureSubstring(link, "](", ")")
+	if url == "" {
+		url = text
+	}
+	return text[strings.LastIndex(text, "/")+1:], url
+}
+
 func CaptureSubstring(body string, prefix string, suffix string) string {
 	startIndex := strings.Index(body, prefix)
 	if startIndex == -1 {
