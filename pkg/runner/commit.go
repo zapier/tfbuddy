@@ -207,7 +207,9 @@ func (c *Client) deleteBranch(ctx context.Context, project, branch string) {
 }
 
 // ReleaseRef deletes the branch an apply ran on once its job has finished.
-// The branch stays while the job may still fetch it.
+// The branch stays while the job may still fetch it, whatever the pipeline's
+// status says: TFBuddy's own failed status can finish the pipeline while the
+// job still waits for its resource group.
 func (c *Client) ReleaseRef(ctx context.Context, runID string) error {
 	projectID, pipelineID, err := ParseRunID(runID)
 	if err != nil {
@@ -223,14 +225,15 @@ func (c *Client) ReleaseRef(ctx context.Context, runID string) error {
 	if !IsPinnedBranch(p.Ref) {
 		return nil
 	}
-	if !finishedStatuses[p.Status] {
-		job, err := c.job(ctx, projectID, pipelineID, ActionApply)
-		if err != nil {
-			return err
-		}
-		if job == nil || !finishedStatuses[job.Status] {
-			return fmt.Errorf("pipeline %d is still %s, so branch %s stays", pipelineID, p.Status, p.Ref)
-		}
+	job, err := c.job(ctx, projectID, pipelineID, ActionApply)
+	if err != nil {
+		return err
+	}
+	switch {
+	case job != nil && !finishedStatuses[job.Status]:
+		return fmt.Errorf("the %s job of pipeline %d is still %s, so branch %s stays", JobName(ActionApply), pipelineID, job.Status, p.Ref)
+	case job == nil && !finishedStatuses[p.Status]:
+		return fmt.Errorf("pipeline %d is still %s and has no %s job yet, so branch %s stays", pipelineID, p.Status, JobName(ActionApply), p.Ref)
 	}
 	err = c.api.DeleteBranch(ctx, strconv.Itoa(projectID), p.Ref)
 	if err != nil && !errors.Is(err, ErrNotFound) {

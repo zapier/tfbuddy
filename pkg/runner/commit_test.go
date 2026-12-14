@@ -212,11 +212,16 @@ func TestReleaseRef(t *testing.T) {
 		wantDelete bool
 		wantErr    string
 	}{
-		{name: "finished apply", pipeline: Pipeline{Ref: pinnedBranch, Status: "success"}, wantDelete: true},
+		{name: "finished apply", pipeline: Pipeline{Ref: pinnedBranch, Status: "success"},
+			jobs: []Job{{ID: 1, Name: "tfr:apply", Status: "success"}}, wantDelete: true},
 		{name: "job done, pipeline catching up", pipeline: Pipeline{Ref: pinnedBranch, Status: "running"},
 			jobs: []Job{{ID: 1, Name: "tfr:apply", Status: "failed"}}, wantDelete: true},
 		{name: "still running", pipeline: Pipeline{Ref: pinnedBranch, Status: "running"},
-			jobs: []Job{{ID: 1, Name: "tfr:apply", Status: "running"}}, wantErr: "still running"},
+			jobs: []Job{{ID: 1, Name: "tfr:apply", Status: "running"}}, wantErr: "is still running"},
+		{name: "pipeline failed while the job waits for its resource group", pipeline: Pipeline{Ref: pinnedBranch, Status: "failed"},
+			jobs: []Job{{ID: 1, Name: "tfr:apply", Status: "waiting_for_resource"}}, wantErr: "is still waiting_for_resource"},
+		{name: "no job yet", pipeline: Pipeline{Ref: pinnedBranch, Status: "created"}, wantErr: "has no tfr:apply job yet"},
+		{name: "pipeline finished without the job", pipeline: Pipeline{Ref: pinnedBranch, Status: "failed"}, wantDelete: true},
 		{name: "not a pinned branch", pipeline: Pipeline{Ref: "runner-migration", Status: "success"}},
 		{name: "pipeline gone", getErr: ErrNotFound},
 		{name: "branch already gone", pipeline: Pipeline{Ref: pinnedBranch, Status: "canceled"}, deleteErr: ErrNotFound, wantDelete: true},
