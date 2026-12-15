@@ -735,22 +735,20 @@ func (t *TFCTrigger) SkipTFCEvents(ctx context.Context, reason string) (*Trigger
 			})
 			continue
 		}
-		if b, ok := t.runnerBackend(); ok {
-			runnerMode, err := t.runnerModeFor(ctx, b, ws)
-			if err != nil {
-				t.postRunnerStatusForAction(ctx, ws, PlanAction, vcs.CommitStateFailed, err.Error())
-				status.Errored = append(status.Errored, &ErroredWorkspace{Name: ws.Name, Error: err.Error()})
-				continue
-			}
-			if runnerMode {
-				// Only the plan: the pending plan already holds the merge
-				// request until someone plans, and a runner plan without
-				// changes posts no apply status that would clear an apply
-				// placeholder. A plan with changes asks for the apply.
-				t.postRunnerStatusForAction(ctx, ws, PlanAction, vcs.CommitStatePending, reason)
-				status.Executed = append(status.Executed, ws.Name)
-				continue
-			}
+		runner, err := t.runnerTakesWorkspace(ctx, ws)
+		if err != nil {
+			t.postRunnerStatusForAction(ctx, ws, PlanAction, vcs.CommitStateFailed, err.Error())
+			status.Errored = append(status.Errored, &ErroredWorkspace{Name: ws.Name, Error: err.Error()})
+			continue
+		}
+		if runner {
+			// Only the plan: the pending plan already holds the merge request
+			// until someone plans, and a runner plan without changes posts no
+			// apply status that would clear an apply placeholder. A plan with
+			// changes asks for the apply.
+			t.postRunnerStatusForAction(ctx, ws, PlanAction, vcs.CommitStatePending, reason)
+			status.Executed = append(status.Executed, ws.Name)
+			continue
 		}
 		t.postPendingStatusForAction(ctx, ws, PlanAction, reason)
 		t.postPendingStatusForAction(ctx, ws, ApplyAction, reason)
@@ -791,13 +789,13 @@ func (t *TFCTrigger) postPendingStatusForAction(ctx context.Context, ws *TFCWork
 // delivery is ACKed and never redelivered, and without this the merge request
 // event path would disclose nothing at all.
 func (t *TFCTrigger) postWorkspaceStatusForAll(ctx context.Context, workspaces []*TFCWorkspace, state vcs.CommitState, description string) {
-	runnerRoots := t.runnerRoots(ctx, workspaces)
+	runnerWorkspaces := t.runnerWorkspaces(ctx, workspaces)
 	// These writes are back to back with no work between them, so one budget
 	// covers the batch.
 	ctx, cancel := context.WithTimeout(ctx, statusWriteBudget)
 	defer cancel()
 	for _, ws := range workspaces {
-		if runnerRoots[ws.Name] {
+		if runnerWorkspaces[ws.Name] {
 			t.postRunnerWorkspaceStatus(ctx, ws, state, description)
 			continue
 		}
@@ -814,6 +812,11 @@ func (t *TFCTrigger) postWorkspaceStatusForAll(ctx context.Context, workspaces [
 // minutes and a shared deadline would expire before later workspaces got to
 // report at all.
 const statusWriteBudget = 3 * time.Second
+
+// tfcQueuedInTerraformCloud describes a workspace the runner does not run while
+// runner mode is on: its run is starting in Terraform Cloud, which the merge
+// request's pipeline has no job for.
+const tfcQueuedInTerraformCloud = "queued in Terraform Cloud"
 
 // postWorkspaceStatus publishes a terminal TFC/<action>/<workspace> commit
 // status. Every workspace TFBuddy declines to run must leave one behind,
@@ -1085,17 +1088,30 @@ func (t *TFCTrigger) triggerRunForWorkspace(ctx context.Context, cfgWS *TFCWorks
 		return nil
 	}
 
-	if b, ok := t.runnerBackend(); ok {
-		runnerMode, err := t.runnerModeFor(ctx, b, cfgWS)
-		if err != nil {
-			t.postRunnerWorkspaceStatus(ctx, cfgWS, vcs.CommitStateFailed, err.Error())
-			t.noteRunnerDetectionFailure(ctx, cfgWS, err)
-			return &runnerDispatchError{err: err}
-		}
-		if runnerMode {
-			return t.triggerRunnerRunForWorkspace(ctx, b, cfgWS, mr)
-		}
-		if t.GetAction() == ApplyAction {
+	b, _ := t.runnerBackend()
+	runnerEnabled := t.appCfg.RunnerEnabled
+	runner, runnerErr := t.runnerTakesWorkspace(ctx, cfgWS)
+	if runnerErr != nil {
+		// Nothing may run: runner mode is on where it is not implemented, or a
+		// workspace on the runner list has a backend TFBuddy cannot read, which
+		// Terraform Cloud would plan against the state it has moved away from.
+		t.postRunnerWorkspaceStatus(ctx, cfgWS, vcs.CommitStateFailed, runnerErr.Error())
+		t.noteRunnerDetectionFailure(ctx, cfgWS, runnerErr)
+		return &runnerDispatchError{err: runnerErr}
+	}
+	if runner {
+		return t.triggerRunnerRunForWorkspace(ctx, b, cfgWS, mr)
+	}
+	if runnerEnabled {
+		// Terraform Cloud runs this workspace, so the merge request's pipeline
+		// has no job for it. Pending, not skipped: the run is starting, and a
+		// reader of the pipeline should not be told the workspace is not run.
+		// The apply gate ignores every TFC/ status by design
+		// (IsTFBuddyCommitStatus), so this neither holds nor opens it.
+		t.postWorkspaceStatus(ctx, cfgWS, vcs.CommitStatePending, tfcQueuedInTerraformCloud)
+		// The runner lock only exists when a runner backend is wired, which it
+		// never is for GitHub.
+		if t.GetAction() == ApplyAction && b != nil {
 			if err := t.checkRunnerLockForTFCApply(ctx, b, cfgWS); err != nil {
 				return err
 			}
@@ -1224,10 +1240,15 @@ func (t *TFCTrigger) triggerRunForWorkspace(ctx context.Context, cfgWS *TFCWorks
 		}
 	}
 	// create a new Merge Request discussion thread where status updates will be nested
+	note := fmt.Sprintf("Starting TFC %v for Workspace: `%s/%s`.\n", t.GetAction(), org, wsName)
+	if runnerEnabled {
+		// Runner mode is on, so say which engine runs the workspace rather than
+		// leave a reader wondering whether the runner was supposed to.
+		note = fmt.Sprintf("Skipping the runner %v for Workspace: `%s/%s`; Terraform Cloud runs it.\n", t.GetAction(), org, wsName)
+	}
 	disc, err := t.gl.CreateMergeRequestDiscussion(ctx, mr.GetInternalID(),
 		t.GetProjectNameWithNamespace(),
-		fmt.Sprintf("Starting TFC %v for Workspace: `%s/%s`.\n", t.GetAction(), org, wsName)+
-			utils.FormatTFBuddyMarker(wsName, t.GetAction().String()),
+		note+utils.FormatTFBuddyMarker(wsName, t.GetAction().String()),
 	)
 	if err != nil {
 		return fmt.Errorf("could not create MR discussion thread for TFC run status updates. %w", err)

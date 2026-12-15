@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-tfe"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -159,9 +160,31 @@ func newRunnerTest(t *testing.T) *runnerTest {
 	return newRunnerTestWorkspaces(t, "service-tfbuddy")
 }
 
+// runnerModeOn turns runner mode on for one test. It is the setting the server
+// reads, not the router it wires either way.
+func runnerModeOn(t *testing.T) {
+	t.Helper()
+	viper.Reset()
+	config.Init()
+	viper.Set(config.KeyRunnerEnabled, true)
+	config.Reload()
+	t.Cleanup(func() { viper.Reset(); config.Init(); config.Reload() })
+}
+
+// runnerModeOff is the same for a TFBuddy with no runner, whose client is still
+// a router.
+func runnerModeOff(t *testing.T) {
+	t.Helper()
+	viper.Reset()
+	config.Init()
+	config.Reload()
+	t.Cleanup(func() { viper.Reset(); config.Init(); config.Reload() })
+}
+
 // newRunnerTestWorkspaces configures one changed workspace per name; the
 // first is in runnerDir.
 func newRunnerTestWorkspaces(t *testing.T, names ...string) *runnerTest {
+	runnerModeOn(t)
 	ws := &tfc_trigger.ProjectConfig{}
 	var modified []string
 	for i, name := range names {
@@ -231,6 +254,30 @@ func (rt *runnerTest) trigger(opts tfc_trigger.TFCTriggerOptions) tfc_trigger.Tr
 	return tfc_trigger.NewTFCTrigger(config.C, rt.suite.MockGitClient, rt.fake, rt.suite.MockStreamClient, cfg)
 }
 
+// triggerWithoutRunner runs a plan on a TFBuddy with runner mode off: the
+// Terraform Cloud client is the plain one, so nothing can read a workspace
+// backend through the runner.
+func (rt *runnerTest) triggerWithoutRunner(t *testing.T, action tfc_trigger.TriggerAction) *tfc_trigger.TriggeredTFCWorkspaces {
+	t.Helper()
+	runnerModeOff(t)
+	rt.suite.InitTestSuite()
+	cfg, err := tfc_trigger.NewTFCTriggerConfig(&tfc_trigger.TFCTriggerOptions{
+		Action:                   action,
+		TriggerSource:            tfc_trigger.CommentTrigger,
+		VcsProvider:              "gitlab",
+		Branch:                   rt.suite.MetaData.SourceBranch,
+		ProjectNameWithNamespace: "zapier/tfbuddy",
+		MergeRequestIID:          101,
+		CommitSHA:                runnerSHA,
+	})
+	require.NoError(t, err)
+	trigger := tfc_trigger.NewTFCTrigger(config.C, rt.suite.MockGitClient, rt.suite.MockApiClient, rt.suite.MockStreamClient, cfg)
+	result, err := trigger.TriggerTFCEvents(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	return result
+}
+
 func (rt *runnerTest) runnerStatuses() (tfr, tfc []vcs.WorkspaceStatus) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
@@ -282,6 +329,49 @@ func TestRunnerMode_PlanS3RootRunsPipeline(t *testing.T) {
 	assert.Equal(t, "plan", rmd.GetAction())
 	assert.Equal(t, runnerSHA, rmd.GetCommitSHA())
 	assert.Empty(t, rt.fake.locks.holder("zapier-test", "service-tfbuddy"), "a plan takes no lock")
+}
+
+// A workspace on Terraform Cloud, in a merge request that also changes a
+// runner workspace, is not run by the pipeline. Its status list entry says the run
+// is skipped, instead of the workspace staying absent until Terraform Cloud
+// reports on the run it created.
+func TestRunnerMode_TFCWorkspaceIsPending(t *testing.T) {
+	rt := newRunnerTestWorkspaces(t, "service-tfbuddy", "service-tfbuddy-staging")
+	rt.fake.settings = &runner.Settings{Enabled: true, Workspaces: []string{"zapier-test/service-tfbuddy"}}
+	rt.expectStart("plan")
+
+	rt.suite.MockGitClient.EXPECT().CreateMergeRequestDiscussion(gomock.Any(), rt.suite.MetaData.MRIID, rt.suite.MetaData.ProjectNameNS,
+		"Skipping the runner plan for Workspace: `zapier-test/service-tfbuddy-staging`; Terraform Cloud runs it.\n<!-- tfbuddy:ws=service-tfbuddy-staging:action=plan -->").
+		Return(rt.suite.MockGitDisc, nil)
+	rt.suite.MockApiClient.EXPECT().GetWorkspaceByName(gomock.Any(), "zapier-test", "service-tfbuddy-staging").
+		Return(&tfe.Workspace{Name: "service-tfbuddy-staging", Organization: &tfe.Organization{Name: "zapier-test"}}, nil)
+	rt.suite.MockApiClient.EXPECT().CreateRunFromSource(gomock.Any(), gomock.Any()).Return(&tfe.Run{
+		ID:                   "run-abcdefghijklmnop",
+		Workspace:            &tfe.Workspace{Name: "service-tfbuddy-staging", Organization: &tfe.Organization{Name: "zapier-test"}},
+		ConfigurationVersion: &tfe.ConfigurationVersion{Speculative: true},
+	}, nil)
+	task := mocks.NewMockRunPollingTask(rt.ctrl)
+	task.EXPECT().Schedule(gomock.Any()).Return(nil).AnyTimes()
+	rt.suite.MockStreamClient.EXPECT().NewTFRunPollingTask(gomock.Any(), time.Second).Return(task).AnyTimes()
+	rt.suite.MockStreamClient.EXPECT().AddRunMeta(gomock.Any()).Return(nil).AnyTimes()
+
+	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.CommentTrigger}).
+		TriggerTFCEvents(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, result.Errored)
+	assert.ElementsMatch(t, []string{"service-tfbuddy", "service-tfbuddy-staging"}, result.Executed,
+		"discovery order is not stable")
+
+	require.Len(t, rt.fake.started, 1, "only the runner workspace gets a pipeline")
+	assert.Equal(t, "service-tfbuddy", rt.fake.started[0].Workspace)
+
+	tfr, tfc := rt.runnerStatuses()
+	assert.Empty(t, tfr, "the runner workspace's statuses come from its run events")
+	require.Len(t, tfc, 1)
+	assert.Equal(t, "service-tfbuddy-staging", tfc[0].Workspace)
+	assert.Equal(t, "plan", tfc[0].Action)
+	assert.Equal(t, vcs.CommitStatePending, tfc[0].State, "pending holds a merge gate; skipped would open it")
+	assert.Equal(t, "queued in Terraform Cloud", tfc[0].Description)
 }
 
 func TestRunnerMode_ApplyTakesLockAndPollsForAutoMerge(t *testing.T) {
@@ -524,8 +614,17 @@ func TestRunnerMode_TargetAndVersionRefused(t *testing.T) {
 }
 
 func expectTFCPlan(rt *runnerTest) {
-	rt.suite.MockGitClient.EXPECT().CreateMergeRequestDiscussion(gomock.Any(), 101, "zapier/tfbuddy",
-		"Starting TFC plan for Workspace: `zapier-test/service-tfbuddy`.\n<!-- tfbuddy:ws=service-tfbuddy:action=plan -->").
+	expectTFCPlanNote(rt, "Starting TFC plan for Workspace: `zapier-test/service-tfbuddy`.\n<!-- tfbuddy:ws=service-tfbuddy:action=plan -->")
+}
+
+// expectSkippedTFCPlan is expectTFCPlan for a Terraform Cloud backend while runner
+// mode is on: the note says the runner does not run it.
+func expectSkippedTFCPlan(rt *runnerTest) {
+	expectTFCPlanNote(rt, "Skipping the runner plan for Workspace: `zapier-test/service-tfbuddy`; Terraform Cloud runs it.\n<!-- tfbuddy:ws=service-tfbuddy:action=plan -->")
+}
+
+func expectTFCPlanNote(rt *runnerTest, note string) {
+	rt.suite.MockGitClient.EXPECT().CreateMergeRequestDiscussion(gomock.Any(), 101, "zapier/tfbuddy", note).
 		Return(rt.suite.MockGitDisc, nil)
 	rt.suite.MockApiClient.EXPECT().CreateRunFromSource(gomock.Any(), gomock.Any()).Return(&tfe.Run{
 		ID:                   "run-abcdefghijklmnop",
@@ -618,7 +717,7 @@ func TestRunnerMode_CloudBackendStaysOnTFC(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			rt := newRunnerTest(t)
 			rt.fake.detection = d
-			expectTFCPlan(rt)
+			expectSkippedTFCPlan(rt)
 
 			result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.CommentTrigger}).
 				TriggerTFCEvents(context.Background())
@@ -630,10 +729,12 @@ func TestRunnerMode_CloudBackendStaysOnTFC(t *testing.T) {
 	}
 }
 
-func TestRunnerMode_UnlistedWorkspaceIsNeverDetected(t *testing.T) {
+// A workspace off the runner list is Terraform Cloud's: the runner reads no
+// backend for it and posts nothing of its own in front of the run.
+func TestRunnerMode_UnlistedWorkspaceIsNotRead(t *testing.T) {
 	rt := newRunnerTest(t)
 	rt.fake.listed = false
-	expectTFCPlan(rt)
+	expectSkippedTFCPlan(rt)
 
 	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.CommentTrigger}).
 		TriggerTFCEvents(context.Background())
@@ -641,6 +742,35 @@ func TestRunnerMode_UnlistedWorkspaceIsNeverDetected(t *testing.T) {
 	assert.Empty(t, result.Errored)
 	assert.Empty(t, rt.fake.detected, "no GitLab reads for a workspace off the runner list")
 	assert.Empty(t, rt.fake.started)
+}
+
+// A Terraform Cloud workspace is untouched by the check, runner mode or not.
+func TestRunnerMode_OffLeavesTFCWorkspacesAlone(t *testing.T) {
+	rt := newRunnerTest(t)
+	expectTFCPlan(rt)
+
+	result := rt.triggerWithoutRunner(t, tfc_trigger.PlanAction)
+	assert.Empty(t, result.Errored)
+	assert.Equal(t, []string{"service-tfbuddy"}, result.Executed)
+	_, tfc := rt.runnerStatuses()
+	assert.Empty(t, tfc, "no status of ours for a workspace Terraform Cloud runs")
+}
+
+// A router without the setting means runner mode is off: Terraform Cloud runs
+// the workspace, with no status of ours in front of it.
+func TestRunnerMode_RouterWithoutTheSettingIsOff(t *testing.T) {
+	rt := newRunnerTest(t)
+	runnerModeOff(t)
+	rt.fake.listed = true
+	expectTFCPlan(rt)
+
+	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.CommentTrigger}).
+		TriggerTFCEvents(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, result.Errored)
+	assert.Equal(t, []string{"service-tfbuddy"}, result.Executed)
+	_, tfc := rt.runnerStatuses()
+	assert.Empty(t, tfc, "no status of ours: the run updater reports it")
 }
 
 func TestRunnerMode_WorkspaceList(t *testing.T) {
@@ -665,7 +795,7 @@ func TestRunnerMode_WorkspaceList(t *testing.T) {
 				settings := runner.NewSettings(cfg)
 				rt.fake.settings = &settings
 				rt.fake.detection = d
-				toRunner := eligible[listName] && d.Runner()
+				toRunner := eligible[listName] && d.S3()
 				if toRunner {
 					rt.noTFC()
 					rt.expectStart("plan")
@@ -674,7 +804,7 @@ func TestRunnerMode_WorkspaceList(t *testing.T) {
 					task.EXPECT().Schedule(gomock.Any()).Return(nil)
 					rt.suite.MockStreamClient.EXPECT().NewTFRunPollingTask(gomock.Any(), time.Second).Return(task)
 				} else {
-					expectTFCPlan(rt)
+					expectSkippedTFCPlan(rt)
 				}
 
 				result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.CommentTrigger}).
@@ -698,6 +828,7 @@ func TestRunnerMode_WorkspaceList(t *testing.T) {
 
 func TestRunnerMode_GitHubNeverUsesRunner(t *testing.T) {
 	rt := newRunnerTest(t)
+	runnerModeOff(t)
 	expectTFCPlan(rt)
 	rt.suite.InitTestSuite()
 	cfg, err := tfc_trigger.NewTFCTriggerConfig(&tfc_trigger.TFCTriggerOptions{
@@ -752,7 +883,7 @@ func TestRunnerMode_CleanupReleasesThisMRsLock(t *testing.T) {
 		TriggerCleanupEvent(context.Background())
 	require.NoError(t, err)
 	assert.Empty(t, rt.fake.locks.holder("zapier-test", "service-tfbuddy"))
-	assert.Len(t, rt.fake.detected, 1, "the root is still s3, so there is no TFC lock to release")
+	assert.Len(t, rt.fake.detected, 1, "the backend is still s3, so there is no TFC lock to release")
 }
 
 func TestRunnerMode_CleanupReleasesBothLocksAfterMovingBackToTFC(t *testing.T) {
@@ -787,7 +918,7 @@ func TestRunnerMode_CleanupLeavesOtherMRsLock(t *testing.T) {
 		TriggerCleanupEvent(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, "mr:zapier/tfbuddy!1010", rt.fake.locks.holder("zapier-test", "service-tfbuddy"))
-	assert.Len(t, rt.fake.detected, 1, "the root is still s3, so the TFC cleanup is skipped")
+	assert.Len(t, rt.fake.detected, 1, "the backend is still s3, so the TFC cleanup is skipped")
 }
 
 func TestRunnerMode_CleanupOfTFCRootUsesTags(t *testing.T) {
@@ -814,7 +945,7 @@ func TestRunnerMode_CleanupOfTFCRootWithLocksDown(t *testing.T) {
 	rt.suite.MockGitMR.EXPECT().GetState().Return("merged").AnyTimes()
 	err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.MergeRequestEventTrigger}).
 		TriggerCleanupEvent(context.Background())
-	require.NoError(t, err, "a root on Terraform Cloud is cleaned up there even when the runner locks can't be read")
+	require.NoError(t, err, "a workspace on Terraform Cloud is cleaned up there even when the runner locks can't be read")
 	assert.Len(t, rt.fake.detected, 1)
 }
 
@@ -836,8 +967,31 @@ func TestRunnerMode_CleanupOfS3RootWithLocksDownReportsError(t *testing.T) {
 	assert.Contains(t, comment, "could not release the runner lock on service-tfbuddy")
 }
 
+// Runner mode runs pipelines in the merge request's project, which only GitLab
+// offers. A shared configuration that turns it on for the GitHub hooks must fail
+// the workspace, not skip it or plan it on the wrong backend.
+func TestRunnerMode_GitHubWithTheSettingOnFails(t *testing.T) {
+	rt := newRunnerTest(t)
+	runnerModeOn(t)
+	rt.suite.InitTestSuite()
+	cfg, err := tfc_trigger.NewTFCTriggerConfig(&tfc_trigger.TFCTriggerOptions{
+		Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.CommentTrigger, VcsProvider: "github",
+		Branch: rt.suite.MetaData.SourceBranch, ProjectNameWithNamespace: "zapier/tfbuddy", MergeRequestIID: 101, CommitSHA: runnerSHA,
+	})
+	require.NoError(t, err)
+	trigger := tfc_trigger.NewTFCTrigger(config.C, rt.suite.MockGitClient, rt.suite.MockApiClient, rt.suite.MockStreamClient, cfg)
+
+	result, err := trigger.TriggerTFCEvents(context.Background())
+	require.NoError(t, err)
+	require.Len(t, result.Errored, 1, "the workspace fails instead of running")
+	assert.Contains(t, result.Errored[0].Error, "runner mode is not implemented for github")
+	assert.Empty(t, result.Executed)
+	assert.Empty(t, rt.fake.started)
+}
+
 func TestRunnerMode_PlainTFCClientIsUnchanged(t *testing.T) {
 	rt := newRunnerTest(t)
+	runnerModeOff(t)
 	expectTFCPlan(rt)
 	rt.suite.InitTestSuite()
 	cfg, err := tfc_trigger.NewTFCTriggerConfig(&tfc_trigger.TFCTriggerOptions{

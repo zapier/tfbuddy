@@ -116,7 +116,7 @@ func TestRunnerMode_RunnerFilesDoNotTouchTFCWorkspaces(t *testing.T) {
 	rt := newRunnerTest(t)
 	rt.fake.detection = runner.Detection{Backend: "remote", File: "terraform.tf"}
 	rt.fake.filesErr = runnerFilesRefusal()
-	expectTFCPlan(rt)
+	expectSkippedTFCPlan(rt)
 
 	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.CommentTrigger}).
 		TriggerTFCEvents(context.Background())

@@ -16,8 +16,10 @@ import (
 	"github.com/zapier/tfbuddy/pkg/vcs"
 )
 
-// runnerBackend reports whether the server wired runner mode in; it never does
-// for GitHub.
+// runnerBackend reports whether a runner-aware client is wired in; it never is
+// for GitHub. It answers "can TFBuddy read roots through the runner", not "is
+// runner mode on": the server wires a router either way, so use appCfg for
+// enablement.
 func (t *TFCTrigger) runnerBackend() (runner.Backend, bool) {
 	if t.GetVcsProvider() != "gitlab" {
 		return nil, false
@@ -26,10 +28,30 @@ func (t *TFCTrigger) runnerBackend() (runner.Backend, bool) {
 	return b, ok
 }
 
-// A listed root whose backend can't be read is not run at all: Terraform Cloud
-// would use the old state.
-func (t *TFCTrigger) runnerModeFor(ctx context.Context, b runner.Backend, ws *TFCWorkspace) (bool, error) {
-	if !b.IsRunnerWorkspace(ws.Organization, ws.Name) {
+// runnerTakesWorkspace reports whether the runner runs this workspace, and is
+// the only question the trigger asks. Anything it does not take goes to
+// Terraform Cloud, which is the default: whether Terraform Cloud can run it is
+// Terraform Cloud's business, not the runner's.
+//
+// An error means nothing may run: runner mode is switched on where it is not
+// implemented (GitHub), or a workspace on the runner list declares a backend
+// TFBuddy cannot read, which Terraform Cloud would plan against the state the
+// backend has moved away from.
+func (t *TFCTrigger) runnerTakesWorkspace(ctx context.Context, ws *TFCWorkspace) (bool, error) {
+	if t.appCfg.RunnerEnabled && t.GetVcsProvider() != "gitlab" {
+		// Runner mode runs pipelines in the merge request's project, which only
+		// the GitLab client can do. A shared configuration can turn the setting
+		// on for the GitHub hooks too, so say so instead of planning the
+		// workspace on an engine that cannot run it.
+		return false, fmt.Errorf(
+			"runner mode is not implemented for %s, so workspace %s cannot run; set TFBUDDY_RUNNER_ENABLED=false. %w",
+			t.GetVcsProvider(), ws.Name, utils.ErrPermanent)
+	}
+	b, _ := t.runnerBackend()
+	// Enablement is the setting, not the router: the GitLab server wires a
+	// runner router even with runner mode off, so a router says nothing about
+	// whether this TFBuddy runs pipelines.
+	if !t.appCfg.RunnerEnabled || b == nil || !b.IsRunnerWorkspace(ws.Organization, ws.Name) {
 		return false, nil
 	}
 	d, err := b.DetectBackend(ctx, t.GetProjectNameWithNamespace(), ws.Dir, t.GetCommitSHA())
@@ -37,24 +59,25 @@ func (t *TFCTrigger) runnerModeFor(ctx context.Context, b runner.Backend, ws *TF
 		return false, fmt.Errorf("could not tell whether workspace %s runs in runner mode: %w", ws.Name, err)
 	}
 	log.Info().Str("ws", ws.Name).Str("dir", ws.Dir).Str("sha", t.GetCommitSHA()).
-		Str("backend", d.String()).Bool("runner", d.Runner()).Msg("detected the root's backend")
-	return d.Runner(), nil
+		Str("backend", d.String()).Bool("s3", d.S3()).Msg("detected the workspace's backend")
+	return d.S3(), nil
 }
 
-// runnerRoots reports which workspaces run in runner mode, so their failure
-// statuses are TFR/ ones that a later runner run replaces. A root whose
-// backend can't be read counts as one.
-func (t *TFCTrigger) runnerRoots(ctx context.Context, workspaces []*TFCWorkspace) map[string]bool {
-	b, ok := t.runnerBackend()
-	if !ok {
+// runnerWorkspaces reports which workspaces the runner is responsible for, so
+// their failure statuses are TFR/ ones that a later runner run replaces. A
+// workspace on the runner list whose backend cannot be read counts as one.
+func (t *TFCTrigger) runnerWorkspaces(ctx context.Context, workspaces []*TFCWorkspace) map[string]bool {
+	if _, ok := t.runnerBackend(); !ok {
 		return nil
 	}
-	roots := map[string]bool{}
+	listed := map[string]bool{}
 	for _, ws := range workspaces {
-		runnerMode, err := t.runnerModeFor(ctx, b, ws)
-		roots[ws.Name] = err != nil || runnerMode
+		runner, err := t.runnerTakesWorkspace(ctx, ws)
+		if runner || err != nil {
+			listed[ws.Name] = true
+		}
 	}
-	return roots
+	return listed
 }
 
 // noteRunnerDetectionFailure posts the detection error on an automatic event,
@@ -373,25 +396,29 @@ func (t *TFCTrigger) cleanupRunnerWorkspace(ctx context.Context, b runner.Backen
 	if !b.IsRunnerWorkspace(ws.Organization, ws.Name) {
 		return false, false, nil
 	}
+	// runsInRunner re-reads the backend: cleanup runs long after the run, and
+	// the merge request may have moved the workspace back to Terraform Cloud
+	// since.
+	runsInRunner := func() (bool, error) { return t.runnerTakesWorkspace(ctx, ws) }
 	released, err = t.releaseRunnerLock(b.Locks(), ws, mrIID)
 	if err != nil {
-		// The root is on Terraform Cloud, so its Terraform Cloud lock still
+		// The workspace is on Terraform Cloud, so its Terraform Cloud lock still
 		// needs releasing.
-		if runnerMode, derr := t.runnerModeFor(ctx, b, ws); derr == nil && !runnerMode {
-			log.Warn().Err(err).Str("ws", ws.Name).Msg("could not check the runner lock; the root is not in runner mode, so cleaning up in Terraform Cloud")
+		if runnerMode, derr := runsInRunner(); derr == nil && !runnerMode {
+			log.Warn().Err(err).Str("ws", ws.Name).Msg("could not check the runner lock; the workspace is not in runner mode, so cleaning up in Terraform Cloud")
 			return false, false, nil
 		}
 		return false, true, fmt.Errorf("could not release the runner lock on %s. %w", ws.Name, err)
 	}
 	if released {
-		// The MR may have moved the root back to Terraform Cloud and applied
+		// The MR may have moved the workspace back to Terraform Cloud and applied
 		// there too.
-		if runnerMode, derr := t.runnerModeFor(ctx, b, ws); derr == nil && !runnerMode {
+		if runnerMode, derr := runsInRunner(); derr == nil && !runnerMode {
 			return true, false, nil
 		}
 		return true, true, nil
 	}
-	runnerMode, err := t.runnerModeFor(ctx, b, ws)
+	runnerMode, err := runsInRunner()
 	if err != nil {
 		log.Warn().Err(err).Str("ws", ws.Name).Msg("could not detect the backend during cleanup")
 		return false, false, nil

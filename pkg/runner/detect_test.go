@@ -255,7 +255,7 @@ func TestDetectBackend(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantBackend, got.Backend)
 			assert.Equal(t, tt.wantFile, got.File)
-			assert.Equal(t, tt.wantRunner, got.Runner())
+			assert.Equal(t, tt.wantRunner, got.S3())
 		})
 	}
 }
@@ -283,7 +283,7 @@ func TestDetectRootReadsConventionalFilesFirst(t *testing.T) {
 		return []byte(resources), nil
 	})
 	require.NoError(t, err)
-	assert.True(t, d.Runner())
+	assert.True(t, d.S3())
 	assert.Equal(t, []string{"terraform.tf", "versions.tf", "main.tf", "a.tf", "z.tf"}, reads, "an S3 root reads every file")
 }
 
