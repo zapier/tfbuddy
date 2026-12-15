@@ -714,3 +714,43 @@ func TestGetOldRunUrls_UnknownRootNoteDeletesNothing(t *testing.T) {
 		t.Fatalf("deleted notes = %v, want none", deletedNotes)
 	}
 }
+
+// A runner note links its run ID to the GitLab pipeline; the previous-runs
+// table must keep that target and not make the run ID a repo path.
+func TestGetOldRunUrls_RunnerRunLinksToPipeline(t *testing.T) {
+	t.Setenv("TFBUDDY_DELETE_OLD_COMMENTS", "false")
+	config.Reload()
+
+	currentNoteID := 300
+	discussions := []fakeDiscussion{
+		{
+			ID: "disc-old",
+			Notes: []fakeNote{
+				{ID: 100, Body: buildSeedBody("workspace-a", "plan", "org"), Username: botUsername},
+				{ID: 101, Body: buildNoteBody("workspace-a", "plan", "tfr-69901726-3197497830", "https://gitlab.com/zapier/terraform-services/-/pipelines/3197497830", "planned_and_finished"), Username: botUsername},
+			},
+		},
+		{
+			ID: "disc-current",
+			Notes: []fakeNote{
+				{ID: currentNoteID, Body: buildSeedBody("workspace-a", "plan", "org"), Username: botUsername},
+			},
+		},
+	}
+
+	var deletedNotes []int
+	var mu sync.Mutex
+	server := setupTestServer(t, discussions, &deletedNotes, &mu)
+	defer server.Close()
+
+	client := newTestClient(t, server.URL)
+	result, err := client.GetOldRunUrls(context.Background(), testMRIID, testProject, currentNoteID, "tfr-69901726-3197497831", "workspace-a", "plan")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := "|[tfr-69901726-3197497830](https://gitlab.com/zapier/terraform-services/-/pipelines/3197497830)|"
+	if !strings.Contains(result, want) {
+		t.Fatalf("expected previous run row %q, got:\n%s", want, result)
+	}
+}

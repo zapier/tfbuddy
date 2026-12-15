@@ -170,3 +170,54 @@ func TestParseTFBuddyMarker_DistinguishesWorkspacesAndActions(t *testing.T) {
 		t.Fatalf("apply marker: ws=%q action=%q", wsAApply, actAApply)
 	}
 }
+
+func TestParseRunLink(t *testing.T) {
+	tests := []struct {
+		name    string
+		link    string
+		wantID  string
+		wantURL string
+	}{
+		{
+			name:    "runner run ID with pipeline URL",
+			link:    "[tfr-69901726-3197497830](https://gitlab.com/zapier/terraform-services/-/pipelines/3197497830) ",
+			wantID:  "tfr-69901726-3197497830",
+			wantURL: "https://gitlab.com/zapier/terraform-services/-/pipelines/3197497830",
+		},
+		{
+			name:    "run ID with TFC URL",
+			link:    "[run-abc](https://app.terraform.io/app/zapier/workspaces/w/runs/run-abc) ",
+			wantID:  "run-abc",
+			wantURL: "https://app.terraform.io/app/zapier/workspaces/w/runs/run-abc",
+		},
+		{
+			name:    "URL as text, as older notes write it",
+			link:    "[https://app.terraform.io/app/zapier/workspaces/w/runs/run-abc](https://app.terraform.io/app/zapier/workspaces/w/runs/run-abc) ",
+			wantID:  "run-abc",
+			wantURL: "https://app.terraform.io/app/zapier/workspaces/w/runs/run-abc",
+		},
+		{
+			name:    "no target uses the text as the URL",
+			link:    "[https://app.terraform.io/app/zapier/workspaces/w/runs/run-abc",
+			wantID:  "run-abc",
+			wantURL: "https://app.terraform.io/app/zapier/workspaces/w/runs/run-abc",
+		},
+		{
+			name:    "empty value",
+			link:    "",
+			wantID:  "",
+			wantURL: "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			id, url := ParseRunLink(tt.link)
+			if id != tt.wantID {
+				t.Fatalf("ParseRunLink() runID = %q, want %q", id, tt.wantID)
+			}
+			if url != tt.wantURL {
+				t.Fatalf("ParseRunLink() url = %q, want %q", url, tt.wantURL)
+			}
+		})
+	}
+}
