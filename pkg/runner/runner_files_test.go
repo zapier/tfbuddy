@@ -144,6 +144,59 @@ func TestCheckRunnerFilesFailsClosed(t *testing.T) {
 	require.ErrorContains(t, checkFiles(gl), "comes from a fork")
 }
 
+func checkFilesIn(gl *fakeGitLab, project string, approvalRepos ...string) error {
+	c := newTestClient(gl, ActionPlan)
+	c.settings.PlanApprovalRepos = approvalRepos
+	return c.CheckRunnerFiles(context.Background(), project, 42, testSHA)
+}
+
+func TestCheckRunnerFilesPlanApproval(t *testing.T) {
+	plain := []string{"services/example/staging/us-east-1/main.tf"}
+
+	gl := &fakeGitLab{mrFiles: plain, notApproved: true}
+	err := checkFilesIn(gl, "example/terraform", "example/terraform")
+	require.ErrorIs(t, err, ErrRefused)
+	require.ErrorIs(t, err, ErrNotApproved)
+	assert.EqualError(t, err, "merge request !42 is not approved at 01234567, and runner plans in example/terraform wait for its approval")
+	assert.Equal(t, []string{"GetMergeRequest", "ListMergeRequestFiles", "MergeRequestApproved", "GetMergeRequest"}, gl.calls,
+		"the approval is read before the head is read again")
+
+	gl = &fakeGitLab{mrFiles: plain}
+	require.NoError(t, checkFilesIn(gl, "Example/Terraform", "example/terraform"), "runs once approved; paths compare without case")
+
+	gl = &fakeGitLab{mrFiles: plain, notApproved: true}
+	require.NoError(t, checkFilesIn(gl, "example/other", "example/terraform"), "other repositories plan before approval")
+	assert.NotContains(t, gl.calls, "MergeRequestApproved")
+
+	gl = &fakeGitLab{mrFiles: plain, notApproved: true}
+	require.NoError(t, checkFiles(gl), "nothing changes when no repository is listed")
+	assert.NotContains(t, gl.calls, "MergeRequestApproved")
+}
+
+func TestCheckRunnerFilesPlanApprovalStillNeedsCodeOwners(t *testing.T) {
+	gl := &fakeGitLab{mrFiles: []string{".gitlab/tfr.yml"}, rules: tfrRules()}
+	require.ErrorAs(t, checkFilesIn(gl, "example/terraform", "example/terraform"), new(*RunnerFilesError),
+		"an approved merge request that changes runner files still waits for their code owners")
+}
+
+func TestCheckRunnerFilesPlanApprovalHeadMovedAndReadFailure(t *testing.T) {
+	gl := &fakeGitLab{
+		mrFiles:     []string{"services/example/staging/us-east-1/main.tf"},
+		notApproved: true,
+		mrs: []MergeRequest{
+			{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123},
+			{State: "opened", SHA: otherSHA, ProjectID: 123, SourceProjectID: 123},
+		},
+	}
+	require.ErrorAs(t, checkFilesIn(gl, "example/terraform", "example/terraform"), new(*HeadMovedError),
+		"an approval read while the head moved belongs to another commit")
+
+	gl = &fakeGitLab{mrFiles: []string{"main.tf"}, approvedErr: errors.New("502 Bad Gateway")}
+	err := checkFilesIn(gl, "example/terraform", "example/terraform")
+	require.ErrorContains(t, err, "could not read the approvals of merge request !42: 502 Bad Gateway")
+	assert.NotErrorIs(t, err, ErrRefused)
+}
+
 func TestGuardedPaths(t *testing.T) {
 	s := NewSettings(config.Config{RunnerEnabled: true})
 	assert.Equal(t, DefaultGuardedPaths, s.GuardedPaths)

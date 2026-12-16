@@ -142,6 +142,12 @@ func TestRunnerMode_RefusedPipelineExplainsWhy(t *testing.T) {
 			want: ":no_entry: refusing to run runner apply for workspace service-tfbuddy: merge request !101 is not approved at 01234567. Get it approved at its head, then comment `tfc apply` again.",
 		},
 		{
+			name:   "plan not approved in a repository whose plans wait for approval",
+			action: tfc_trigger.PlanAction, source: tfc_trigger.CommentTrigger,
+			err:  refused{fmt.Errorf("merge request !101 is %w at 01234567, and runner plans in example/terraform wait for its approval", runner.ErrNotApproved)},
+			want: ":no_entry: refusing to run runner plan for workspace service-tfbuddy: merge request !101 is not approved at 01234567, and runner plans in example/terraform wait for its approval. Get it approved at its head, then comment `tfc plan` again.",
+		},
+		{
 			name:   "apply after a push",
 			action: tfc_trigger.ApplyAction, source: tfc_trigger.CommentTrigger,
 			err:  refused{&runner.HeadMovedError{Want: runnerSHA, Head: movedSHA}},

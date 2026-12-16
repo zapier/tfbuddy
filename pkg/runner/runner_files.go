@@ -71,8 +71,10 @@ func listSome(items []string) string {
 }
 
 // CheckRunnerFiles refuses runner pipelines for a merge request that changes a
-// guarded file until every code owner rule covering it is approved at sha.
-// The head, the changed files and the approval rules all come from GitLab.
+// guarded file until every code owner rule covering it is approved at sha. In
+// a project listed in PlanApprovalRepos it also refuses them, plans included,
+// until the merge request is approved at sha. The head, the changed files and
+// the approvals all come from GitLab.
 func (c *Client) CheckRunnerFiles(ctx context.Context, project string, iid int, sha string) error {
 	mr, err := c.checkHead(ctx, project, iid, sha)
 	if err != nil {
@@ -92,9 +94,19 @@ func (c *Client) CheckRunnerFiles(ctx context.Context, project string, iid int, 
 			return fmt.Errorf("could not read the approval rules of merge request !%d: %w", iid, err)
 		}
 	}
-	// The files and rules are sha's only if the head didn't move meanwhile.
+	approved := true
+	if c.settings.PlanNeedsApproval(project) {
+		if approved, err = c.api.MergeRequestApproved(ctx, project, iid); err != nil {
+			return fmt.Errorf("could not read the approvals of merge request !%d: %w", iid, err)
+		}
+	}
+	// The files, rules and approval are sha's only if the head didn't move
+	// meanwhile.
 	if _, err := c.checkHead(ctx, project, iid, sha); err != nil {
 		return err
+	}
+	if !approved {
+		return refuse(fmt.Errorf("merge request !%d is %w at %s, and runner plans in %s wait for its approval", iid, ErrNotApproved, shortSHA(sha), project))
 	}
 	if len(guarded) == 0 {
 		return nil

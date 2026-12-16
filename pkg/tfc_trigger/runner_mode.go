@@ -132,7 +132,7 @@ func (t *TFCTrigger) runnerRefusal(ws *TFCWorkspace, err error) error {
 	case errors.As(err, &moved):
 		hint = " The new head gets its own plan when it is pushed, or comment `tfc plan`."
 	case errors.Is(err, runner.ErrNotApproved):
-		hint = " Get it approved at its head, then comment `tfc apply` again."
+		hint = fmt.Sprintf(" Get it approved at its head, then comment `tfc %v` again.", action)
 	case errors.As(err, &commit) || !errors.Is(err, runner.ErrRefused):
 		hint = fmt.Sprintf(" Comment `tfc %v` again.", action)
 	}

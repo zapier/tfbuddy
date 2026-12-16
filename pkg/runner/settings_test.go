@@ -11,6 +11,16 @@ import (
 
 const exampleWS = "services-example-staging-us-east-1"
 
+func TestSettingsPlanApprovalRepos(t *testing.T) {
+	s := NewSettings(config.Config{RunnerPlanApprovalRepos: []string{" Zapier/Terraform-Organization ", "", " "}})
+	assert.Equal(t, []string{"zapier/terraform-organization"}, s.PlanApprovalRepos)
+	assert.True(t, s.PlanNeedsApproval("zapier/terraform-organization"))
+	assert.True(t, s.PlanNeedsApproval("ZAPIER/terraform-organization"))
+	assert.False(t, s.PlanNeedsApproval("zapier/terraform-services"))
+	assert.False(t, s.PlanNeedsApproval("zapier/terraform-organization-other"), "no prefix match")
+	assert.False(t, NewSettings(config.Config{}).PlanNeedsApproval("zapier/terraform-organization"), "empty by default")
+}
+
 func TestSettingsGating(t *testing.T) {
 	tests := []struct {
 		name string
