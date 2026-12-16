@@ -38,6 +38,9 @@ type fakeGitLab struct {
 	mrs             []MergeRequest
 	mrReads         int
 	mrErr           error
+	defaultBranch   string // "" means "main"
+	noDefault       bool   // the project has no default branch
+	defaultErr      error
 	notApproved     bool
 	approvedErr     error
 	rules           []ApprovalRule
@@ -91,12 +94,25 @@ func (f *fakeGitLab) GetMergeRequest(context.Context, string, int) (*MergeReques
 	if f.mrErr != nil {
 		return nil, f.mrErr
 	}
-	mr := MergeRequest{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123}
+	mr := MergeRequest{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: "main"}
 	if len(f.mrs) > 0 {
 		mr = f.mrs[min(f.mrReads, len(f.mrs)-1)]
 	}
 	f.mrReads++
 	return &mr, nil
+}
+
+func (f *fakeGitLab) GetDefaultBranch(context.Context, string) (string, error) {
+	f.calls = append(f.calls, "GetDefaultBranch")
+	switch {
+	case f.defaultErr != nil:
+		return "", f.defaultErr
+	case f.noDefault:
+		return "", nil
+	case f.defaultBranch != "":
+		return f.defaultBranch, nil
+	}
+	return "main", nil
 }
 
 func (f *fakeGitLab) MergeRequestApproved(context.Context, string, int) (bool, error) {

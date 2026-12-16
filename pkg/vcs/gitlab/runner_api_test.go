@@ -552,13 +552,13 @@ func TestRunnerAPIGetMergeRequest(t *testing.T) {
 			return nil
 		}
 		return map[string]any{"state": "opened", "sha": "0123456789abcdef0123456789abcdef01234567",
-			"project_id": 123, "source_project_id": 124, "changes_count": changes}
+			"project_id": 123, "source_project_id": 124, "target_branch": "trunk", "changes_count": changes}
 	})
 	api := newTestClient(t, srv.URL).RunnerAPI()
 
 	mr, err := api.GetMergeRequest(context.Background(), "example/terraform", 42)
 	require.NoError(t, err)
-	assert.Equal(t, runner.MergeRequest{State: "opened", SHA: "0123456789abcdef0123456789abcdef01234567", ProjectID: 123, SourceProjectID: 124}, *mr)
+	assert.Equal(t, runner.MergeRequest{State: "opened", SHA: "0123456789abcdef0123456789abcdef01234567", ProjectID: 123, SourceProjectID: 124, TargetBranch: "trunk"}, *mr)
 
 	changes = "1000+"
 	mr, err = api.GetMergeRequest(context.Background(), "example/terraform", 42)
@@ -567,6 +567,31 @@ func TestRunnerAPIGetMergeRequest(t *testing.T) {
 
 	changes = ""
 	_, err = api.GetMergeRequest(context.Background(), "example/terraform", 42)
+	assert.ErrorIs(t, err, runner.ErrNotFound)
+}
+
+func TestRunnerAPIGetDefaultBranch(t *testing.T) {
+	body := map[string]any{"id": 123, "default_branch": "trunk"}
+	srv := jsonServer(t, func(w http.ResponseWriter, r *http.Request) any {
+		require.Equal(t, "/api/v4/projects/example%2Fterraform", rawPath(r))
+		if body == nil {
+			w.WriteHeader(http.StatusNotFound)
+		}
+		return body
+	})
+	api := newTestClient(t, srv.URL).RunnerAPI()
+
+	def, err := api.GetDefaultBranch(context.Background(), "example/terraform")
+	require.NoError(t, err)
+	assert.Equal(t, "trunk", def)
+
+	body = map[string]any{"id": 123}
+	def, err = api.GetDefaultBranch(context.Background(), "example/terraform")
+	require.NoError(t, err)
+	assert.Empty(t, def, "an empty project has no default branch")
+
+	body = nil
+	_, err = api.GetDefaultBranch(context.Background(), "example/terraform")
 	assert.ErrorIs(t, err, runner.ErrNotFound)
 }
 
