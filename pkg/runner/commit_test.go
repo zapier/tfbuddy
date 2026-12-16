@@ -34,11 +34,12 @@ func TestApplyApprovedHeadRunsOnPinnedBranch(t *testing.T) {
 	assert.Equal(t, "tfr-123-789", run.ID)
 	assert.Equal(t, []string{
 		"GetMergeRequest",
+		"GetDefaultBranch",
 		"MergeRequestApproved",
 		"CreateBranch " + pinnedBranch,
 		"GetMergeRequest",
 		"apply.CreatePipeline " + pinnedBranch,
-	}, gl.calls, "approval and head are read right before the pipeline, which runs on a branch pinned to the commit")
+	}, gl.calls, "target, approval and head are read right before the pipeline, which runs on a branch pinned to the commit")
 	assert.Equal(t, []string{pinnedBranch + "@" + testSHA}, gl.branches)
 	require.Len(t, apply.created, 1)
 	assert.Equal(t, pinnedBranch, apply.created[0].ref)
@@ -62,8 +63,8 @@ func TestApplyRefusedWhenPushedAfterApproval(t *testing.T) {
 
 func TestApplyRefusedWhenPushedDuringTheCheck(t *testing.T) {
 	gl := &fakeGitLab{mrs: []MergeRequest{
-		{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123},
-		{State: "opened", SHA: otherSHA, ProjectID: 123, SourceProjectID: 123},
+		{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: "main"},
+		{State: "opened", SHA: otherSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: "main"},
 	}}
 	c, apply := newApplyTest(gl)
 
@@ -100,6 +101,86 @@ func TestApplyRefusedForClosedOrForkedMergeRequest(t *testing.T) {
 			assert.Empty(t, apply.created)
 		})
 	}
+}
+
+func TestApplyTargetBranch(t *testing.T) {
+	tests := []struct {
+		name          string
+		defaultBranch string
+		target        string
+		wantErr       string
+	}{
+		{name: "into the default branch", defaultBranch: "main", target: "main"},
+		{name: "into a default branch with another name", defaultBranch: "trunk", target: "trunk"},
+		{name: "into another branch", defaultBranch: "main", target: "release",
+			wantErr: "merge request !42 targets branch release, not the default branch main"},
+		{name: "into main when the default branch is not main", defaultBranch: "trunk", target: "main",
+			wantErr: "merge request !42 targets branch main, not the default branch trunk"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gl := &fakeGitLab{defaultBranch: tt.defaultBranch,
+				mrs: []MergeRequest{{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: tt.target}}}
+			c, apply := newApplyTest(gl)
+
+			_, err := c.StartPipeline(context.Background(), applyRequest())
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				require.Len(t, apply.created, 1)
+				return
+			}
+			require.ErrorIs(t, err, ErrRefused)
+			var target *TargetBranchError
+			require.ErrorAs(t, err, &target)
+			assert.Equal(t, tt.defaultBranch, target.Default)
+			assert.EqualError(t, err, tt.wantErr)
+			assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch"}, gl.calls, "refused before the approvals are read")
+			assert.Empty(t, gl.branches)
+			assert.Empty(t, apply.created)
+		})
+	}
+}
+
+func TestApplyRefusedWhenRetargetedDuringTheCheck(t *testing.T) {
+	gl := &fakeGitLab{mrs: []MergeRequest{
+		{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: "main"},
+		{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: "release"},
+	}}
+	c, apply := newApplyTest(gl)
+
+	_, err := c.StartPipeline(context.Background(), applyRequest())
+	require.ErrorIs(t, err, ErrRefused)
+	require.ErrorAs(t, err, new(*TargetBranchError))
+	assert.Empty(t, apply.created)
+	assert.Equal(t, []string{"example/terraform " + pinnedBranch}, gl.deleted, "the pinned branch is removed again")
+}
+
+func TestApplyRefusedWithoutDefaultBranch(t *testing.T) {
+	gl := &fakeGitLab{noDefault: true}
+	c, apply := newApplyTest(gl)
+
+	_, err := c.StartPipeline(context.Background(), applyRequest())
+	require.ErrorIs(t, err, ErrRefused)
+	assert.EqualError(t, err, "example/terraform has no default branch")
+	assert.Empty(t, apply.created)
+}
+
+func TestApplyDefaultBranchReadFailureIsNotARefusal(t *testing.T) {
+	gl := &fakeGitLab{defaultErr: errors.New("502 Bad Gateway")}
+	c, apply := newApplyTest(gl)
+
+	_, err := c.StartPipeline(context.Background(), applyRequest())
+	require.ErrorContains(t, err, "could not read the default branch of example/terraform: 502 Bad Gateway")
+	assert.NotErrorIs(t, err, ErrRefused)
+	assert.Empty(t, apply.created)
+}
+
+func TestPlanOfMergeRequestIntoAnotherBranchStillRuns(t *testing.T) {
+	gl := &fakeGitLab{mrs: []MergeRequest{{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: "release"}}}
+	_, err := newTestClient(gl, ActionPlan).StartPipeline(context.Background(), validRequest())
+	require.NoError(t, err)
+	assert.NotContains(t, gl.calls, "GetDefaultBranch", "plans don't depend on the target branch")
+	require.Len(t, gl.created, 1)
 }
 
 func TestApplyPipelineOnAnotherCommitIsCanceled(t *testing.T) {

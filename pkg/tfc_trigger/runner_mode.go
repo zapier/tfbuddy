@@ -126,7 +126,10 @@ func (t *TFCTrigger) runnerRefusal(ws *TFCWorkspace, err error) error {
 	hint := ""
 	var moved *runner.HeadMovedError
 	var commit *runner.PipelineCommitError
+	var target *runner.TargetBranchError
 	switch {
+	case errors.As(err, &target):
+		hint = fmt.Sprintf(" Runner mode applies only merge requests into the default branch, whose approval rules it relies on. Retarget the merge request to `%s`, get it approved there, then comment `tfc apply` again.", target.Default)
 	case errors.As(err, &moved) && action == ApplyAction:
 		hint = " TFBuddy applies only the commit `tfc apply` was run on. Comment `tfc apply` again once the merge request is approved at its head."
 	case errors.As(err, &moved):

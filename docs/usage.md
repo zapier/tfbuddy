@@ -374,9 +374,10 @@ A runner pipeline only ever runs the commit TFBuddy was asked to run:
 
 - A plan runs on the merge request's source branch, and only while that branch
   is still at the commit.
-- An apply runs only while the merge request is approved and its head is the
-  commit `tfc apply` was run on. TFBuddy reads both from GitLab right before it
-  creates the pipeline, on a branch it creates at that commit
+- An apply runs only while the merge request targets the project's default
+  branch, is approved, and its head is the commit `tfc apply` was run on.
+  TFBuddy reads these from GitLab right before it creates the pipeline, on a
+  branch it creates at that commit
   (`tfr/apply/<mr>-<sha>-<random>`) and deletes once the apply job finishes.
   This relies on the project resetting approvals when commits are pushed.
 - A pipeline GitLab creates on any other commit is canceled, and the run fails.

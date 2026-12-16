@@ -142,6 +142,12 @@ func TestRunnerMode_RefusedPipelineExplainsWhy(t *testing.T) {
 			want: ":no_entry: refusing to run runner apply for workspace service-tfbuddy: merge request !101 is not approved at 01234567. Get it approved at its head, then comment `tfc apply` again.",
 		},
 		{
+			name:   "apply of a merge request into another branch",
+			action: tfc_trigger.ApplyAction, source: tfc_trigger.CommentTrigger,
+			err:  refused{&runner.TargetBranchError{IID: 101, Target: "release", Default: "main"}},
+			want: ":no_entry: refusing to run runner apply for workspace service-tfbuddy: merge request !101 targets branch release, not the default branch main. Runner mode applies only merge requests into the default branch, whose approval rules it relies on. Retarget the merge request to `main`, get it approved there, then comment `tfc apply` again.",
+		},
+		{
 			name:   "apply after a push",
 			action: tfc_trigger.ApplyAction, source: tfc_trigger.CommentTrigger,
 			err:  refused{&runner.HeadMovedError{Want: runnerSHA, Head: movedSHA}},
