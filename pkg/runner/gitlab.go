@@ -58,6 +58,7 @@ type MergeRequest struct {
 	SHA             string
 	ProjectID       int
 	SourceProjectID int
+	TargetBranch    string
 	// Overflow means the diff has more files than GitLab lists.
 	Overflow bool
 }
@@ -88,6 +89,8 @@ type GitLabAPI interface {
 	CancelPipeline(ctx context.Context, projectID, pipelineID int) error
 
 	GetMergeRequest(ctx context.Context, project string, iid int) (*MergeRequest, error)
+	// Returns "" when the project has no default branch.
+	GetDefaultBranch(ctx context.Context, project string) (string, error)
 	// MergeRequestApproved is GitLab's verdict on all of the merge request's
 	// approval rules.
 	MergeRequestApproved(ctx context.Context, project string, iid int) (bool, error)

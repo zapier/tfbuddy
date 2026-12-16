@@ -309,9 +309,26 @@ func (a *runnerAPI) GetMergeRequest(ctx context.Context, project string, iid int
 			SHA:             mr.SHA,
 			ProjectID:       mr.ProjectID,
 			SourceProjectID: mr.SourceProjectID,
+			TargetBranch:    mr.TargetBranch,
 			// GitLab writes "1000+" when the diff has more files than it keeps.
 			Overflow: strings.HasSuffix(mr.ChangesCount, "+"),
 		}, nil
+	}, createBackOffWithRetries(ctx))
+}
+
+func (a *runnerAPI) GetDefaultBranch(ctx context.Context, project string) (string, error) {
+	ctx, span := otel.Tracer("TFC").Start(ctx, "runner.GetDefaultBranch")
+	defer span.End()
+
+	return backoff.RetryWithData(func() (string, error) {
+		p, resp, err := a.client.Projects.GetProject(project, nil, gogitlab.WithContext(ctx))
+		if err != nil {
+			if notFound(resp, err) {
+				return "", backoff.Permanent(runner.ErrNotFound)
+			}
+			return "", permanentError(resp, err)
+		}
+		return p.DefaultBranch, nil
 	}, createBackOffWithRetries(ctx))
 }
 

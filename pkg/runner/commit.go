@@ -61,6 +61,17 @@ func (e *PipelineCommitError) Error() string {
 	return fmt.Sprintf("GitLab created pipeline %d on %s, not %s, so TFBuddy canceled it", e.Pipeline, got, shortSHA(e.Want))
 }
 
+// TargetBranchError means the merge request doesn't target the project's
+// default branch.
+type TargetBranchError struct {
+	IID             int
+	Target, Default string
+}
+
+func (e *TargetBranchError) Error() string {
+	return fmt.Sprintf("merge request !%d targets branch %s, not the default branch %s", e.IID, e.Target, e.Default)
+}
+
 func sameSHA(a, b string) bool {
 	return a != "" && strings.EqualFold(a, b)
 }
@@ -83,19 +94,49 @@ func (c *Client) checkHead(ctx context.Context, project string, iid int, sha str
 	return mr, nil
 }
 
-// checkApprovedHead refuses unless the merge request is approved and its head
-// is req.SHA. That means "approved at this head" only in a project that resets
-// approvals on push (reset_approvals_on_push).
-func (c *Client) checkApprovedHead(ctx context.Context, req PipelineRequest) error {
-	if _, err := c.checkHead(ctx, req.Project, req.MergeRequestIID, req.SHA); err != nil {
-		return err
+// checkApprovedHead refuses unless the merge request targets the default
+// branch, is approved and its head is req.SHA. That means "approved at this
+// head" only in a project that resets approvals on push
+// (reset_approvals_on_push). It returns the default branch.
+func (c *Client) checkApprovedHead(ctx context.Context, req PipelineRequest) (string, error) {
+	mr, err := c.checkHead(ctx, req.Project, req.MergeRequestIID, req.SHA)
+	if err != nil {
+		return "", err
+	}
+	def, err := c.defaultBranch(ctx, req.Project)
+	if err != nil {
+		return "", err
+	}
+	if err := checkTarget(mr, req.MergeRequestIID, def); err != nil {
+		return "", err
 	}
 	approved, err := c.api.MergeRequestApproved(ctx, req.Project, req.MergeRequestIID)
 	if err != nil {
-		return fmt.Errorf("could not read the approvals of merge request !%d: %w", req.MergeRequestIID, err)
+		return "", fmt.Errorf("could not read the approvals of merge request !%d: %w", req.MergeRequestIID, err)
 	}
 	if !approved {
-		return refuse(fmt.Errorf("merge request !%d is %w at %s", req.MergeRequestIID, ErrNotApproved, shortSHA(req.SHA)))
+		return "", refuse(fmt.Errorf("merge request !%d is %w at %s", req.MergeRequestIID, ErrNotApproved, shortSHA(req.SHA)))
+	}
+	return def, nil
+}
+
+func (c *Client) defaultBranch(ctx context.Context, project string) (string, error) {
+	def, err := c.api.GetDefaultBranch(ctx, project)
+	if err != nil {
+		return "", fmt.Errorf("could not read the default branch of %s: %w", project, err)
+	}
+	if def == "" {
+		return "", refuse(fmt.Errorf("%s has no default branch", project))
+	}
+	return def, nil
+}
+
+// checkTarget refuses a merge request into any branch but the default one.
+// Approval rules such as required code owners usually cover only the default
+// branch, and an apply changes infrastructure before anything merges.
+func checkTarget(mr *MergeRequest, iid int, def string) error {
+	if mr.TargetBranch != def {
+		return refuse(&TargetBranchError{IID: iid, Target: mr.TargetBranch, Default: def})
 	}
 	return nil
 }
@@ -131,7 +172,8 @@ func (c *Client) startApply(ctx context.Context, req PipelineRequest) (*Pipeline
 	if c.apply == nil {
 		return nil, ErrNoApplyIdentity
 	}
-	if err := c.checkApprovedHead(ctx, req); err != nil {
+	def, err := c.checkApprovedHead(ctx, req)
+	if err != nil {
 		return nil, err
 	}
 	sha := strings.ToLower(req.SHA)
@@ -144,8 +186,12 @@ func (c *Client) startApply(ctx context.Context, req PipelineRequest) (*Pipeline
 		c.deleteBranch(ctx, req.Project, branch)
 		return nil, fmt.Errorf("GitLab created branch %s at %s, not %s", branch, shortSHA(at), shortSHA(sha))
 	}
-	// Read again, so a push during the approval read is caught.
-	if _, err := c.checkHead(ctx, req.Project, req.MergeRequestIID, sha); err != nil {
+	// Read again, so a push or a retarget during the approval read is caught.
+	mr, err := c.checkHead(ctx, req.Project, req.MergeRequestIID, sha)
+	if err == nil {
+		err = checkTarget(mr, req.MergeRequestIID, def)
+	}
+	if err != nil {
 		c.deleteBranch(ctx, req.Project, branch)
 		return nil, err
 	}
