@@ -73,12 +73,23 @@ func listSome(items []string) string {
 // CheckRunnerFiles refuses runner pipelines for a merge request that changes a
 // guarded file until every code owner rule covering it is approved at sha. In
 // a project listed in PlanApprovalRepos it also refuses them, plans included,
-// until the merge request is approved at sha. The head, the changed files and
-// the approvals all come from GitLab.
+// until the merge request targets the default branch and is approved at sha:
+// an approval on another branch may need no reviewer. The head, the changed
+// files and the approvals all come from GitLab.
 func (c *Client) CheckRunnerFiles(ctx context.Context, project string, iid int, sha string) error {
 	mr, err := c.checkHead(ctx, project, iid, sha)
 	if err != nil {
 		return err
+	}
+	needApproval := c.settings.PlanNeedsApproval(project)
+	var def string
+	if needApproval {
+		if def, err = c.defaultBranch(ctx, project); err != nil {
+			return err
+		}
+		if err := checkTarget(mr, iid, def); err != nil {
+			return err
+		}
 	}
 	if mr.Overflow {
 		return refuse(fmt.Errorf("merge request !%d changes more files than GitLab lists, so TFBuddy can't tell whether it changes runner files", iid))
@@ -95,15 +106,20 @@ func (c *Client) CheckRunnerFiles(ctx context.Context, project string, iid int, 
 		}
 	}
 	approved := true
-	if c.settings.PlanNeedsApproval(project) {
+	if needApproval {
 		if approved, err = c.api.MergeRequestApproved(ctx, project, iid); err != nil {
 			return fmt.Errorf("could not read the approvals of merge request !%d: %w", iid, err)
 		}
 	}
 	// The files, rules and approval are sha's only if the head didn't move
-	// meanwhile.
-	if _, err := c.checkHead(ctx, project, iid, sha); err != nil {
+	// meanwhile, and the approval counts only if the target didn't change.
+	if mr, err = c.checkHead(ctx, project, iid, sha); err != nil {
 		return err
+	}
+	if needApproval {
+		if err := checkTarget(mr, iid, def); err != nil {
+			return err
+		}
 	}
 	if !approved {
 		return refuse(fmt.Errorf("merge request !%d is %w at %s, and runner plans in %s wait for its approval", iid, ErrNotApproved, shortSHA(sha), project))

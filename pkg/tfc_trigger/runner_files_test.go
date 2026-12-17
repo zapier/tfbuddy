@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -51,6 +52,7 @@ func TestRunnerMode_RunnerFilesRefusePushPlanWithOneNote(t *testing.T) {
 	assert.Contains(t, note, ":no_entry: TFBuddy did not start runner pipelines for "+runnerSHA)
 	assert.Contains(t, note, ".gitlab/tfr.yml")
 	assert.Contains(t, note, "these code owner rules are not approved: /.gitlab/")
+	assert.NotContains(t, note, "Get it approved at its head", "a code owner refusal already says what to do")
 
 	tfr, tfc := rt.runnerStatuses()
 	assert.Empty(t, tfc)
@@ -59,6 +61,44 @@ func TestRunnerMode_RunnerFilesRefusePushPlanWithOneNote(t *testing.T) {
 		assert.Equal(t, vcs.CommitStateFailed, s.State)
 		assert.Equal(t, "plan", s.Action)
 		assert.Contains(t, s.Description, "refusing to run runner plan for workspace "+s.Workspace)
+	}
+}
+
+func TestRunnerMode_PlanApprovalRefusalOnPushSaysWhatToDo(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "not approved",
+			err:  refused{fmt.Errorf("merge request !101 is %w at 01234567, and runner plans in zapier/tfbuddy wait for its approval", runner.ErrNotApproved)},
+			want: "and runner plans in zapier/tfbuddy wait for its approval. Get it approved at its head, then comment `tfc plan` again."},
+		{name: "into another branch",
+			err:  refused{&runner.TargetBranchError{IID: 101, Target: "release", Default: "main"}},
+			want: "not the default branch main. Runner plans in this repository wait for an approved merge request into the default branch. Retarget the merge request to `main`, get it approved there, then comment `tfc plan` again."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rt := newRunnerTest(t)
+			rt.noTFC()
+			rt.fake.filesErr = tt.err
+			want := runstream.MergeRequestNotice{VcsProvider: "gitlab", Project: "zapier/tfbuddy", MergeRequest: 101, Kind: "runner-files@" + runnerSHA}
+			rt.suite.MockStreamClient.EXPECT().ClaimMergeRequestNotice(want).Return(runstream.MergeRequestNoticeLease{Notice: want, Revision: 1}, true, nil)
+			var note string
+			rt.suite.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, "zapier/tfbuddy", gomock.Any()).
+				DoAndReturn(func(_ context.Context, _ int, _, body string) error {
+					note = body
+					return nil
+				})
+			rt.suite.MockStreamClient.EXPECT().ConfirmMergeRequestNotice(want).Return(nil)
+
+			_, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.MergeRequestEventTrigger}).
+				TriggerTFCEvents(context.Background())
+			require.NoError(t, err)
+			assert.Contains(t, note, ":no_entry: TFBuddy did not start runner pipelines for "+runnerSHA)
+			assert.True(t, strings.HasSuffix(note, tt.want), note)
+			assert.Empty(t, rt.fake.started)
+		})
 	}
 }
 
@@ -164,6 +204,12 @@ func TestRunnerMode_RefusedPipelineExplainsWhy(t *testing.T) {
 			action: tfc_trigger.PlanAction, source: tfc_trigger.CommentTrigger,
 			err:  refused{fmt.Errorf("merge request !101 is %w at 01234567, and runner plans in example/terraform wait for its approval", runner.ErrNotApproved)},
 			want: ":no_entry: refusing to run runner plan for workspace service-tfbuddy: merge request !101 is not approved at 01234567, and runner plans in example/terraform wait for its approval. Get it approved at its head, then comment `tfc plan` again.",
+		},
+		{
+			name:   "plan of a merge request into another branch in a repository whose plans wait for approval",
+			action: tfc_trigger.PlanAction, source: tfc_trigger.CommentTrigger,
+			err:  refused{&runner.TargetBranchError{IID: 101, Target: "release", Default: "main"}},
+			want: ":no_entry: refusing to run runner plan for workspace service-tfbuddy: merge request !101 targets branch release, not the default branch main. Runner plans in this repository wait for an approved merge request into the default branch. Retarget the merge request to `main`, get it approved there, then comment `tfc plan` again.",
 		},
 		{
 			name:   "a failure is not a refusal",

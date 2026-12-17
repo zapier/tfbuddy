@@ -158,8 +158,8 @@ func TestCheckRunnerFilesPlanApproval(t *testing.T) {
 	require.ErrorIs(t, err, ErrRefused)
 	require.ErrorIs(t, err, ErrNotApproved)
 	assert.EqualError(t, err, "merge request !42 is not approved at 01234567, and runner plans in example/terraform wait for its approval")
-	assert.Equal(t, []string{"GetMergeRequest", "ListMergeRequestFiles", "MergeRequestApproved", "GetMergeRequest"}, gl.calls,
-		"the approval is read before the head is read again")
+	assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles", "MergeRequestApproved", "GetMergeRequest"}, gl.calls,
+		"the target is checked first, and the approval is read before the head is read again")
 
 	gl = &fakeGitLab{mrFiles: plain}
 	require.NoError(t, checkFilesIn(gl, "Example/Terraform", "example/terraform"), "runs once approved; paths compare without case")
@@ -184,8 +184,8 @@ func TestCheckRunnerFilesPlanApprovalHeadMovedAndReadFailure(t *testing.T) {
 		mrFiles:     []string{"services/example/staging/us-east-1/main.tf"},
 		notApproved: true,
 		mrs: []MergeRequest{
-			{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123},
-			{State: "opened", SHA: otherSHA, ProjectID: 123, SourceProjectID: 123},
+			{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: "main"},
+			{State: "opened", SHA: otherSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: "main"},
 		},
 	}
 	require.ErrorAs(t, checkFilesIn(gl, "example/terraform", "example/terraform"), new(*HeadMovedError),
@@ -195,6 +195,51 @@ func TestCheckRunnerFilesPlanApprovalHeadMovedAndReadFailure(t *testing.T) {
 	err := checkFilesIn(gl, "example/terraform", "example/terraform")
 	require.ErrorContains(t, err, "could not read the approvals of merge request !42: 502 Bad Gateway")
 	assert.NotErrorIs(t, err, ErrRefused)
+}
+
+func TestCheckRunnerFilesPlanApprovalTargetBranch(t *testing.T) {
+	mr := func(target string) MergeRequest {
+		return MergeRequest{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: target}
+	}
+	plain := []string{"services/example/staging/us-east-1/main.tf"}
+	tests := []struct {
+		name          string
+		project       string
+		defaultBranch string
+		noDefault     bool
+		mrs           []MergeRequest
+		wantErr       string
+	}{
+		{name: "approved into the default branch", project: "example/terraform", mrs: []MergeRequest{mr("main")}},
+		{name: "approved into a default branch with another name", project: "example/terraform", defaultBranch: "trunk", mrs: []MergeRequest{mr("trunk")}},
+		{name: "approved into another branch", project: "example/terraform", mrs: []MergeRequest{mr("release")},
+			wantErr: "merge request !42 targets branch release, not the default branch main"},
+		{name: "retargeted after the approval was read", project: "example/terraform", mrs: []MergeRequest{mr("main"), mr("release")},
+			wantErr: "merge request !42 targets branch release, not the default branch main"},
+		{name: "no default branch", project: "example/terraform", noDefault: true, mrs: []MergeRequest{mr("main")},
+			wantErr: "example/terraform has no default branch"},
+		{name: "unlisted repository plans into any branch", project: "example/other", mrs: []MergeRequest{mr("release")}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gl := &fakeGitLab{mrFiles: plain, defaultBranch: tt.defaultBranch, noDefault: tt.noDefault, mrs: tt.mrs}
+			err := checkFilesIn(gl, tt.project, "example/terraform")
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, ErrRefused)
+			assert.EqualError(t, err, tt.wantErr)
+		})
+	}
+
+	gl := &fakeGitLab{mrFiles: plain, mrs: []MergeRequest{mr("release")}}
+	require.ErrorAs(t, checkFilesIn(gl, "example/terraform", "example/terraform"), new(*TargetBranchError))
+	assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch"}, gl.calls, "refused before files or approvals are read")
+
+	gl = &fakeGitLab{mrFiles: plain, mrs: []MergeRequest{mr("release")}}
+	require.NoError(t, checkFilesIn(gl, "example/other", "example/terraform"))
+	assert.NotContains(t, gl.calls, "GetDefaultBranch", "other repositories don't read the default branch")
 }
 
 func TestGuardedPaths(t *testing.T) {
