@@ -72,7 +72,7 @@ func listSome(items []string) string {
 
 // CheckRunnerFiles refuses runner pipelines for a merge request that changes a
 // guarded file until every code owner rule covering it is approved at sha. In
-// a project listed in PlanApprovalRepos it also refuses them, plans included,
+// a project listed in GuardedRepos it also refuses them, plans included,
 // until the merge request targets the default branch and is approved at sha:
 // an approval on another branch may need no reviewer. The head, the changed
 // files and the approvals all come from GitLab.

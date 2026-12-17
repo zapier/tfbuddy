@@ -144,13 +144,13 @@ func TestCheckRunnerFilesFailsClosed(t *testing.T) {
 	require.ErrorContains(t, checkFiles(gl), "comes from a fork")
 }
 
-func checkFilesIn(gl *fakeGitLab, project string, approvalRepos ...string) error {
+func checkFilesIn(gl *fakeGitLab, project string, guardedRepos ...string) error {
 	c := newTestClient(gl, ActionPlan)
-	c.settings.PlanApprovalRepos = approvalRepos
+	c.settings.GuardedRepos = guardedRepos
 	return c.CheckRunnerFiles(context.Background(), project, 42, testSHA)
 }
 
-func TestCheckRunnerFilesPlanApproval(t *testing.T) {
+func TestCheckRunnerFilesGuardedRepo(t *testing.T) {
 	plain := []string{"services/example/staging/us-east-1/main.tf"}
 
 	gl := &fakeGitLab{mrFiles: plain, notApproved: true}
@@ -173,13 +173,13 @@ func TestCheckRunnerFilesPlanApproval(t *testing.T) {
 	assert.NotContains(t, gl.calls, "MergeRequestApproved")
 }
 
-func TestCheckRunnerFilesPlanApprovalStillNeedsCodeOwners(t *testing.T) {
+func TestCheckRunnerFilesGuardedRepoStillNeedsCodeOwners(t *testing.T) {
 	gl := &fakeGitLab{mrFiles: []string{".gitlab/tfr.yml"}, rules: tfrRules()}
 	require.ErrorAs(t, checkFilesIn(gl, "example/terraform", "example/terraform"), new(*RunnerFilesError),
 		"an approved merge request that changes runner files still waits for their code owners")
 }
 
-func TestCheckRunnerFilesPlanApprovalHeadMovedAndReadFailure(t *testing.T) {
+func TestCheckRunnerFilesGuardedRepoHeadMovedAndReadFailure(t *testing.T) {
 	gl := &fakeGitLab{
 		mrFiles:     []string{"services/example/staging/us-east-1/main.tf"},
 		notApproved: true,
@@ -197,7 +197,7 @@ func TestCheckRunnerFilesPlanApprovalHeadMovedAndReadFailure(t *testing.T) {
 	assert.NotErrorIs(t, err, ErrRefused)
 }
 
-func TestCheckRunnerFilesPlanApprovalTargetBranch(t *testing.T) {
+func TestCheckRunnerFilesGuardedRepoTargetBranch(t *testing.T) {
 	mr := func(target string) MergeRequest {
 		return MergeRequest{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: target}
 	}

@@ -26,9 +26,9 @@ type Settings struct {
 	// GuardedPaths are files whose change needs code owner approval before
 	// runner pipelines run (DefaultGuardedPaths when not set).
 	GuardedPaths []string
-	// PlanApprovalRepos are lowercase project paths whose runner plans wait
+	// GuardedRepos are lowercase project paths whose runner plans wait
 	// for the merge request's approval.
-	PlanApprovalRepos []string
+	GuardedRepos []string
 }
 
 // NewSettings reads runner mode's settings.
@@ -65,9 +65,9 @@ func NewSettings(cfg config.Config) Settings {
 	if len(s.GuardedPaths) == 0 {
 		s.GuardedPaths = DefaultGuardedPaths
 	}
-	for _, p := range cfg.RunnerPlanApprovalRepos {
+	for _, p := range cfg.RunnerGuardedRepos {
 		if p = strings.ToLower(strings.TrimSpace(p)); p != "" {
-			s.PlanApprovalRepos = append(s.PlanApprovalRepos, p)
+			s.GuardedRepos = append(s.GuardedRepos, p)
 		}
 	}
 	return s
@@ -76,7 +76,7 @@ func NewSettings(cfg config.Config) Settings {
 // PlanNeedsApproval reports whether runner plans in project wait for the merge
 // request's approval.
 func (s Settings) PlanNeedsApproval(project string) bool {
-	return slices.Contains(s.PlanApprovalRepos, strings.ToLower(strings.TrimSpace(project)))
+	return slices.Contains(s.GuardedRepos, strings.ToLower(strings.TrimSpace(project)))
 }
 
 // IsRunnerWorkspace reports whether runner mode may take over the workspace;

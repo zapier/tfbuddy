@@ -64,7 +64,7 @@ func TestRunnerMode_RunnerFilesRefusePushPlanWithOneNote(t *testing.T) {
 	}
 }
 
-func TestRunnerMode_PlanApprovalRefusalOnPushSaysWhatToDo(t *testing.T) {
+func TestRunnerMode_GuardedRepoRefusalOnPushSaysWhatToDo(t *testing.T) {
 	tests := []struct {
 		name string
 		err  error

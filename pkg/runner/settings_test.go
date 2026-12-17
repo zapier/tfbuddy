@@ -11,9 +11,9 @@ import (
 
 const exampleWS = "services-example-staging-us-east-1"
 
-func TestSettingsPlanApprovalRepos(t *testing.T) {
-	s := NewSettings(config.Config{RunnerPlanApprovalRepos: []string{" Zapier/Terraform-Organization ", "", " "}})
-	assert.Equal(t, []string{"zapier/terraform-organization"}, s.PlanApprovalRepos)
+func TestSettingsGuardedRepos(t *testing.T) {
+	s := NewSettings(config.Config{RunnerGuardedRepos: []string{" Zapier/Terraform-Organization ", "", " "}})
+	assert.Equal(t, []string{"zapier/terraform-organization"}, s.GuardedRepos)
 	assert.True(t, s.PlanNeedsApproval("zapier/terraform-organization"))
 	assert.True(t, s.PlanNeedsApproval("ZAPIER/terraform-organization"))
 	assert.False(t, s.PlanNeedsApproval("zapier/terraform-services"))
