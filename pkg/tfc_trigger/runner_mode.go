@@ -113,8 +113,13 @@ func (t *TFCTrigger) checkRunnerFiles(ctx context.Context, b runner.Backend) err
 		// A moved head is planned on its own push.
 		var moved *runner.HeadMovedError
 		if !errors.As(t.runnerFiles.err, &moved) {
-			t.noteOnceForAutomaticEvent(ctx, fmt.Sprintf("runner-files@%s", t.GetCommitSHA()),
-				fmt.Sprintf(":no_entry: TFBuddy did not start runner pipelines for %s: %v", t.GetCommitSHA(), t.runnerFiles.err))
+			note := fmt.Sprintf(":no_entry: TFBuddy did not start runner pipelines for %s: %v", t.GetCommitSHA(), t.runnerFiles.err)
+			// Approval starts no plan, so say what to do after it.
+			var target *runner.TargetBranchError
+			if errors.Is(t.runnerFiles.err, runner.ErrNotApproved) || errors.As(t.runnerFiles.err, &target) {
+				note += "." + runnerRefusalHint(t.GetAction(), t.runnerFiles.err)
+			}
+			t.noteOnceForAutomaticEvent(ctx, fmt.Sprintf("runner-files@%s", t.GetCommitSHA()), note)
 		}
 	})
 	return t.runnerFiles.err
@@ -123,23 +128,29 @@ func (t *TFCTrigger) checkRunnerFiles(ctx context.Context, b runner.Backend) err
 // runnerRefusal explains a refused runner run and what to do next.
 func (t *TFCTrigger) runnerRefusal(ws *TFCWorkspace, err error) error {
 	action := t.GetAction()
-	hint := ""
+	return fmt.Errorf("refusing to run runner %v for workspace %s: %w.%s", action, ws.Name, err, runnerRefusalHint(action, err))
+}
+
+// runnerRefusalHint says what to do after a refused runner run.
+func runnerRefusalHint(action TriggerAction, err error) string {
 	var moved *runner.HeadMovedError
 	var commit *runner.PipelineCommitError
 	var target *runner.TargetBranchError
 	switch {
+	case errors.As(err, &target) && action == ApplyAction:
+		return fmt.Sprintf(" Runner mode applies only merge requests into the default branch, whose approval rules it relies on. Retarget the merge request to `%s`, get it approved there, then comment `tfc apply` again.", target.Default)
 	case errors.As(err, &target):
-		hint = fmt.Sprintf(" Runner mode applies only merge requests into the default branch, whose approval rules it relies on. Retarget the merge request to `%s`, get it approved there, then comment `tfc apply` again.", target.Default)
+		return fmt.Sprintf(" Runner plans in this repository wait for an approved merge request into the default branch. Retarget the merge request to `%s`, get it approved there, then comment `tfc %v` again.", target.Default, action)
 	case errors.As(err, &moved) && action == ApplyAction:
-		hint = " TFBuddy applies only the commit `tfc apply` was run on. Comment `tfc apply` again once the merge request is approved at its head."
+		return " TFBuddy applies only the commit `tfc apply` was run on. Comment `tfc apply` again once the merge request is approved at its head."
 	case errors.As(err, &moved):
-		hint = " The new head gets its own plan when it is pushed, or comment `tfc plan`."
+		return " The new head gets its own plan when it is pushed, or comment `tfc plan`."
 	case errors.Is(err, runner.ErrNotApproved):
-		hint = " Get it approved at its head, then comment `tfc apply` again."
+		return fmt.Sprintf(" Get it approved at its head, then comment `tfc %v` again.", action)
 	case errors.As(err, &commit) || !errors.Is(err, runner.ErrRefused):
-		hint = fmt.Sprintf(" Comment `tfc %v` again.", action)
+		return fmt.Sprintf(" Comment `tfc %v` again.", action)
 	}
-	return fmt.Errorf("refusing to run runner %v for workspace %s: %w.%s", action, ws.Name, err, hint)
+	return ""
 }
 
 // runnerDispatchError marks an error that already has a TFR/ status, so no
