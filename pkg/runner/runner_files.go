@@ -160,6 +160,10 @@ func approvalsSettling(status string) bool {
 const (
 	approvalSyncFirstDelay = time.Second
 	approvalSyncMaxDelay   = 5 * time.Second
+	// approvalSyncReadGrace is how long the reads after the last sleep may
+	// take, by default: the sleeps end at ApprovalSyncWait, and the wait's
+	// reads at most this much later.
+	approvalSyncReadGrace = 5 * time.Second
 )
 
 // ApprovalSyncError means a merge request was still not approved when TFBuddy
@@ -204,15 +208,18 @@ type approvalRead struct {
 // head that moves during the wait is refused as moved. Only GitLab's own
 // verdict counts, and the caller reads the head once more after it.
 //
-// The reads after the first one share the wait's deadline, so a slow or
-// stalled GitLab can't stretch the wait past ApprovalSyncWait. Running out of
-// it ends the wait like the budget does; a canceled ctx is still an error.
+// The reads after the first one share the wait's deadline, ApprovalSyncWait
+// plus approvalReadGrace, so a slow or stalled GitLab can't stretch the
+// wait much past ApprovalSyncWait, and the last poll still has time to read.
+// Running out of it while GitLab still reported a transient status ends the
+// wait like the budget does. A canceled ctx is still an error, and so is a
+// failed read once GitLab reported a settled status.
 func (c *Client) readApproval(ctx context.Context, project string, iid int, sha, def, status string) (approvalRead, error) {
 	start := c.now()
-	waitCtx, cancel := context.WithTimeout(ctx, c.settings.ApprovalSyncWait)
+	waitCtx, cancel := context.WithTimeout(ctx, c.settings.ApprovalSyncWait+c.approvalReadGrace)
 	defer cancel()
 	stopped := func(reads int) (approvalRead, bool) {
-		if ctx.Err() != nil || waitCtx.Err() == nil {
+		if ctx.Err() != nil || waitCtx.Err() == nil || !approvalsSettling(status) {
 			return approvalRead{}, false
 		}
 		waited := c.now().Sub(start)

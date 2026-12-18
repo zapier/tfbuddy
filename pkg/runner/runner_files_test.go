@@ -461,21 +461,33 @@ func TestCheckRunnerFilesGuardedRepoApprovalSyncDeadline(t *testing.T) {
 	// A stalled approval read ends the wait at its deadline instead of
 	// holding the worker past it.
 	gl := &fakeGitLab{mrFiles: []string{"main.tf"}, mrs: mrsWithStatus(testSHA, "approvals_syncing"), notApproved: true, blockApprovalsFrom: 2}
+	c := syncClient(gl, 50*time.Millisecond)
+	c.approvalReadGrace = 0
 	started := time.Now()
-	err := checkSync(syncClient(gl, 50*time.Millisecond), "example/terraform")
+	err := checkSync(c, "example/terraform")
 	assert.Less(t, time.Since(started), 5*time.Second)
 	require.ErrorIs(t, err, ErrRefused)
 	var serr *ApprovalSyncError
-	require.ErrorAs(t, err, &serr, "an expired deadline is still GitLab syncing")
+	require.ErrorAs(t, err, &serr, "an expired deadline while GitLab syncs is still GitLab syncing")
 	assert.Equal(t, "approvals_syncing", serr.Status)
 	assert.Equal(t, 2, countCalls(gl.calls, "MergeRequestApproved"))
 	assert.Equal(t, "GetMergeRequest", gl.calls[len(gl.calls)-1], "the head is still read once more after the wait")
+
+	// GitLab had settled when the read timed out: the failed read is an
+	// error, not a claim that GitLab was still syncing.
+	gl = &fakeGitLab{mrFiles: []string{"main.tf"}, mrs: mrsWithStatus(testSHA, "approvals_syncing", "not_approved"), notApproved: true, blockApprovalsFrom: 2}
+	c = syncClient(gl, 50*time.Millisecond)
+	c.approvalReadGrace = 0
+	err = checkSync(c, "example/terraform")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorContains(t, err, "could not read the approvals of merge request !42")
+	assert.NotErrorIs(t, err, ErrRefused)
 
 	// The caller's cancellation is still an error, not a refusal.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	gl = &fakeGitLab{mrFiles: []string{"main.tf"}, mrs: mrsWithStatus(testSHA, "approvals_syncing"), notApproved: true, blockApprovalsFrom: 2}
-	c := syncClient(gl, 30*time.Second)
+	c = syncClient(gl, 30*time.Second)
 	sleep := c.sleep
 	c.sleep = func(sctx context.Context, d time.Duration) error {
 		cancel()
@@ -484,6 +496,27 @@ func TestCheckRunnerFilesGuardedRepoApprovalSyncDeadline(t *testing.T) {
 	err = c.CheckRunnerFiles(ctx, "example/terraform", 42, testSHA)
 	require.ErrorIs(t, err, context.Canceled)
 	assert.NotErrorIs(t, err, ErrRefused)
+}
+
+func TestCheckRunnerFilesGuardedRepoPollsAtTheEndOfTheWait(t *testing.T) {
+	// With the real clock and sleeper, the last sleep runs to the end of
+	// the wait, and the poll after it still has time to read the head and
+	// the approval, each a network round trip.
+	gl := &fakeGitLab{
+		mrFiles:   []string{"main.tf"},
+		mrs:       mrsWithStatus(testSHA, "approvals_syncing", "approvals_syncing", "mergeable"),
+		approvals: []bool{false, true},
+		latency:   20 * time.Millisecond,
+	}
+	c := newTestClient(gl, ActionPlan)
+	c.settings.GuardedRepos = []string{"example/terraform"}
+	c.settings.ApprovalSyncWait = 200 * time.Millisecond
+	c.now = time.Now
+	c.sleep = sleepContext
+	started := time.Now()
+	require.NoError(t, checkSync(c, "example/terraform"), "GitLab settled during the wait")
+	assert.GreaterOrEqual(t, time.Since(started), 200*time.Millisecond)
+	assert.Equal(t, 2, countCalls(gl.calls, "MergeRequestApproved"))
 }
 
 func countCalls(calls []string, prefix string) int {

@@ -35,6 +35,9 @@ type Client struct {
 	nonce    func() string
 	// sleep waits d or until ctx is done.
 	sleep func(ctx context.Context, d time.Duration) error
+	// approvalReadGrace is how long the approval wait's last reads may run
+	// past ApprovalSyncWait.
+	approvalReadGrace time.Duration
 }
 
 // ErrNoApplyIdentity means there is no separate apply identity, so applies
@@ -44,7 +47,8 @@ var ErrNoApplyIdentity = errors.New("runner mode has no separate apply identity 
 // NewClient returns a Client. apply creates apply pipelines only; nil
 // refuses applies.
 func NewClient(api GitLabAPI, apply PipelineCreator, meta MetadataReader, settings Settings) *Client {
-	return &Client{api: api, apply: apply, meta: meta, settings: settings, now: time.Now, nonce: randomNonce, sleep: sleepContext}
+	return &Client{api: api, apply: apply, meta: meta, settings: settings, now: time.Now, nonce: randomNonce, sleep: sleepContext,
+		approvalReadGrace: approvalSyncReadGrace}
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {

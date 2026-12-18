@@ -50,7 +50,10 @@ type fakeGitLab struct {
 	// blockApprovalsFrom makes approval reads from this one (1-based) on
 	// block until their context is done. 0 never blocks.
 	blockApprovalsFrom int
-	rules              []ApprovalRule
+	// latency delays each merge request and approval read, like a network
+	// round trip; a done context ends the read early.
+	latency time.Duration
+	rules   []ApprovalRule
 	// rulesFn, when set, returns the rules in place of rules.
 	rulesFn         func() []ApprovalRule
 	rulesErr        error
@@ -98,8 +101,24 @@ func (f *fakeGitLab) CancelPipeline(_ context.Context, _, pipelineID int) error 
 	return f.cancelErr
 }
 
-func (f *fakeGitLab) GetMergeRequest(context.Context, string, int) (*MergeRequest, error) {
+// roundTrip waits f.latency, and fails like an HTTP client once ctx is done.
+func (f *fakeGitLab) roundTrip(ctx context.Context) error {
+	if f.latency > 0 {
+		t := time.NewTimer(f.latency)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+		case <-t.C:
+		}
+	}
+	return ctx.Err()
+}
+
+func (f *fakeGitLab) GetMergeRequest(ctx context.Context, _ string, _ int) (*MergeRequest, error) {
 	f.calls = append(f.calls, "GetMergeRequest")
+	if err := f.roundTrip(ctx); err != nil {
+		return nil, err
+	}
 	if f.mrErr != nil {
 		return nil, f.mrErr
 	}
@@ -130,6 +149,10 @@ func (f *fakeGitLab) MergeRequestApproved(ctx context.Context, _ string, _ int) 
 		f.approvalReads++
 		<-ctx.Done()
 		return false, ctx.Err()
+	}
+	if err := f.roundTrip(ctx); err != nil {
+		f.approvalReads++
+		return false, err
 	}
 	approved := !f.notApproved
 	if len(f.approvals) > 0 {
