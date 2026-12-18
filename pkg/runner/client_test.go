@@ -599,7 +599,7 @@ func TestDetectBackendThroughAPI(t *testing.T) {
 	}}
 	d, err := newTestClient(gl, ActionPlan).DetectBackend(context.Background(), "example/terraform", dir, testSHA)
 	require.NoError(t, err)
-	assert.True(t, d.Runner())
+	assert.True(t, d.S3())
 	assert.ElementsMatch(t, []string{dir + "/terraform.tf", dir + "/main.tf"}, gl.reads, "only the root's own .tf files are read")
 
 	gl = &fakeGitLab{listErr: errors.New("500")}
@@ -634,7 +634,7 @@ func TestDetectBackendThroughAPI(t *testing.T) {
 	}}
 	d, err = newTestClient(gl, ActionPlan).DetectBackend(context.Background(), "p", dir, testSHA)
 	require.NoError(t, err)
-	assert.True(t, d.Runner())
+	assert.True(t, d.S3())
 	assert.Equal(t, []string{dir + "/terraform.tf"}, gl.reads)
 }
 

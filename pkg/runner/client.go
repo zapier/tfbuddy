@@ -12,7 +12,7 @@ import (
 	"github.com/zapier/tfbuddy/pkg/runstream"
 )
 
-// A root past either limit is refused rather than half-read.
+// A root module past either limit is refused rather than half-read.
 const (
 	maxTerraformFiles     = 200
 	maxTerraformFileBytes = 1 << 20
@@ -70,14 +70,14 @@ func (c *Client) CanApply() error {
 	return nil
 }
 
-// DetectBackend reports the backend of the root in dir at sha.
+// DetectBackend reports the backend of the root module in dir at sha.
 func (c *Client) DetectBackend(ctx context.Context, project, dir, sha string) (Detection, error) {
 	names, err := c.api.ListDirectoryFiles(ctx, project, dir, sha)
 	if err != nil {
 		return Detection{}, fmt.Errorf("could not list %s at %s: %w", dir, shortSHA(sha), err)
 	}
 	if !slices.ContainsFunc(names, IsTerraformFile) {
-		// Fail closed: a root without Terraform files never falls back to
+		// Fail closed: a root module without Terraform files never falls back to
 		// Terraform Cloud.
 		return Detection{}, fmt.Errorf("%s has no Terraform files at %s", dir, shortSHA(sha))
 	}

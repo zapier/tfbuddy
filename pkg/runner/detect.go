@@ -12,21 +12,22 @@ import (
 	hcljson "github.com/hashicorp/hcl/v2/json"
 )
 
-// BackendS3 is the backend type that puts a root in runner mode.
+// BackendS3 is the backend type that puts a root module in runner mode.
 const BackendS3 = "s3"
 
 // BackendCloud is reported for a `cloud {}` block, which has no type label.
 const BackendCloud = "cloud"
 
-// Detection is the backend a root declares.
+// Detection is the backend a root module declares.
 type Detection struct {
 	// Backend is the backend type, BackendCloud, or "" for none.
 	Backend string
 	File    string
 }
 
-// Runner reports whether the root is in runner mode: only `backend "s3"` is.
-func (d Detection) Runner() bool {
+// S3 reports whether the backend is s3: the state lives in a bucket only a
+// runner pipeline can reach, so Terraform Cloud must not plan it.
+func (d Detection) S3() bool {
 	return d.Backend == BackendS3
 }
 
@@ -41,7 +42,7 @@ func (d Detection) String() string {
 	}
 }
 
-// ErrAmbiguousBackend means a root declares more than one backend; guessing
+// ErrAmbiguousBackend means a root module declares more than one backend; guessing
 // could pick the wrong state.
 var ErrAmbiguousBackend = errors.New("more than one backend or cloud block")
 
@@ -77,7 +78,7 @@ func isOverrideFile(name string) bool {
 	return base == "override" || strings.HasSuffix(base, "_override")
 }
 
-// DetectBackend reports the backend of one root's files, following Terraform's
+// DetectBackend reports the backend of one root module's files, following Terraform's
 // override rules.
 func DetectBackend(files map[string][]byte) (Detection, error) {
 	names := make([]string, 0, len(files))
@@ -88,12 +89,12 @@ func DetectBackend(files map[string][]byte) (Detection, error) {
 }
 
 // conventionalFiles usually hold the terraform block; reading them first means
-// most roots need one read.
+// most root modules need one read.
 var conventionalFiles = []string{"terraform.tf", "backend.tf", "versions.tf", "main.tf"}
 
 // detectRoot reads only what it needs. A non-S3 backend ends the read even if
 // a file before it could not be read or parsed: Terraform refuses a second
-// backend in a root, so the rest can't make it an S3 root. An S3 backend, or
+// backend in a root module, so the rest cannot make it one. An S3 backend, or
 // none, needs every file read and parsed; a file that isn't is an error, never
 // a guess.
 func detectRoot(names []string, read func(name string) ([]byte, error)) (Detection, error) {
@@ -143,7 +144,7 @@ func detectRoot(names []string, read func(name string) ([]byte, error)) (Detecti
 			override = &blocks[0]
 		}
 	}
-	if override != nil && !override.Runner() {
+	if override != nil && !override.S3() {
 		return *override, nil
 	}
 
@@ -161,7 +162,7 @@ func detectRoot(names []string, read func(name string) ([]byte, error)) (Detecti
 			continue
 		}
 		found = append(found, blocks...)
-		if override == nil && len(found) == 1 && !found[0].Runner() {
+		if override == nil && len(found) == 1 && !found[0].S3() {
 			return found[0], nil
 		}
 	}
