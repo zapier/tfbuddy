@@ -25,6 +25,17 @@ type Detection struct {
 	File    string
 }
 
+// Root is one workspace root as the runner reads it: the backend its files
+// declare, and the exact Terraform version they pin. Both come from the same
+// read of the same files at the same commit.
+type Root struct {
+	Detection
+	// TerraformVersion is the exact x.y.z the root pins in its required_version,
+	// and empty when the job keeps its default image (not a runner root, no exact
+	// pin, a constraint it cannot satisfy, or a pin below the configured floor).
+	TerraformVersion string
+}
+
 // Runner reports whether the root is in runner mode: only `backend "s3"` is.
 func (d Detection) Runner() bool {
 	return d.Backend == BackendS3

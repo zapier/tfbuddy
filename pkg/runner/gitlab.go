@@ -131,6 +131,10 @@ type PipelineRequest struct {
 	MergeRequestIID int
 	// SHA is the exact commit the job must run.
 	SHA string
+	// TerraformVersion is the exact x.y.z the workspace root pins in its
+	// required_version, and empty when the job keeps its default image. The
+	// job picks its image from it; a range never reaches here.
+	TerraformVersion string
 }
 
 var workspacePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
@@ -156,16 +160,26 @@ func (r PipelineRequest) Validate() error {
 		clean == ".." || strings.HasPrefix(clean, "../") {
 		return fmt.Errorf("directory %q is not a clean path inside the repository", r.Dir)
 	}
+	if r.TerraformVersion != "" && !exactVersionPattern.MatchString(r.TerraformVersion) {
+		return fmt.Errorf("terraform version %q is not an exact x.y.z", r.TerraformVersion)
+	}
 	return nil
 }
 
 // Variables returns the TFR_* pipeline variables in a fixed order.
 func (r PipelineRequest) Variables() []Variable {
-	return []Variable{
+	vars := []Variable{
 		{Key: "TFR_ACTION", Value: r.Action},
 		{Key: "TFR_DIR", Value: path.Clean(r.Dir)},
 		{Key: "TFR_WORKSPACE", Value: r.Workspace},
 		{Key: "TFR_MR_IID", Value: strconv.Itoa(r.MergeRequestIID)},
 		{Key: "TFR_SHA", Value: strings.ToLower(r.SHA)},
 	}
+	// Only when the root pins one: the job files select an image with
+	// `if: '$TFR_TERRAFORM_VERSION == "<version>"'`, and no variable means the
+	// job's own default image.
+	if r.TerraformVersion != "" {
+		vars = append(vars, Variable{Key: "TFR_TERRAFORM_VERSION", Value: r.TerraformVersion})
+	}
+	return vars
 }

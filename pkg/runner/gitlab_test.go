@@ -74,3 +74,34 @@ func TestJobName(t *testing.T) {
 	assert.Equal(t, "tfr:plan", JobName(ActionPlan))
 	assert.Equal(t, "tfr:apply", JobName(ActionApply))
 }
+
+func TestPipelineVariablesCarryTheRootsTerraformVersion(t *testing.T) {
+	req := validRequest()
+	req.TerraformVersion = "1.12.2"
+	vars := req.Variables()
+	assert.Equal(t, Variable{Key: "TFR_TERRAFORM_VERSION", Value: "1.12.2"}, vars[len(vars)-1],
+		"the job picks its image from it, and only a root that pins one sends it")
+
+	// No pin: the variable is absent, so the job keeps its own default image.
+	assert.Len(t, validRequest().Variables(), 5)
+	for _, v := range validRequest().Variables() {
+		assert.NotEqual(t, "TFR_TERRAFORM_VERSION", v.Key)
+	}
+}
+
+func TestPipelineRequestValidateTerraformVersion(t *testing.T) {
+	ok := validRequest()
+	ok.TerraformVersion = "1.10.0"
+	assert.NoError(t, ok.Validate(), "the oldest runner image is accepted")
+
+	for name, version := range map[string]string{
+		"a range":      ">= 1.11",
+		"two parts":    "1.12",
+		"a v prefix":   "v1.12.2",
+		"a prerelease": "1.12.2-beta1",
+	} {
+		req := validRequest()
+		req.TerraformVersion = version
+		assert.Error(t, req.Validate(), name)
+	}
+}
