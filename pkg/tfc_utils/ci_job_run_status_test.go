@@ -1,6 +1,7 @@
 package tfc_utils
 
 import (
+	"strings"
 	"testing"
 
 	gogitlab "gitlab.com/gitlab-org/api/client-go"
@@ -33,5 +34,22 @@ func Test_tfbuddyStatusesCountsRunnerStatuses(t *testing.T) {
 	})
 	if len(got) != 1 || got[0].Name != vcs.RunnerCommitStatusPrefix+"plan/a" {
 		t.Fatalf("tfbuddyStatuses() = %v, want the runner plan status", got)
+	}
+}
+
+// A commit that changes no workspace gets vcs.NoWorkspacesStatusName, and the
+// job must count it. Released checkers (v0.8.x counts "TFC/" only, v0.10.x
+// "TFC/" and "TFR/") must count it too, so no repository has to update its
+// CI image: hence the literal prefix.
+func Test_tfbuddyStatusesCountsTheNoWorkspacesStatus(t *testing.T) {
+	if !strings.HasPrefix(vcs.NoWorkspacesStatusName, "TFC/") {
+		t.Fatalf("%q does not start with TFC/, which released checkers count", vcs.NoWorkspacesStatusName)
+	}
+	got := tfbuddyStatuses([]*gogitlab.CommitStatus{
+		{Name: "lint", Status: "success"},
+		{Name: vcs.NoWorkspacesStatusName, Status: "success"},
+	})
+	if len(got) != 1 || got[0].Name != vcs.NoWorkspacesStatusName {
+		t.Fatalf("tfbuddyStatuses() = %v, want the no-workspaces status", got)
 	}
 }

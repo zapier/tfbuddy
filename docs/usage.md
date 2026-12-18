@@ -202,6 +202,38 @@ also has **Pipelines must succeed** enabled, a pending status that never
 resolves can block the merge request from merging; plan carefully before
 combining the two.
 
+##### Pushes that change no workspace
+
+When a push to an open GitLab merge request changes no workspace, TFBuddy has
+nothing to plan. It posts one `TFC/no-workspaces` commit status, in the
+`success` state, on the commit's CI pipeline, so the `tfc status` CI job sees
+that TFBuddy got the push instead of waiting out `TFBUDDY_STATUS_TRIGGER_WAIT`
+and reporting a missed webhook. A push whose webhook never arrives still gets no
+status, and the job still fails it.
+
+TFBuddy only posts it after discovery has read `.tfbuddy.yaml` and finished
+without an error. It posts nothing when `.tfbuddy.yaml` is missing or can't be
+parsed, when discovery fails, for a merge request that is closed or merged, or
+for a `tfc` command. Runner plans are refused per workspace, so a refused commit
+always has a workspace and never gets it.
+
+Discovery reads the merge request's current diff and source branch, not the
+pushed commit. So TFBuddy also posts nothing unless the merge request's head is
+that commit both before and after discovery: when a later push has moved it,
+discovery read the later push, and the earlier commit keeps failing the job if
+it needed a plan. The read after discovery must also still show the merge
+request open.
+
+The status never stands in for a plan or an apply. It has no workspace in its
+name, so it never replaces a `TFC/<action>/<workspace>` status, and the
+`TFBUDDY_REQUIRE_PIPELINE_SUCCESS` gate ignores it like every `TFC/*` status.
+TFBuddy waits up to 30 seconds for GitLab to create the commit's CI pipeline,
+and posts nothing if there is none: GitLab would otherwise put the status on a
+pipeline of its own, and on a commit with no CI that pipeline could pass
+**Pipelines must succeed** by itself. TFBuddy's own runner pipelines don't count
+as CI here: like the apply gate, it skips a pipeline created through the API
+whose `tfr:plan` or `tfr:apply` job ran.
+
 ##### .tfbuddy.yaml
 
 To use TF Buddy in a given repo, place a file named `.tfbuddy.yaml` in its root, with contents similar to this:

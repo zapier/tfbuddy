@@ -104,6 +104,11 @@ type TFCTrigger struct {
 	runstream runstream.StreamClient
 
 	runnerFiles runnerFilesCheck
+	// discovered is set once workspace discovery has read the project's
+	// .tfbuddy.yaml and finished without an error. Discovery also returns no
+	// workspaces, without an error, for an automatic event in a project with
+	// no readable .tfbuddy.yaml; this tells the two apart.
+	discovered bool
 }
 
 type TFCTriggerOptions struct {
@@ -429,6 +434,7 @@ func (t *TFCTrigger) getTriggeredWorkspaces(ctx context.Context, modifiedFiles [
 	} else {
 		triggeredWorkspaces = affectedWorkspaces
 	}
+	t.discovered = true
 	return triggeredWorkspaces, affectedWorkspaces, nil
 }
 
@@ -657,6 +663,7 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 			t.postUpdate(ctx, ErrNoChangesDetected.Error())
 		} else {
 			log.Debug().Msg("No Terraform changes found in changeset.")
+			t.postNoWorkspacesStatus(ctx, mr)
 		}
 		return &TriggeredTFCWorkspaces{}, nil
 	}
@@ -717,6 +724,7 @@ func (t *TFCTrigger) SkipTFCEvents(ctx context.Context, reason string) (*Trigger
 	}
 	if len(triggeredWorkspaces) == 0 {
 		log.Debug().Msg("No Terraform changes found in changeset.")
+		t.postNoWorkspacesStatus(ctx, mr)
 		return &TriggeredTFCWorkspaces{}, nil
 	}
 
@@ -757,6 +765,65 @@ func (t *TFCTrigger) SkipTFCEvents(ctx context.Context, reason string) (*Trigger
 		status.Executed = append(status.Executed, ws.Name)
 	}
 	return status, nil
+}
+
+// noWorkspacesStatusBudget bounds postNoWorkspacesStatus. Most of it is the
+// wait for GitLab to create the merge request pipeline, which can come after
+// the webhook. The handler keeps its message in progress (see jsqueue), so the
+// wait does not cause a redelivery.
+const noWorkspacesStatusBudget = 45 * time.Second
+
+// postNoWorkspacesStatus posts vcs.NoWorkspacesStatusName on the commit of a
+// push whose merge request changes no workspace. A CI job that waits for a
+// TFBuddy status (`tfbuddy tfc status`) then passes, where it used to wait out
+// its timeout and report a missed webhook. A missed webhook still leaves the
+// commit with no status, so the job keeps catching those.
+//
+// The status is only posted for an automatic plan of an open merge request,
+// after a discovery that read .tfbuddy.yaml and finished without an error. The
+// callers reach this before dispatch, which is where runner pipelines are
+// refused, so a refused commit never gets it: a refusal needs a workspace.
+// Failures are logged, like every other commit status.
+//
+// Discovery reads the merge request's current diff and source branch, not
+// this commit. When a later push has moved the head, what it read belongs to
+// that push, and a success here could pass a commit that needs a plan. So the
+// head must be this commit both in mr, read before discovery, and in a fresh
+// read after it; otherwise nothing is posted and a missed plan still fails the
+// CI job. The fresh read must also still show the merge request open: closing,
+// merging or locking it leaves the head where it was.
+func (t *TFCTrigger) postNoWorkspacesStatus(ctx context.Context, mr vcs.DetailedMR) {
+	if t.GetTriggerSource() != MergeRequestEventTrigger || t.GetAction() != PlanAction || !t.discovered || t.GetCommitSHA() == "" {
+		return
+	}
+	logger := log.With().Str("project", t.GetProjectNameWithNamespace()).Int("mergeRequestID", t.GetMergeRequestIID()).
+		Str("commitSHA", t.GetCommitSHA()).Logger()
+	if state := mr.GetState(); state != "opened" {
+		logger.Debug().Str("state", state).Msg("merge request is not open; not posting the no-workspaces status")
+		return
+	}
+	if head := mr.GetHeadSHA(); head != t.GetCommitSHA() {
+		logger.Info().Str("headSHA", head).Msg("merge request head was another commit before discovery; not posting the no-workspaces status")
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, noWorkspacesStatusBudget)
+	defer cancel()
+	after, err := t.gl.GetMergeRequest(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace())
+	if err != nil {
+		logger.Warn().Err(err).Msg("could not read the merge request again; not posting the no-workspaces status")
+		return
+	}
+	if state := after.GetState(); state != "opened" {
+		logger.Debug().Str("state", state).Msg("merge request is no longer open; not posting the no-workspaces status")
+		return
+	}
+	if head := after.GetHeadSHA(); head != t.GetCommitSHA() {
+		logger.Info().Str("headSHA", head).Msg("merge request head moved during discovery; not posting the no-workspaces status")
+		return
+	}
+	if err := t.gl.SetNoWorkspacesStatus(ctx, t.GetProjectNameWithNamespace(), t.GetCommitSHA(), t.GetMergeRequestIID()); err != nil {
+		logger.Warn().Err(err).Msg("could not post the no-workspaces commit status")
+	}
 }
 
 // postPendingStatusForAction posts a pending TFC/<action>/<ws> commit status
