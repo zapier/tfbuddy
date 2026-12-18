@@ -26,6 +26,12 @@ type GitClient interface {
 	AddMergeRequestDiscussionReply(ctx context.Context, mrIID int, project, discussionID, comment string) (MRNote, error)
 	SetCommitStatus(ctx context.Context, projectWithNS string, commitSHA string, status CommitStatusOptions) (CommitStatus, error)
 	SetWorkspaceStatus(ctx context.Context, status WorkspaceStatus) error
+	// SetNoWorkspacesStatus posts NoWorkspacesStatusName as a success on the
+	// commit's CI pipeline. It never creates a pipeline for it: when the commit
+	// has no CI pipeline it posts nothing and returns ErrNoCIPipeline, because
+	// a pipeline holding only that success could pass a "pipeline must
+	// succeed" merge check.
+	SetNoWorkspacesStatus(ctx context.Context, project, commitSHA string, mrIID int) error
 	GetPipelinesForCommit(ctx context.Context, projectWithNS string, commitSHA string) ([]ProjectPipeline, error)
 	GetCommitJobStatuses(ctx context.Context, projectWithNS string, commitSHA string) ([]CommitJobStatus, error)
 	// GetAllCommitJobStatuses also returns superseded statuses.
