@@ -28,17 +28,18 @@ func (t *TFCTrigger) runnerBackend() (runner.Backend, bool) {
 
 // A listed root whose backend can't be read is not run at all: Terraform Cloud
 // would use the old state.
-func (t *TFCTrigger) runnerModeFor(ctx context.Context, b runner.Backend, ws *TFCWorkspace) (bool, error) {
+func (t *TFCTrigger) runnerModeFor(ctx context.Context, b runner.Backend, ws *TFCWorkspace) (runner.Root, bool, error) {
 	if !b.IsRunnerWorkspace(ws.Organization, ws.Name) {
-		return false, nil
+		return runner.Root{}, false, nil
 	}
-	d, err := b.DetectBackend(ctx, t.GetProjectNameWithNamespace(), ws.Dir, t.GetCommitSHA())
+	root, err := b.DetectRoot(ctx, t.GetProjectNameWithNamespace(), ws.Dir, t.GetCommitSHA())
 	if err != nil {
-		return false, fmt.Errorf("could not tell whether workspace %s runs in runner mode: %w", ws.Name, err)
+		return runner.Root{}, false, fmt.Errorf("could not tell whether workspace %s runs in runner mode: %w", ws.Name, err)
 	}
 	log.Info().Str("ws", ws.Name).Str("dir", ws.Dir).Str("sha", t.GetCommitSHA()).
-		Str("backend", d.String()).Bool("runner", d.Runner()).Msg("detected the root's backend")
-	return d.Runner(), nil
+		Str("backend", root.String()).Bool("runner", root.Runner()).Str("terraform", root.TerraformVersion).
+		Msg("detected the root's backend")
+	return root, root.Runner(), nil
 }
 
 // runnerRoots reports which workspaces run in runner mode, so their failure
@@ -51,7 +52,7 @@ func (t *TFCTrigger) runnerRoots(ctx context.Context, workspaces []*TFCWorkspace
 	}
 	roots := map[string]bool{}
 	for _, ws := range workspaces {
-		runnerMode, err := t.runnerModeFor(ctx, b, ws)
+		_, runnerMode, err := t.runnerModeFor(ctx, b, ws)
 		roots[ws.Name] = err != nil || runnerMode
 	}
 	return roots
@@ -165,7 +166,7 @@ type runnerDispatchError struct {
 func (e *runnerDispatchError) Error() string { return e.err.Error() }
 func (e *runnerDispatchError) Unwrap() error { return e.err }
 
-func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.Backend, cfgWS *TFCWorkspace, mr vcs.DetailedMR) error {
+func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.Backend, cfgWS *TFCWorkspace, mr vcs.DetailedMR, root runner.Root) error {
 	ctx, span := otel.Tracer("TFC").Start(ctx, "triggerRunnerRunForWorkspace")
 	defer span.End()
 
@@ -222,14 +223,15 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 	}
 
 	run, err := b.StartPipeline(ctx, runner.PipelineRequest{
-		Project:         t.GetProjectNameWithNamespace(),
-		Ref:             mr.GetSourceBranch(),
-		Action:          t.GetAction().String(),
-		Dir:             cfgWS.Dir,
-		Organization:    cfgWS.Organization,
-		Workspace:       cfgWS.Name,
-		MergeRequestIID: t.GetMergeRequestIID(),
-		SHA:             t.GetCommitSHA(),
+		Project:          t.GetProjectNameWithNamespace(),
+		Ref:              mr.GetSourceBranch(),
+		Action:           t.GetAction().String(),
+		Dir:              cfgWS.Dir,
+		Organization:     cfgWS.Organization,
+		Workspace:        cfgWS.Name,
+		MergeRequestIID:  t.GetMergeRequestIID(),
+		SHA:              t.GetCommitSHA(),
+		TerraformVersion: root.TerraformVersion,
 	})
 	if err != nil {
 		if errors.Is(err, runner.ErrRefused) {
@@ -394,7 +396,7 @@ func (t *TFCTrigger) cleanupRunnerWorkspace(ctx context.Context, b runner.Backen
 	if err != nil {
 		// The root is on Terraform Cloud, so its Terraform Cloud lock still
 		// needs releasing.
-		if runnerMode, derr := t.runnerModeFor(ctx, b, ws); derr == nil && !runnerMode {
+		if _, runnerMode, derr := t.runnerModeFor(ctx, b, ws); derr == nil && !runnerMode {
 			log.Warn().Err(err).Str("ws", ws.Name).Msg("could not check the runner lock; the root is not in runner mode, so cleaning up in Terraform Cloud")
 			return false, false, nil
 		}
@@ -403,12 +405,12 @@ func (t *TFCTrigger) cleanupRunnerWorkspace(ctx context.Context, b runner.Backen
 	if released {
 		// The MR may have moved the root back to Terraform Cloud and applied
 		// there too.
-		if runnerMode, derr := t.runnerModeFor(ctx, b, ws); derr == nil && !runnerMode {
+		if _, runnerMode, derr := t.runnerModeFor(ctx, b, ws); derr == nil && !runnerMode {
 			return true, false, nil
 		}
 		return true, true, nil
 	}
-	runnerMode, err := t.runnerModeFor(ctx, b, ws)
+	_, runnerMode, err := t.runnerModeFor(ctx, b, ws)
 	if err != nil {
 		log.Warn().Err(err).Str("ws", ws.Name).Msg("could not detect the backend during cleanup")
 		return false, false, nil

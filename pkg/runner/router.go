@@ -12,6 +12,9 @@ import (
 type Backend interface {
 	IsRunnerWorkspace(org, name string) bool
 	DetectBackend(ctx context.Context, project, dir, sha string) (Detection, error)
+	// DetectRoot reads the root once: its backend and the exact Terraform version
+	// it pins, "" when the job keeps its default image.
+	DetectRoot(ctx context.Context, project, dir, sha string) (Root, error)
 	StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.Run, error)
 	CanApply() error
 	// CheckRunnerFiles refuses (ErrRefused) a merge request whose changed
@@ -78,6 +81,10 @@ func (r *Router) IsRunnerWorkspace(org, name string) bool {
 
 func (r *Router) DetectBackend(ctx context.Context, project, dir, sha string) (Detection, error) {
 	return r.runner.DetectBackend(ctx, project, dir, sha)
+}
+
+func (r *Router) DetectRoot(ctx context.Context, project, dir, sha string) (Root, error) {
+	return r.runner.DetectRoot(ctx, project, dir, sha)
 }
 
 func (r *Router) CanApply() error {

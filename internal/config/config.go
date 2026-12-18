@@ -12,82 +12,88 @@ import (
 )
 
 const (
-	KeyLogLevel                 = "log-level"
-	KeyDevMode                  = "dev-mode"
-	KeyOTELEnabled              = "otel-enabled"
-	KeyOTELCollectorHost        = "otel-collector-host"
-	KeyOTELCollectorPort        = "otel-collector-port"
-	KeyGitlabHookSecretKey      = "gitlab-hook-secret-key"
-	KeyGithubHookSecretKey      = "github-hook-secret-key"
-	KeyDefaultTFCOrganization   = "default-tfc-organization"
-	KeyWorkspaceAllowList       = "workspace-allow-list"
-	KeyWorkspaceDenyList        = "workspace-deny-list"
-	KeyAllowAutoMerge           = "allow-auto-merge"
-	KeyFailCIOnSentinelSoftFail = "fail-ci-on-sentinel-soft-fail"
-	KeyDeleteOldComments        = "delete-old-comments"
-	KeyNATSServiceURL           = "nats-service-url"
-	KeyGitlabProjectAllowList   = "gitlab-project-allow-list"
-	KeyLegacyProjectAllowList   = "project-allow-list"
-	KeyGithubRepoAllowList      = "github-repo-allow-list"
-	KeyGithubCloneDepth         = "github-clone-depth"
-	KeyGitlabCloneDepth         = "gitlab-clone-depth"
-	KeyTFCRateLimitRPS          = "tfc-rate-limit-rps"
-	KeyTFCRateLimitBurst        = "tfc-rate-limit-burst"
-	KeyJetStreamDedupWindow     = "jetstream-dedup-window"
-	KeyRequirePipelineSuccess   = "require-pipeline-success"
-	KeyBlockApplyOnDraft        = "block-apply-on-draft"
-	KeyStatusTriggerWait        = "status-trigger-wait"
-	KeySkipAutoPlanLabels       = "skip-auto-plan-labels"
-	KeyCostEstimateMinDelta     = "cost-estimate-min-delta"
-	KeyRunRepoAllowList         = "run-repo-allow-list"
-	KeyRepoNotAllowedMessage    = "repo-not-allowed-message"
-	KeyRunnerEnabled            = "runner-enabled"
-	KeyRunnerWorkspaces         = "runner-workspaces"
-	KeyRunnerPipelineTimeout    = "runner-pipeline-timeout"
-	KeyRunnerApplyGitlabToken   = "runner-apply-gitlab-token"
-	KeyRunnerGuardedPaths       = "runner-guarded-paths"
-	KeyRunnerGuardedRepos       = "runner-guarded-repos"
-	KeyRunnerApprovalSyncWait   = "runner-approval-sync-wait"
+	KeyLogLevel                  = "log-level"
+	KeyDevMode                   = "dev-mode"
+	KeyOTELEnabled               = "otel-enabled"
+	KeyOTELCollectorHost         = "otel-collector-host"
+	KeyOTELCollectorPort         = "otel-collector-port"
+	KeyGitlabHookSecretKey       = "gitlab-hook-secret-key"
+	KeyGithubHookSecretKey       = "github-hook-secret-key"
+	KeyDefaultTFCOrganization    = "default-tfc-organization"
+	KeyWorkspaceAllowList        = "workspace-allow-list"
+	KeyWorkspaceDenyList         = "workspace-deny-list"
+	KeyAllowAutoMerge            = "allow-auto-merge"
+	KeyFailCIOnSentinelSoftFail  = "fail-ci-on-sentinel-soft-fail"
+	KeyDeleteOldComments         = "delete-old-comments"
+	KeyNATSServiceURL            = "nats-service-url"
+	KeyGitlabProjectAllowList    = "gitlab-project-allow-list"
+	KeyLegacyProjectAllowList    = "project-allow-list"
+	KeyGithubRepoAllowList       = "github-repo-allow-list"
+	KeyGithubCloneDepth          = "github-clone-depth"
+	KeyGitlabCloneDepth          = "gitlab-clone-depth"
+	KeyTFCRateLimitRPS           = "tfc-rate-limit-rps"
+	KeyTFCRateLimitBurst         = "tfc-rate-limit-burst"
+	KeyJetStreamDedupWindow      = "jetstream-dedup-window"
+	KeyRequirePipelineSuccess    = "require-pipeline-success"
+	KeyBlockApplyOnDraft         = "block-apply-on-draft"
+	KeyStatusTriggerWait         = "status-trigger-wait"
+	KeySkipAutoPlanLabels        = "skip-auto-plan-labels"
+	KeyCostEstimateMinDelta      = "cost-estimate-min-delta"
+	KeyRunRepoAllowList          = "run-repo-allow-list"
+	KeyRepoNotAllowedMessage     = "repo-not-allowed-message"
+	KeyRunnerEnabled             = "runner-enabled"
+	KeyRunnerWorkspaces          = "runner-workspaces"
+	KeyRunnerPipelineTimeout     = "runner-pipeline-timeout"
+	KeyRunnerApplyGitlabToken    = "runner-apply-gitlab-token"
+	KeyRunnerGuardedPaths        = "runner-guarded-paths"
+	KeyRunnerGuardedRepos        = "runner-guarded-repos"
+	KeyRunnerMinTerraformVersion = "runner-min-terraform-version"
+	KeyRunnerApprovalSyncWait    = "runner-approval-sync-wait"
 )
 
 type Config struct {
-	LogLevel                 string        `mapstructure:"log-level"`
-	DevMode                  bool          `mapstructure:"dev-mode"`
-	OTELEnabled              bool          `mapstructure:"otel-enabled"`
-	OTELCollectorHost        string        `mapstructure:"otel-collector-host"`
-	OTELCollectorPort        string        `mapstructure:"otel-collector-port"`
-	GitlabHookSecretKey      string        `mapstructure:"gitlab-hook-secret-key"`
-	GithubHookSecretKey      string        `mapstructure:"github-hook-secret-key"`
-	DefaultTFCOrganization   string        `mapstructure:"default-tfc-organization"`
-	WorkspaceAllowList       []string      `mapstructure:"workspace-allow-list"`
-	WorkspaceDenyList        []string      `mapstructure:"workspace-deny-list"`
-	AllowAutoMerge           bool          `mapstructure:"allow-auto-merge"`
-	FailCIOnSentinelSoftFail bool          `mapstructure:"fail-ci-on-sentinel-soft-fail"`
-	DeleteOldComments        bool          `mapstructure:"delete-old-comments"`
-	NATSServiceURL           string        `mapstructure:"nats-service-url"`
-	GitlabProjectAllowList   []string      `mapstructure:"gitlab-project-allow-list"`
-	LegacyProjectAllowList   []string      `mapstructure:"project-allow-list"`
-	GithubRepoAllowList      []string      `mapstructure:"github-repo-allow-list"`
-	GithubCloneDepth         int           `mapstructure:"github-clone-depth"`
-	GitlabCloneDepth         int           `mapstructure:"gitlab-clone-depth"`
-	TFCRateLimitRPS          int           `mapstructure:"tfc-rate-limit-rps"`
-	TFCRateLimitBurst        int           `mapstructure:"tfc-rate-limit-burst"`
-	JetStreamDedupWindow     time.Duration `mapstructure:"jetstream-dedup-window"`
-	RequirePipelineSuccess   bool          `mapstructure:"require-pipeline-success"`
-	BlockApplyOnDraft        bool          `mapstructure:"block-apply-on-draft"`
-	StatusTriggerWait        time.Duration `mapstructure:"status-trigger-wait"`
-	SkipAutoPlanLabels       []string      `mapstructure:"skip-auto-plan-labels"`
-	CostEstimateMinDelta     int           `mapstructure:"cost-estimate-min-delta"`
-	RunRepoAllowList         []string      `mapstructure:"run-repo-allow-list"`
-	RepoNotAllowedMessage    string        `mapstructure:"repo-not-allowed-message"`
-	RunnerEnabled            bool          `mapstructure:"runner-enabled"`
-	RunnerWorkspaces         []string      `mapstructure:"runner-workspaces"`
-	RunnerPipelineTimeout    time.Duration `mapstructure:"runner-pipeline-timeout"`
-	RunnerApplyGitlabToken   string        `mapstructure:"runner-apply-gitlab-token"`
-	RunnerGuardedPaths       []string      `mapstructure:"runner-guarded-paths"`
-	RunnerGuardedRepos       []string      `mapstructure:"runner-guarded-repos"`
-	RunnerApprovalSyncWait   time.Duration `mapstructure:"runner-approval-sync-wait"`
+	LogLevel                  string        `mapstructure:"log-level"`
+	DevMode                   bool          `mapstructure:"dev-mode"`
+	OTELEnabled               bool          `mapstructure:"otel-enabled"`
+	OTELCollectorHost         string        `mapstructure:"otel-collector-host"`
+	OTELCollectorPort         string        `mapstructure:"otel-collector-port"`
+	GitlabHookSecretKey       string        `mapstructure:"gitlab-hook-secret-key"`
+	GithubHookSecretKey       string        `mapstructure:"github-hook-secret-key"`
+	DefaultTFCOrganization    string        `mapstructure:"default-tfc-organization"`
+	WorkspaceAllowList        []string      `mapstructure:"workspace-allow-list"`
+	WorkspaceDenyList         []string      `mapstructure:"workspace-deny-list"`
+	AllowAutoMerge            bool          `mapstructure:"allow-auto-merge"`
+	FailCIOnSentinelSoftFail  bool          `mapstructure:"fail-ci-on-sentinel-soft-fail"`
+	DeleteOldComments         bool          `mapstructure:"delete-old-comments"`
+	NATSServiceURL            string        `mapstructure:"nats-service-url"`
+	GitlabProjectAllowList    []string      `mapstructure:"gitlab-project-allow-list"`
+	LegacyProjectAllowList    []string      `mapstructure:"project-allow-list"`
+	GithubRepoAllowList       []string      `mapstructure:"github-repo-allow-list"`
+	GithubCloneDepth          int           `mapstructure:"github-clone-depth"`
+	GitlabCloneDepth          int           `mapstructure:"gitlab-clone-depth"`
+	TFCRateLimitRPS           int           `mapstructure:"tfc-rate-limit-rps"`
+	TFCRateLimitBurst         int           `mapstructure:"tfc-rate-limit-burst"`
+	JetStreamDedupWindow      time.Duration `mapstructure:"jetstream-dedup-window"`
+	RequirePipelineSuccess    bool          `mapstructure:"require-pipeline-success"`
+	BlockApplyOnDraft         bool          `mapstructure:"block-apply-on-draft"`
+	StatusTriggerWait         time.Duration `mapstructure:"status-trigger-wait"`
+	SkipAutoPlanLabels        []string      `mapstructure:"skip-auto-plan-labels"`
+	CostEstimateMinDelta      int           `mapstructure:"cost-estimate-min-delta"`
+	RunRepoAllowList          []string      `mapstructure:"run-repo-allow-list"`
+	RepoNotAllowedMessage     string        `mapstructure:"repo-not-allowed-message"`
+	RunnerEnabled             bool          `mapstructure:"runner-enabled"`
+	RunnerWorkspaces          []string      `mapstructure:"runner-workspaces"`
+	RunnerPipelineTimeout     time.Duration `mapstructure:"runner-pipeline-timeout"`
+	RunnerApplyGitlabToken    string        `mapstructure:"runner-apply-gitlab-token"`
+	RunnerGuardedPaths        []string      `mapstructure:"runner-guarded-paths"`
+	RunnerGuardedRepos        []string      `mapstructure:"runner-guarded-repos"`
+	RunnerApprovalSyncWait    time.Duration `mapstructure:"runner-approval-sync-wait"`
+	RunnerMinTerraformVersion string        `mapstructure:"runner-min-terraform-version"`
 }
+
+// DefaultMinTerraformVersion is the oldest Terraform a runner job selects unless
+// TFBUDDY_RUNNER_MIN_TERRAFORM_VERSION raises or lowers it.
+const DefaultMinTerraformVersion = "1.10.0"
 
 // RepoNotAllowedRepoPlaceholder is replaced with the repository's path in
 // RepoNotAllowedMessage.
@@ -150,6 +156,7 @@ var bindings = []binding{
 	{key: KeyRunnerApplyGitlabToken, defaultValue: "", description: "GitLab token of a separate identity that runner mode uses only to create the pipelines that run `terraform apply`. Plans, notes and statuses use `GITLAB_TOKEN`. When it is empty or belongs to TFBuddy's own user, every runner apply is refused."},
 	{key: KeyRunnerGuardedPaths, defaultValue: []string{}, description: "Comma-separated paths whose change keeps runner mode from planning or applying a merge request until the GitLab code owner rules covering them are approved at its head. `dir/**` is everything under dir. Empty means `.gitlab-ci.yml,.gitlab/**,scripts/tfr/**,ci/**,cells/**`."},
 	{key: KeyRunnerGuardedRepos, defaultValue: []string{}, description: "Comma-separated GitLab project paths (`group/project`, compared without regard to case) whose runner plans wait until the merge request targets the default branch and is approved at its head, by GitLab's verdict on all of its approval rules. Runner applies always need both. Merge requests in other repositories plan before they are approved."},
+	{key: KeyRunnerMinTerraformVersion, defaultValue: DefaultMinTerraformVersion, description: "Oldest Terraform a runner job may select. A workspace root pinned below it, or with no exact pin, keeps the job's default image. Must be an exact x.y.z."},
 	{key: KeyRunnerApprovalSyncWait, defaultValue: 30 * time.Second, description: "How long the approval check of a repository in `TFBUDDY_RUNNER_GUARDED_REPOS` waits for GitLab to finish syncing approvals after a push. For up to about 15 seconds after a push GitLab reports the merge request as not approved (`detailed_merge_status` `approvals_syncing`), even when the push keeps the approvals. While GitLab reports that or another transient state (`checking`, `unchecked`, `preparing`), TFBuddy reads the approval and the head again with backoff, and refuses only once GitLab has settled or this time is up. 0 doesn't wait. At most 2m."},
 }
 

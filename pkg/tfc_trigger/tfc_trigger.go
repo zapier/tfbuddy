@@ -736,7 +736,7 @@ func (t *TFCTrigger) SkipTFCEvents(ctx context.Context, reason string) (*Trigger
 			continue
 		}
 		if b, ok := t.runnerBackend(); ok {
-			runnerMode, err := t.runnerModeFor(ctx, b, ws)
+			_, runnerMode, err := t.runnerModeFor(ctx, b, ws)
 			if err != nil {
 				t.postRunnerStatusForAction(ctx, ws, PlanAction, vcs.CommitStateFailed, err.Error())
 				status.Errored = append(status.Errored, &ErroredWorkspace{Name: ws.Name, Error: err.Error()})
@@ -1086,14 +1086,14 @@ func (t *TFCTrigger) triggerRunForWorkspace(ctx context.Context, cfgWS *TFCWorks
 	}
 
 	if b, ok := t.runnerBackend(); ok {
-		runnerMode, err := t.runnerModeFor(ctx, b, cfgWS)
+		root, runnerMode, err := t.runnerModeFor(ctx, b, cfgWS)
 		if err != nil {
 			t.postRunnerWorkspaceStatus(ctx, cfgWS, vcs.CommitStateFailed, err.Error())
 			t.noteRunnerDetectionFailure(ctx, cfgWS, err)
 			return &runnerDispatchError{err: err}
 		}
 		if runnerMode {
-			return t.triggerRunnerRunForWorkspace(ctx, b, cfgWS, mr)
+			return t.triggerRunnerRunForWorkspace(ctx, b, cfgWS, mr, root)
 		}
 		if t.GetAction() == ApplyAction {
 			if err := t.checkRunnerLockForTFCApply(ctx, b, cfgWS); err != nil {
