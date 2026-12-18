@@ -446,9 +446,16 @@ path, or merge requests that change it are refused.
    `status` is `planned` or `success` (`applied` or `success` for an apply).
    `resources` is optional: without it the note shows only the counts and
    links the pipeline. With it, resource actions are `create`, `update`,
-   `delete`, `replace` and `import`, and the counts must match the list
-   (`add` = creates + replaces, `destroy` = deletes + replaces). No attribute
-   values.
+   `delete`, `replace`, `import` and `forget`, and the counts must match the
+   list (`add` = creates + replaces, `destroy` = deletes + replaces). No
+   attribute values.
+
+   A `removed` block with `lifecycle { destroy = false }` plans a forget: the
+   apply drops the object from the state and leaves it in place. A summary
+   whose plan forgets something adds a `"forget"` count, equal to its
+   `forget` entries, and a forgotten address is listed only once. The note
+   lists forgets apart from destroys, and a plan that only forgets still asks
+   for an apply. A summary that forgets nothing can leave the count out.
 
    A job that fails can say why: it writes `"status": "errored"` and
    `"errors"`, a list of up to 20 messages, in place of the counts, and keeps

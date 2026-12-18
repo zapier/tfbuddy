@@ -30,6 +30,10 @@ type Summary struct {
 	Change    int    `json:"change"`
 	Destroy   int    `json:"destroy"`
 	Import    int    `json:"import"`
+	// Forget is optional, and missing when the plan forgets nothing. A forget
+	// is what a `removed` block with `destroy = false` plans: the apply drops
+	// the object from the state and leaves it in place. It is not a destroy.
+	Forget int `json:"forget,omitempty"`
 	// Resources is optional. Without it the note shows only the counts.
 	Resources []SummaryResource `json:"resources,omitempty"`
 	// Errors is required when Status is StatusErrored, and refused otherwise.
@@ -54,6 +58,7 @@ const (
 	ResourceDelete  = "delete"
 	ResourceReplace = "replace"
 	ResourceImport  = "import"
+	ResourceForget  = "forget"
 )
 
 var resourceActions = map[string]bool{
@@ -62,6 +67,7 @@ var resourceActions = map[string]bool{
 	ResourceDelete:  true,
 	ResourceReplace: true,
 	ResourceImport:  true,
+	ResourceForget:  true,
 }
 
 // The statuses of a successful job's summary. A failed job's summary may use
@@ -76,7 +82,7 @@ var successStatuses = map[string][]string{
 var (
 	baseFields    = []string{"workspace", "action", "sha", "status"}
 	countFields   = []string{"add", "change", "destroy", "import"}
-	summaryFields = append(append(slices.Clone(baseFields), countFields...), "resources", "errors")
+	summaryFields = append(append(slices.Clone(baseFields), countFields...), "forget", "resources", "errors")
 )
 
 // Limits on the errors an errored summary may list.
@@ -181,7 +187,7 @@ func ParseSummary(b []byte, want Expectation) (*Summary, error) {
 	if _, ok := fields["errors"]; ok {
 		return nil, invalid("errors is only allowed with status %q", StatusErrored)
 	}
-	if s.Add < 0 || s.Change < 0 || s.Destroy < 0 || s.Import < 0 {
+	if s.Add < 0 || s.Change < 0 || s.Destroy < 0 || s.Import < 0 || s.Forget < 0 {
 		return nil, invalid("negative count")
 	}
 	for i, r := range s.Resources {
@@ -189,19 +195,39 @@ func ParseSummary(b []byte, want Expectation) (*Summary, error) {
 			return nil, invalid("resource %d has no address", i)
 		}
 		if !resourceActions[r.Action] {
-			return nil, invalid("resource %s has action %q, which is not one of create, update, delete, replace, import", r.Address, r.Action)
+			return nil, invalid("resource %s has action %q, which is not one of create, update, delete, replace, import, forget", r.Address, r.Action)
 		}
+	}
+	// Terraform plans nothing else for an object it forgets: not an import,
+	// and not a create.
+	if err := forgottenOnlyOnce(s.Resources); err != nil {
+		return nil, err
 	}
 	// Counts must match the list as Terraform counts it, so the note shows
 	// what the run reports.
 	if !s.listed {
 		return s, nil
 	}
-	if add, change, destroy, imp := s.listedCounts(); add != s.Add || change != s.Change || destroy != s.Destroy || imp != s.Import {
-		return nil, invalid("counts (%d to import, %d to add, %d to change, %d to destroy) disagree with the %d listed resource(s) (%d to import, %d to add, %d to change, %d to destroy)",
-			s.Import, s.Add, s.Change, s.Destroy, len(s.Resources), imp, add, change, destroy)
+	if add, change, destroy, imp, forget := s.listedCounts(); add != s.Add || change != s.Change || destroy != s.Destroy || imp != s.Import || forget != s.Forget {
+		return nil, invalid("counts (%d to import, %d to add, %d to change, %d to destroy, %d to forget) disagree with the %d listed resource(s) (%d to import, %d to add, %d to change, %d to destroy, %d to forget)",
+			s.Import, s.Add, s.Change, s.Destroy, s.Forget, len(s.Resources), imp, add, change, destroy, forget)
 	}
 	return s, nil
+}
+
+// forgottenOnlyOnce refuses a list in which a forgotten address is listed
+// again, with any action.
+func forgottenOnlyOnce(resources []SummaryResource) error {
+	listed := map[string]int{}
+	for _, r := range resources {
+		listed[r.Address]++
+	}
+	for _, r := range resources {
+		if r.Action == ResourceForget && listed[r.Address] > 1 {
+			return invalid("resource %s is forgotten and listed again", r.Address)
+		}
+	}
+	return nil
 }
 
 func validateErrors(errs []string) error {
@@ -267,7 +293,7 @@ func cleanError(e string) string {
 	return b.String()
 }
 
-func (s *Summary) listedCounts() (add, change, destroy, imp int) {
+func (s *Summary) listedCounts() (add, change, destroy, imp, forget int) {
 	for _, r := range s.Resources {
 		switch r.Action {
 		case ResourceCreate:
@@ -281,15 +307,18 @@ func (s *Summary) listedCounts() (add, change, destroy, imp int) {
 			destroy++
 		case ResourceImport:
 			imp++
+		case ResourceForget:
+			forget++
 		}
 	}
-	return add, change, destroy, imp
+	return add, change, destroy, imp, forget
 }
 
 // HasChanges reports whether applying would change anything. Unlike in a
-// Terraform Cloud plan, imports count.
+// Terraform Cloud plan, imports count, and so do forgets: the apply changes
+// the state even though it changes no infrastructure.
 func (s *Summary) HasChanges() bool {
-	return s.Add+s.Change+s.Destroy+s.Import > 0
+	return s.Add+s.Change+s.Destroy+s.Import+s.Forget > 0
 }
 
 // TemplateData groups the resources like the Terraform Cloud plan note.
@@ -317,6 +346,9 @@ func (s *Summary) TemplateData(url, linkText string) terraform_plan.PlanTemplate
 		case ResourceDelete:
 			data.DestructionCount++
 			data.Destructions = append(data.Destructions, r.Address)
+		case ResourceForget:
+			data.ForgetCount++
+			data.Forgets = append(data.Forgets, r.Address)
 		}
 	}
 	return data

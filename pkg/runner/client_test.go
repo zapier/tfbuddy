@@ -547,6 +547,26 @@ func TestGetRunPlanCounts(t *testing.T) {
 	assert.Equal(t, planSummary(t), raw)
 }
 
+// A plan that only forgets asks for an apply, which drops the objects from the
+// state; it reads as changes, never as a destroy.
+func TestGetRunForgetOnlyPlanHasChanges(t *testing.T) {
+	forget := summaryJSON(t, func(m map[string]any) {
+		m["add"], m["change"], m["destroy"], m["import"], m["forget"] = 0, 0, 0, 0, 1
+		m["resources"] = []map[string]any{{"address": "vault_generic_secret.s", "action": "forget"}}
+	})
+	gl := &fakeGitLab{
+		pipeline:  pipelineWith("success", time.Minute),
+		jobs:      []Job{{ID: 7, Name: "tfr:plan", Status: "success"}},
+		artifacts: map[int][]byte{7: forget},
+	}
+	run, err := newTestClient(gl, ActionPlan).GetRun(context.Background(), runID)
+	require.NoError(t, err)
+	assert.Equal(t, tfe.RunPlannedAndFinished, run.Status)
+	assert.True(t, run.HasChanges)
+	assert.True(t, run.Plan.HasChanges)
+	assert.Equal(t, 0, run.Plan.ResourceDestructions)
+}
+
 func TestGetRunApply(t *testing.T) {
 	applied := summaryJSON(t, func(m map[string]any) { m["action"] = "apply"; m["status"] = "applied" })
 	gl := &fakeGitLab{

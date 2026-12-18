@@ -132,6 +132,55 @@ func TestRunnerPlanNoteWithoutResourceList(t *testing.T) {
 	assert.Contains(t, main, "tfc apply")
 }
 
+const runnerTestForgetJS = `{"workspace":"` + runnerTestWS + `","action":"plan","sha":"` + runnerTestSHA + `","status":"planned",
+"add":0,"change":1,"destroy":0,"import":0,"forget":2,"resources":[
+{"address":"module.app.vault_generic_secret.s","action":"forget"},
+{"address":"module.app.aws_iam_user.u","action":"update"},
+{"address":"module.app.aws_iam_access_key.k","action":"forget"}]}`
+
+func TestRunnerPlanNoteListsForgets(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	tfc := mocks.NewMockApiClient(ctrl)
+	tfc.EXPECT().GetPlanOutput(runnerTestRunID).Return([]byte(runnerTestForgetJS), nil)
+
+	run := runnerRun(tfe.RunPlannedAndFinished)
+	run.HasChanges = true
+	main, _, resolve := FormatRunStatusCommentBody(context.Background(), config.Config{}, tfc, run, runnerMeta(runstream.PlanAction, false))
+
+	assert.False(t, resolve, "a plan that forgets waits for an apply")
+	assert.Contains(t, main, ":outbox_tray: <b>Forgets:</b> 2 (removed from the state and left in place, not destroyed)\n<ul>\n"+
+		"    <li><code>module.app.vault_generic_secret.s</code></li>\n"+
+		"    <li><code>module.app.aws_iam_access_key.k</code></li>\n</ul>")
+	assert.Contains(t, main, ":boom: <b>Destructions:</b> 0")
+	assert.Contains(t, main, "<b>Plan: </b> 0 to import, 0 to add, 1 to change, 0 to replace, 0 to destroy and 2 to forget.")
+	assert.Contains(t, main, "tfc apply")
+}
+
+func TestRunnerPlanNoteWithoutForgetsHasNoForgets(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	tfc := mocks.NewMockApiClient(ctrl)
+	tfc.EXPECT().GetPlanOutput(runnerTestRunID).Return([]byte(runnerTestPlanJS), nil)
+
+	run := runnerRun(tfe.RunPlannedAndFinished)
+	run.HasChanges = true
+	main, _, _ := FormatRunStatusCommentBody(context.Background(), config.Config{}, tfc, run, runnerMeta(runstream.PlanAction, false))
+	assert.NotContains(t, main, "Forgets")
+	assert.NotContains(t, main, "to forget")
+}
+
+func TestRunnerPlanNoteWithoutResourceListCountsForgets(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	tfc := mocks.NewMockApiClient(ctrl)
+	tfc.EXPECT().GetPlanOutput(runnerTestRunID).Return([]byte(`{"workspace":"`+runnerTestWS+`","action":"plan","sha":"`+runnerTestSHA+`","status":"planned","add":0,"change":0,"destroy":0,"import":0,"forget":1}`), nil)
+
+	run := runnerRun(tfe.RunPlannedAndFinished)
+	run.HasChanges = true
+	main, _, resolve := FormatRunStatusCommentBody(context.Background(), config.Config{}, tfc, run, runnerMeta(runstream.PlanAction, false))
+	assert.False(t, resolve)
+	assert.Contains(t, main, "* Destructions: 0\n  * Forgets: 1 (removed from the state and left in place, not destroyed)")
+	assert.Contains(t, main, "tfc apply")
+}
+
 func TestRunnerOtherNotes(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	tfc := mocks.NewMockApiClient(ctrl)

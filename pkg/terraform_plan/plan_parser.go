@@ -156,7 +156,12 @@ type PlanTemplateData struct {
 	Destructions     []string
 	ReplacementCount int
 	Replacements     map[string][]*ResourceChange
-	TfcUrl           string
+	// ForgetCount and Forgets are the objects the apply drops from the state
+	// and leaves in place. Only runner summaries fill them, and the note
+	// shows them only when there are any.
+	ForgetCount int
+	Forgets     []string
+	TfcUrl      string
 	// OutputLinkText is the text of the TfcUrl link.
 	OutputLinkText string
 }

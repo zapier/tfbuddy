@@ -181,7 +181,7 @@ func TestParseSummaryFailsClosed(t *testing.T) {
 		"failed status":         {body: summaryJSON(t, func(m map[string]any) { m["status"] = "failed" }), want: "status \"failed\""},
 		"apply status on plan":  {body: summaryJSON(t, func(m map[string]any) { m["status"] = "applied" }), want: "status \"applied\""},
 		"negative count":        {body: summaryJSON(t, func(m map[string]any) { m["destroy"] = -1 }), want: "negative count"},
-		"unknown action":        {body: summaryJSON(t, func(m map[string]any) { m["resources"] = []map[string]any{{"address": "a.b", "action": "forget"}} }), want: "action \"forget\""},
+		"unknown action":        {body: summaryJSON(t, func(m map[string]any) { m["resources"] = []map[string]any{{"address": "a.b", "action": "frobnicate"}} }), want: "action \"frobnicate\""},
 		"empty address":         {body: summaryJSON(t, func(m map[string]any) { m["resources"] = []map[string]any{{"address": " ", "action": "create"}} }), want: "no address"},
 		"changes not listed":    {body: summaryJSON(t, func(m map[string]any) { m["resources"] = []any{} }), want: "disagree"},
 		"listed without counts": {body: summaryJSON(t, func(m map[string]any) { m["add"], m["change"], m["destroy"], m["import"] = 0, 0, 0, 0 }), want: "disagree"},
@@ -233,4 +233,101 @@ func TestSummaryTemplateData(t *testing.T) {
 	assert.Equal(t, 1, data.DestructionCount)
 	assert.Equal(t, 1, data.ImportCount)
 	assert.Equal(t, "GitLab CI pipeline", data.OutputLinkText)
+}
+
+// forgetJSON is a summary whose plan forgets two objects and updates one, as
+// the tfr job writes it: "forget" only when the plan forgets something, and
+// one "forget" entry per forgotten address.
+func forgetJSON(t *testing.T, mutate func(m map[string]any)) []byte {
+	return summaryJSON(t, func(m map[string]any) {
+		m["add"], m["change"], m["destroy"], m["import"], m["forget"] = 0, 1, 0, 0, 2
+		m["resources"] = []map[string]any{
+			{"address": "module.app.vault_generic_secret.s", "action": "forget"},
+			{"address": "module.app.aws_iam_user.u", "action": "update"},
+			{"address": "module.app.aws_iam_access_key.k", "action": "forget"},
+		}
+		if mutate != nil {
+			mutate(m)
+		}
+	})
+}
+
+func TestParseSummaryForget(t *testing.T) {
+	s, err := ParseSummary(forgetJSON(t, nil), planExpectation())
+	require.NoError(t, err)
+	assert.Equal(t, 2, s.Forget)
+	assert.Equal(t, 0, s.Destroy, "a forget is not a destroy")
+	assert.True(t, s.HasChanges())
+
+	apply, err := ParseSummary(forgetJSON(t, func(m map[string]any) { m["action"], m["status"] = "apply", "applied" }),
+		Expectation{Workspace: exampleWS, Action: ActionApply, SHA: testSHA})
+	require.NoError(t, err)
+	assert.Equal(t, 2, apply.Forget)
+
+	unlisted, err := ParseSummary(forgetJSON(t, func(m map[string]any) { delete(m, "resources") }), planExpectation())
+	require.NoError(t, err)
+	assert.Equal(t, 2, unlisted.Forget, "the count stands without a list")
+
+	// A summary without "forget" is read as before.
+	plain, err := ParseSummary(summaryJSON(t, nil), planExpectation())
+	require.NoError(t, err)
+	assert.Equal(t, 0, plain.Forget)
+}
+
+func TestParseSummaryForgetOnlyHasChanges(t *testing.T) {
+	s, err := ParseSummary(summaryJSON(t, func(m map[string]any) {
+		m["add"], m["change"], m["destroy"], m["import"], m["forget"] = 0, 0, 0, 0, 1
+		m["resources"] = []map[string]any{{"address": "vault_generic_secret.s", "action": "forget"}}
+	}), planExpectation())
+	require.NoError(t, err)
+	assert.True(t, s.HasChanges(), "a forget-only plan must still be applied, or the object stays in the state")
+}
+
+func TestParseSummaryForgetFailsClosed(t *testing.T) {
+	tests := map[string]struct {
+		body []byte
+		want string
+	}{
+		"count above the list":   {body: forgetJSON(t, func(m map[string]any) { m["forget"] = 3 }), want: "disagree"},
+		"count below the list":   {body: forgetJSON(t, func(m map[string]any) { m["forget"] = 1 }), want: "disagree"},
+		"listed without a count": {body: forgetJSON(t, func(m map[string]any) { delete(m, "forget") }), want: "0 to forget) disagree"},
+		"zero with a list":       {body: forgetJSON(t, func(m map[string]any) { m["forget"] = 0 }), want: "disagree"},
+		"counted as a destroy":   {body: forgetJSON(t, func(m map[string]any) { m["destroy"], m["forget"] = 2, 0 }), want: "disagree"},
+		"negative":               {body: forgetJSON(t, func(m map[string]any) { m["forget"] = -1 }), want: "negative count"},
+		"null":                   {body: forgetJSON(t, func(m map[string]any) { m["forget"] = nil }), want: "null field(s) forget"},
+		"string":                 {body: forgetJSON(t, func(m map[string]any) { m["forget"] = "2" }), want: "cannot unmarshal"},
+		"bool":                   {body: forgetJSON(t, func(m map[string]any) { m["forget"] = true }), want: "cannot unmarshal"},
+		"fraction":               {body: forgetJSON(t, func(m map[string]any) { m["forget"] = 1.5 }), want: "cannot unmarshal"},
+		"forgotten and imported": {body: summaryJSON(t, func(m map[string]any) {
+			m["add"], m["change"], m["destroy"], m["import"], m["forget"] = 0, 0, 0, 1, 1
+			m["resources"] = []map[string]any{{"address": "a.b", "action": "import"}, {"address": "a.b", "action": "forget"}}
+		}), want: "resource a.b is forgotten and listed again"},
+		"forgotten and created": {body: summaryJSON(t, func(m map[string]any) {
+			m["add"], m["change"], m["destroy"], m["import"], m["forget"] = 1, 0, 0, 0, 1
+			m["resources"] = []map[string]any{{"address": "a.b", "action": "forget"}, {"address": "a.b", "action": "create"}}
+		}), want: "resource a.b is forgotten and listed again"},
+		"forgotten twice": {body: summaryJSON(t, func(m map[string]any) {
+			m["add"], m["change"], m["destroy"], m["import"], m["forget"] = 0, 0, 0, 0, 2
+			m["resources"] = []map[string]any{{"address": "a.b", "action": "forget"}, {"address": "a.b", "action": "forget"}}
+		}), want: "resource a.b is forgotten and listed again"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParseSummary(tt.body, planExpectation())
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, ErrInvalidSummary))
+			assert.Contains(t, err.Error(), tt.want)
+		})
+	}
+}
+
+func TestSummaryTemplateDataForgets(t *testing.T) {
+	s, err := ParseSummary(forgetJSON(t, nil), planExpectation())
+	require.NoError(t, err)
+	data := s.TemplateData("https://gitlab.com/p/-/pipelines/1", "GitLab CI pipeline")
+	assert.Equal(t, 2, data.ForgetCount)
+	assert.Equal(t, []string{"module.app.vault_generic_secret.s", "module.app.aws_iam_access_key.k"}, data.Forgets)
+	assert.Equal(t, 0, data.DestructionCount)
+	assert.Empty(t, data.Destructions)
+	assert.Equal(t, 1, data.ChangeCount)
 }
