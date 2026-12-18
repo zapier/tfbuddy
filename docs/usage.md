@@ -228,7 +228,9 @@ name, so it never replaces a `TFC/<action>/<workspace>` status, and the
 TFBuddy waits up to 30 seconds for GitLab to create the commit's CI pipeline,
 and posts nothing if there is none: GitLab would otherwise put the status on a
 pipeline of its own, and on a commit with no CI that pipeline could pass
-**Pipelines must succeed** by itself.
+**Pipelines must succeed** by itself. TFBuddy's own runner pipelines don't count
+as CI here: like the apply gate, it skips a pipeline created through the API
+whose `tfr:plan` or `tfr:apply` job ran.
 
 ##### .tfbuddy.yaml
 

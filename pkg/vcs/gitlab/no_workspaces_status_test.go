@@ -14,9 +14,10 @@ import (
 	"github.com/zapier/tfbuddy/pkg/vcs"
 )
 
-// noWorkspacesServer serves the pipelines pipelinesAt returns and records each
-// status posted.
-func noWorkspacesServer(t *testing.T, pipelinesAt func() []map[string]any) (*httptest.Server, func() []map[string]any) {
+// noWorkspacesServer serves the pipelines pipelinesAt returns and the commit's
+// job statuses, and records each status posted. Without jobs, reading the job
+// statuses fails.
+func noWorkspacesServer(t *testing.T, pipelinesAt func() []map[string]any, jobs ...map[string]any) (*httptest.Server, func() []map[string]any) {
 	t.Helper()
 	var mu sync.Mutex
 	var posted []map[string]any
@@ -29,6 +30,15 @@ func noWorkspacesServer(t *testing.T, pipelinesAt func() []map[string]any) (*htt
 		switch {
 		case strings.HasSuffix(path, "/pipelines"):
 			_ = json.NewEncoder(w).Encode(pipelinesAt())
+		case r.Method == http.MethodGet && strings.HasSuffix(path, "/repository/commits/abc123/statuses"):
+			if r.URL.Query().Get("all") != "true" {
+				t.Errorf("job statuses read without superseded ones: %s", r.URL.RawQuery)
+			}
+			if jobs == nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(jobs)
 		case strings.Contains(path, "/statuses/"):
 			var got map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&got)
@@ -56,6 +66,7 @@ func TestSetNoWorkspacesStatusPostsSuccessOnTheCIPipeline(t *testing.T) {
 	tests := []struct {
 		name      string
 		pipelines []map[string]any
+		jobs      []map[string]any
 		want      float64
 	}{
 		{name: "merge request pipeline", want: 41, pipelines: []map[string]any{
@@ -69,10 +80,35 @@ func TestSetNoWorkspacesStatusPostsSuccessOnTheCIPipeline(t *testing.T) {
 			{"id": 42, "source": "push", "status": "running"},
 			{"id": 41, "source": "push", "status": "failed"},
 		}},
+		// A runner pipeline from a `tfc plan -w` comment is TFBuddy's run,
+		// not the project's CI.
+		{name: "CI pipeline, not a newer runner pipeline", want: 42, pipelines: []map[string]any{
+			{"id": 44, "source": "api", "status": "running"},
+			{"id": 42, "source": "push", "status": "running"},
+		}, jobs: []map[string]any{
+			{"id": 1, "name": "tfr:plan", "status": "running", "pipeline_id": 44},
+			{"id": 2, "name": "test", "status": "running", "pipeline_id": 42},
+		}},
+		{name: "CI pipeline, not a runner pipeline that applied", want: 42, pipelines: []map[string]any{
+			{"id": 44, "source": "api", "status": "success"},
+			{"id": 42, "source": "push", "status": "running"},
+		}, jobs: []map[string]any{
+			{"id": 1, "name": "tfr:apply", "status": "success", "pipeline_id": 44},
+		}},
+		// CI started through the API is still CI, even with a tfr job that
+		// did not run.
+		{name: "CI pipeline started through the API", want: 44, pipelines: []map[string]any{
+			{"id": 44, "source": "api", "status": "running"},
+			{"id": 42, "source": "push", "status": "success"},
+		}, jobs: []map[string]any{
+			{"id": 1, "name": "test", "status": "running", "pipeline_id": 44},
+			{"id": 2, "name": "tfr:plan", "status": "manual", "pipeline_id": 44},
+			{"id": 3, "name": "tfr:apply", "status": "skipped", "pipeline_id": 44},
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv, posted := noWorkspacesServer(t, func() []map[string]any { return tt.pipelines })
+			srv, posted := noWorkspacesServer(t, func() []map[string]any { return tt.pipelines }, tt.jobs...)
 			client := newTestClient(t, srv.URL)
 
 			if err := client.SetNoWorkspacesStatus(context.Background(), testProject, "abc123", 101); err != nil {
@@ -104,12 +140,25 @@ func TestSetNoWorkspacesStatusPostsSuccessOnTheCIPipeline(t *testing.T) {
 // Without a CI pipeline GitLab would create an "external" pipeline holding
 // only this success, which could pass a "pipeline must succeed" merge check.
 func TestSetNoWorkspacesStatusPostsNothingWithoutACIPipeline(t *testing.T) {
-	for name, pipelines := range map[string][]map[string]any{
-		"no pipeline":            {},
-		"only external pipeline": {{"id": 43, "source": "external", "status": "success"}},
+	for name, tt := range map[string]struct {
+		pipelines []map[string]any
+		jobs      []map[string]any
+	}{
+		"no pipeline":            {pipelines: []map[string]any{}},
+		"only external pipeline": {pipelines: []map[string]any{{"id": 43, "source": "external", "status": "success"}}},
+		"only a runner pipeline": {pipelines: []map[string]any{
+			{"id": 44, "source": "api", "status": "success"},
+			{"id": 43, "source": "external", "status": "success"},
+		}, jobs: []map[string]any{
+			{"id": 1, "name": "tfr:plan", "status": "success", "pipeline_id": 44},
+		}},
+		// Whether the API pipeline is a runner pipeline is unknown.
+		"job statuses unreadable": {pipelines: []map[string]any{
+			{"id": 44, "source": "api", "status": "success"},
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			srv, posted := noWorkspacesServer(t, func() []map[string]any { return pipelines })
+			srv, posted := noWorkspacesServer(t, func() []map[string]any { return tt.pipelines }, tt.jobs...)
 			client := newTestClient(t, srv.URL)
 			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 			defer cancel()
