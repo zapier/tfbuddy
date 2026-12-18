@@ -4,7 +4,11 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
+	"time"
+
+	"github.com/rs/zerolog/log"
 )
 
 // DefaultGuardedPaths are the files that decide what a runner pipeline runs
@@ -105,10 +109,12 @@ func (c *Client) CheckRunnerFiles(ctx context.Context, project string, iid int, 
 			return fmt.Errorf("could not read the approval rules of merge request !%d: %w", iid, err)
 		}
 	}
-	approved := true
+	approval := approvalRead{approved: true}
 	if needApproval {
-		if approved, err = c.api.MergeRequestApproved(ctx, project, iid); err != nil {
-			return fmt.Errorf("could not read the approvals of merge request !%d: %w", iid, err)
+		// mr was read before the approval, so its status says whether
+		// GitLab had settled the approvals when they were read.
+		if approval, err = c.readApproval(ctx, project, iid, sha, def, mr.DetailedMergeStatus); err != nil {
+			return err
 		}
 	}
 	// The files, rules and approval are sha's only if the head didn't move
@@ -121,8 +127,12 @@ func (c *Client) CheckRunnerFiles(ctx context.Context, project string, iid int, 
 			return err
 		}
 	}
-	if !approved {
-		return refuse(fmt.Errorf("merge request !%d is %w at %s, and runner plans in %s wait for its approval", iid, ErrNotApproved, shortSHA(sha), project))
+	if !approval.approved {
+		err := fmt.Errorf("merge request !%d is %w at %s, and runner plans in %s wait for its approval", iid, ErrNotApproved, shortSHA(sha), project)
+		if approval.unsettled != "" {
+			err = &ApprovalSyncError{Status: approval.unsettled, Waited: approval.waited, Err: err}
+		}
+		return refuse(err)
 	}
 	if len(guarded) == 0 {
 		return nil
@@ -132,6 +142,100 @@ func (c *Client) CheckRunnerFiles(ctx context.Context, project string, iid int, 
 		return nil
 	}
 	return refuse(&RunnerFilesError{SHA: sha, Files: guarded, Unapproved: unapproved, Uncovered: uncovered})
+}
+
+// GitLab's detailed merge statuses while it may still change its approval
+// verdict: approvals_syncing until its approval-reset worker has run after a
+// push, and the states before any merge check has run.
+var approvalsSettlingStatuses = []string{"approvals_syncing", "checking", "unchecked", "preparing"}
+
+func approvalsSettling(status string) bool {
+	return slices.Contains(approvalsSettlingStatuses, status)
+}
+
+// Backoff between approval reads while GitLab settles the approvals.
+const (
+	approvalSyncFirstDelay = time.Second
+	approvalSyncMaxDelay   = 5 * time.Second
+)
+
+// ApprovalSyncError means a merge request was still not approved when TFBuddy
+// stopped waiting for GitLab to settle its approvals after a push. GitLab may
+// still keep them.
+type ApprovalSyncError struct {
+	// Status is GitLab's last detailed merge status.
+	Status string
+	Waited time.Duration
+	// Err is the not-approved refusal.
+	Err error
+}
+
+func (e *ApprovalSyncError) Error() string {
+	msg := fmt.Sprintf("%v. GitLab was still syncing approvals after a push (`%s`)", e.Err, e.Status)
+	if e.Waited > 0 {
+		msg += fmt.Sprintf(" when TFBuddy stopped waiting after %s", e.Waited.Round(time.Second))
+	}
+	return msg
+}
+
+func (e *ApprovalSyncError) Unwrap() error { return e.Err }
+
+// approvalRead is what readApproval found.
+type approvalRead struct {
+	approved bool
+	// unsettled is GitLab's detailed merge status when TFBuddy stopped
+	// waiting for it to settle; "" when GitLab had settled.
+	unsettled string
+	waited    time.Duration
+}
+
+// readApproval reads GitLab's verdict on the merge request's approval rules.
+//
+// For up to 15 s after a push GitLab reports the merge request as not
+// approved while its approval-reset worker decides which approvals the new
+// diff keeps (detailed_merge_status approvals_syncing). A push that doesn't
+// change the diff keeps them. So a "not approved" read while GitLab is still
+// settling is read again, with backoff, for up to ApprovalSyncWait. status is
+// the detailed merge status read before the first approval read; each later
+// approval read follows a fresh read of the head, target and status, so a
+// head that moves during the wait is refused as moved. Only GitLab's own
+// verdict counts, and the caller reads the head once more after it.
+func (c *Client) readApproval(ctx context.Context, project string, iid int, sha, def, status string) (approvalRead, error) {
+	start := c.now()
+	delay := approvalSyncFirstDelay
+	for reads := 1; ; reads++ {
+		approved, err := c.api.MergeRequestApproved(ctx, project, iid)
+		if err != nil {
+			return approvalRead{}, fmt.Errorf("could not read the approvals of merge request !%d: %w", iid, err)
+		}
+		waited := c.now().Sub(start)
+		settling := approvalsSettling(status)
+		if approved || !settling {
+			if reads > 1 {
+				log.Info().Str("project", project).Int("mergeRequestID", iid).Str("sha", sha).Bool("approved", approved).
+					Str("status", status).Dur("waited", waited).Int("reads", reads).Msg("GitLab settled the approvals")
+			}
+			return approvalRead{approved: approved, waited: waited}, nil
+		}
+		left := c.settings.ApprovalSyncWait - waited
+		if left <= 0 {
+			log.Info().Str("project", project).Int("mergeRequestID", iid).Str("sha", sha).Str("status", status).
+				Dur("waited", waited).Int("reads", reads).Msg("GitLab was still syncing the approvals when TFBuddy stopped waiting")
+			return approvalRead{unsettled: status, waited: waited}, nil
+		}
+		if err := c.sleep(ctx, min(delay, left)); err != nil {
+			return approvalRead{}, fmt.Errorf("stopped waiting for GitLab to sync the approvals of merge request !%d: %w", iid, err)
+		}
+		delay = min(2*delay, approvalSyncMaxDelay)
+		mr, err := c.checkHead(ctx, project, iid, sha)
+		if err != nil {
+			return approvalRead{}, err
+		}
+		if err := checkTarget(mr, iid, def); err != nil {
+			return approvalRead{}, err
+		}
+		status = mr.DetailedMergeStatus
+	}
 }
 
 // A rule needs at least one approval even when the branch makes code owners

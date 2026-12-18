@@ -33,6 +33,8 @@ type Client struct {
 	settings Settings
 	now      func() time.Time
 	nonce    func() string
+	// sleep waits d or until ctx is done.
+	sleep func(ctx context.Context, d time.Duration) error
 }
 
 // ErrNoApplyIdentity means there is no separate apply identity, so applies
@@ -42,7 +44,18 @@ var ErrNoApplyIdentity = errors.New("runner mode has no separate apply identity 
 // NewClient returns a Client. apply creates apply pipelines only; nil
 // refuses applies.
 func NewClient(api GitLabAPI, apply PipelineCreator, meta MetadataReader, settings Settings) *Client {
-	return &Client{api: api, apply: apply, meta: meta, settings: settings, now: time.Now, nonce: randomNonce}
+	return &Client{api: api, apply: apply, meta: meta, settings: settings, now: time.Now, nonce: randomNonce, sleep: sleepContext}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 // CanApply returns ErrNoApplyIdentity when there is no apply identity.

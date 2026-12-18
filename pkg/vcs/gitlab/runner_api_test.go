@@ -552,13 +552,15 @@ func TestRunnerAPIGetMergeRequest(t *testing.T) {
 			return nil
 		}
 		return map[string]any{"state": "opened", "sha": "0123456789abcdef0123456789abcdef01234567",
-			"project_id": 123, "source_project_id": 124, "target_branch": "trunk", "changes_count": changes}
+			"project_id": 123, "source_project_id": 124, "target_branch": "trunk", "changes_count": changes,
+			"detailed_merge_status": "approvals_syncing"}
 	})
 	api := newTestClient(t, srv.URL).RunnerAPI()
 
 	mr, err := api.GetMergeRequest(context.Background(), "example/terraform", 42)
 	require.NoError(t, err)
-	assert.Equal(t, runner.MergeRequest{State: "opened", SHA: "0123456789abcdef0123456789abcdef01234567", ProjectID: 123, SourceProjectID: 124, TargetBranch: "trunk"}, *mr)
+	assert.Equal(t, runner.MergeRequest{State: "opened", SHA: "0123456789abcdef0123456789abcdef01234567", ProjectID: 123, SourceProjectID: 124, TargetBranch: "trunk",
+		DetailedMergeStatus: "approvals_syncing"}, *mr)
 
 	changes = "1000+"
 	mr, err = api.GetMergeRequest(context.Background(), "example/terraform", 42)

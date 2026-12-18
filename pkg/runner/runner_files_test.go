@@ -3,7 +3,9 @@ package runner
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -240,6 +242,198 @@ func TestCheckRunnerFilesGuardedRepoTargetBranch(t *testing.T) {
 	gl = &fakeGitLab{mrFiles: plain, mrs: []MergeRequest{mr("release")}}
 	require.NoError(t, checkFilesIn(gl, "example/other", "example/terraform"))
 	assert.NotContains(t, gl.calls, "GetDefaultBranch", "other repositories don't read the default branch")
+}
+
+// syncClient checks a merge request in the guarded repository
+// example/terraform, waiting up to wait for GitLab to sync its approvals.
+// Its sleeps only advance its clock, and are recorded in gl.calls.
+func syncClient(gl *fakeGitLab, wait time.Duration) *Client {
+	c := newTestClient(gl, ActionPlan)
+	c.settings.GuardedRepos = []string{"example/terraform"}
+	c.settings.ApprovalSyncWait = wait
+	clock := now
+	c.now = func() time.Time { return clock }
+	c.sleep = func(_ context.Context, d time.Duration) error {
+		gl.calls = append(gl.calls, "sleep "+d.String())
+		clock = clock.Add(d)
+		return nil
+	}
+	return c
+}
+
+func checkSync(c *Client, project string) error {
+	return c.CheckRunnerFiles(context.Background(), project, 42, testSHA)
+}
+
+// mrsWithStatus are open merge requests into main at sha, with the given
+// detailed merge statuses, one per read.
+func mrsWithStatus(sha string, statuses ...string) []MergeRequest {
+	var mrs []MergeRequest
+	for _, s := range statuses {
+		mrs = append(mrs, MergeRequest{State: "opened", SHA: sha, ProjectID: 123, SourceProjectID: 123, TargetBranch: "main", DetailedMergeStatus: s})
+	}
+	return mrs
+}
+
+func TestCheckRunnerFilesGuardedRepoWaitsForApprovalSync(t *testing.T) {
+	plain := []string{"services/example/staging/us-east-1/main.tf"}
+
+	// A push that kept the approvals: GitLab reports "not approved" until
+	// its reset worker has run.
+	gl := &fakeGitLab{
+		mrFiles:   plain,
+		mrs:       mrsWithStatus(testSHA, "approvals_syncing", "approvals_syncing", "need_rebase"),
+		approvals: []bool{false, false, true},
+	}
+	require.NoError(t, checkSync(syncClient(gl, 30*time.Second), "example/terraform"), "plans once GitLab settles the approvals it kept")
+	assert.Equal(t, []string{
+		"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles",
+		"MergeRequestApproved", "sleep 1s",
+		"GetMergeRequest", "MergeRequestApproved", "sleep 2s",
+		"GetMergeRequest", "MergeRequestApproved",
+		"GetMergeRequest",
+	}, gl.calls, "each approval read follows a read of the head, and the head is read once more after the last one")
+
+	// GitLab's verdict counts as soon as it says approved, whatever the
+	// status.
+	gl = &fakeGitLab{
+		mrFiles:   plain,
+		mrs:       mrsWithStatus(testSHA, "unchecked", "checking"),
+		approvals: []bool{false, true},
+	}
+	require.NoError(t, checkSync(syncClient(gl, 30*time.Second), "example/terraform"))
+	assert.Equal(t, 1, countCalls(gl.calls, "sleep "))
+}
+
+func TestCheckRunnerFilesGuardedRepoRefusesOnceApprovalsSettle(t *testing.T) {
+	// A push that changed the diff: GitLab drops the approvals once its
+	// worker has run.
+	gl := &fakeGitLab{
+		mrFiles:     []string{"main.tf"},
+		mrs:         mrsWithStatus(testSHA, "approvals_syncing", "approvals_syncing", "not_approved"),
+		notApproved: true,
+	}
+	err := checkSync(syncClient(gl, 30*time.Second), "example/terraform")
+	require.ErrorIs(t, err, ErrRefused)
+	require.ErrorIs(t, err, ErrNotApproved)
+	assert.NotErrorAs(t, err, new(*ApprovalSyncError), "GitLab settled, so its verdict stands")
+	assert.EqualError(t, err, "merge request !42 is not approved at 01234567, and runner plans in example/terraform wait for its approval")
+	assert.Equal(t, 3, countCalls(gl.calls, "MergeRequestApproved"))
+	assert.Equal(t, []string{"sleep 1s", "sleep 2s"}, callsWithPrefix(gl.calls, "sleep "))
+
+	// A settled status before the first approval read means no wait.
+	for _, status := range []string{"not_approved", "need_rebase", "draft_status", ""} {
+		gl = &fakeGitLab{mrFiles: []string{"main.tf"}, mrs: mrsWithStatus(testSHA, status), notApproved: true}
+		err = checkSync(syncClient(gl, 30*time.Second), "example/terraform")
+		require.ErrorIs(t, err, ErrNotApproved, status)
+		assert.NotErrorAs(t, err, new(*ApprovalSyncError), status)
+		assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles", "MergeRequestApproved", "GetMergeRequest"}, gl.calls, status)
+	}
+}
+
+func TestCheckRunnerFilesGuardedRepoStopsWaitingForApprovalSync(t *testing.T) {
+	gl := &fakeGitLab{
+		mrFiles:     []string{"main.tf"},
+		mrs:         mrsWithStatus(testSHA, "approvals_syncing"),
+		notApproved: true,
+	}
+	err := checkSync(syncClient(gl, 30*time.Second), "example/terraform")
+	require.ErrorIs(t, err, ErrRefused)
+	require.ErrorIs(t, err, ErrNotApproved, "still a refusal for not being approved")
+	var serr *ApprovalSyncError
+	require.ErrorAs(t, err, &serr)
+	assert.Equal(t, "approvals_syncing", serr.Status)
+	assert.Equal(t, 30*time.Second, serr.Waited)
+	assert.EqualError(t, err, "merge request !42 is not approved at 01234567, and runner plans in example/terraform wait for its approval. "+
+		"GitLab was still syncing approvals after a push (`approvals_syncing`) when TFBuddy stopped waiting after 30s")
+	assert.Equal(t, []string{"sleep 1s", "sleep 2s", "sleep 4s", "sleep 5s", "sleep 5s", "sleep 5s", "sleep 5s", "sleep 3s"},
+		callsWithPrefix(gl.calls, "sleep "), "backoff up to 5s, never past the wait")
+	assert.Equal(t, 9, countCalls(gl.calls, "MergeRequestApproved"), "read once more at the end of the wait")
+	assert.Equal(t, "GetMergeRequest", gl.calls[len(gl.calls)-1])
+
+	// With no wait, the refusal still says GitLab was syncing.
+	gl = &fakeGitLab{mrFiles: []string{"main.tf"}, mrs: mrsWithStatus(testSHA, "checking"), notApproved: true}
+	err = checkSync(syncClient(gl, 0), "example/terraform")
+	require.ErrorAs(t, err, &serr)
+	assert.EqualError(t, err, "merge request !42 is not approved at 01234567, and runner plans in example/terraform wait for its approval. "+
+		"GitLab was still syncing approvals after a push (`checking`)")
+	assert.Empty(t, callsWithPrefix(gl.calls, "sleep "))
+}
+
+func TestCheckRunnerFilesGuardedRepoHeadMovesDuringApprovalSync(t *testing.T) {
+	// Another push during the wait: the new head is planned on its own
+	// push, as when the head moves without a wait.
+	gl := &fakeGitLab{
+		mrFiles:     []string{"main.tf"},
+		mrs:         append(mrsWithStatus(testSHA, "approvals_syncing", "approvals_syncing"), mrsWithStatus(otherSHA, "approvals_syncing")...),
+		approvals:   []bool{false, false, true},
+		notApproved: true,
+	}
+	err := checkSync(syncClient(gl, 30*time.Second), "example/terraform")
+	var moved *HeadMovedError
+	require.ErrorAs(t, err, &moved)
+	assert.Equal(t, otherSHA, moved.Head)
+	assert.NotErrorIs(t, err, ErrNotApproved)
+	assert.Equal(t, 2, countCalls(gl.calls, "MergeRequestApproved"), "no approval is read for the moved head")
+	assert.Equal(t, "GetMergeRequest", gl.calls[len(gl.calls)-1])
+
+	// GitLab says approved, but the head moved after the approval read.
+	gl = &fakeGitLab{
+		mrFiles:   []string{"main.tf"},
+		mrs:       append(mrsWithStatus(testSHA, "approvals_syncing", "need_rebase"), mrsWithStatus(otherSHA, "approvals_syncing")...),
+		approvals: []bool{false, true},
+	}
+	require.ErrorAs(t, checkSync(syncClient(gl, 30*time.Second), "example/terraform"), &moved,
+		"an approval read while the head moved belongs to another commit")
+
+	// Retargeted during the wait.
+	retargeted := mrsWithStatus(testSHA, "approvals_syncing", "approvals_syncing")
+	retargeted[1].TargetBranch = "release"
+	gl = &fakeGitLab{mrFiles: []string{"main.tf"}, mrs: retargeted, notApproved: true}
+	require.ErrorAs(t, checkSync(syncClient(gl, 30*time.Second), "example/terraform"), new(*TargetBranchError))
+	assert.Equal(t, []string{"sleep 1s"}, callsWithPrefix(gl.calls, "sleep "), "stops waiting at once")
+	assert.Equal(t, 1, countCalls(gl.calls, "MergeRequestApproved"))
+}
+
+func TestCheckRunnerFilesGuardedRepoApprovalSyncFailures(t *testing.T) {
+	gl := &fakeGitLab{mrFiles: []string{"main.tf"}, mrs: mrsWithStatus(testSHA, "approvals_syncing"), notApproved: true}
+	c := syncClient(gl, 30*time.Second)
+	c.sleep = func(context.Context, time.Duration) error { return context.Canceled }
+	err := checkSync(c, "example/terraform")
+	require.ErrorIs(t, err, context.Canceled)
+	assert.NotErrorIs(t, err, ErrRefused, "a stopped wait is not a refusal")
+
+	gl = &fakeGitLab{mrFiles: []string{"main.tf"}, mrs: mrsWithStatus(testSHA, "approvals_syncing"), notApproved: true}
+	c = syncClient(gl, 30*time.Second)
+	sleep := c.sleep
+	c.sleep = func(ctx context.Context, d time.Duration) error {
+		gl.approvedErr = errors.New("502 Bad Gateway")
+		return sleep(ctx, d)
+	}
+	err = checkSync(c, "example/terraform")
+	require.ErrorContains(t, err, "could not read the approvals of merge request !42: 502 Bad Gateway")
+	assert.NotErrorIs(t, err, ErrRefused)
+}
+
+func TestCheckRunnerFilesApprovalSyncOnlyInGuardedRepos(t *testing.T) {
+	// Other repositories plan before approval, so nothing waits.
+	gl := &fakeGitLab{mrFiles: []string{"main.tf"}, mrs: mrsWithStatus(testSHA, "approvals_syncing"), notApproved: true}
+	require.NoError(t, checkSync(syncClient(gl, 30*time.Second), "example/other"))
+	assert.Equal(t, []string{"GetMergeRequest", "ListMergeRequestFiles", "GetMergeRequest"}, gl.calls)
+}
+
+func countCalls(calls []string, prefix string) int {
+	return len(callsWithPrefix(calls, prefix))
+}
+
+func callsWithPrefix(calls []string, prefix string) []string {
+	var out []string
+	for _, c := range calls {
+		if strings.HasPrefix(c, prefix) {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func TestGuardedPaths(t *testing.T) {

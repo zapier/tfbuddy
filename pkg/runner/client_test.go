@@ -35,13 +35,17 @@ type fakeGitLab struct {
 	calls []string
 	// mrs are returned in turn; the last one repeats. Empty means an open
 	// merge request at testSHA.
-	mrs             []MergeRequest
-	mrReads         int
-	mrErr           error
-	defaultBranch   string // "" means "main"
-	noDefault       bool   // the project has no default branch
-	defaultErr      error
-	notApproved     bool
+	mrs           []MergeRequest
+	mrReads       int
+	mrErr         error
+	defaultBranch string // "" means "main"
+	noDefault     bool   // the project has no default branch
+	defaultErr    error
+	notApproved   bool
+	// approvals are returned in turn and override notApproved; the last
+	// one repeats.
+	approvals       []bool
+	approvalReads   int
 	approvedErr     error
 	rules           []ApprovalRule
 	rulesErr        error
@@ -117,7 +121,12 @@ func (f *fakeGitLab) GetDefaultBranch(context.Context, string) (string, error) {
 
 func (f *fakeGitLab) MergeRequestApproved(context.Context, string, int) (bool, error) {
 	f.calls = append(f.calls, "MergeRequestApproved")
-	return !f.notApproved, f.approvedErr
+	approved := !f.notApproved
+	if len(f.approvals) > 0 {
+		approved = f.approvals[min(f.approvalReads, len(f.approvals)-1)]
+	}
+	f.approvalReads++
+	return approved, f.approvedErr
 }
 
 func (f *fakeGitLab) ListApprovalRules(context.Context, string, int) ([]ApprovalRule, error) {
