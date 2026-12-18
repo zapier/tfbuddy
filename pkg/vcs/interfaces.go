@@ -75,6 +75,9 @@ type DetailedMR interface {
 	GetWebURL() string
 	GetTitle() string
 	GetState() string
+	// GetHeadSHA returns the commit the merge request's diff ends at, as the
+	// VCS last computed it.
+	GetHeadSHA() string
 }
 type MR interface {
 	MRBranches

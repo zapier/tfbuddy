@@ -708,6 +708,20 @@ func (mr *MockDetailedMRMockRecorder) GetAuthor() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAuthor", reflect.TypeOf((*MockDetailedMR)(nil).GetAuthor))
 }
 
+// GetHeadSHA mocks base method.
+func (m *MockDetailedMR) GetHeadSHA() string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetHeadSHA")
+	ret0, _ := ret[0].(string)
+	return ret0
+}
+
+// GetHeadSHA indicates an expected call of GetHeadSHA.
+func (mr *MockDetailedMRMockRecorder) GetHeadSHA() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetHeadSHA", reflect.TypeOf((*MockDetailedMR)(nil).GetHeadSHA))
+}
+
 // GetInternalID mocks base method.
 func (m *MockDetailedMR) GetInternalID() int {
 	m.ctrl.T.Helper()

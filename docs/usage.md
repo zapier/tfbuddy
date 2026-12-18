@@ -216,6 +216,12 @@ parsed, when discovery fails, for a merge request that is closed or merged, or
 for a `tfc` command. Runner plans are refused per workspace, so a refused commit
 always has a workspace and never gets it.
 
+Discovery reads the merge request's current diff and source branch, not the
+pushed commit. So TFBuddy also posts nothing unless the merge request's head is
+that commit both before and after discovery: when a later push has moved it,
+discovery read the later push, and the earlier commit keeps failing the job if
+it needed a plan.
+
 The status never stands in for a plan or an apply. It has no workspace in its
 name, so it never replaces a `TFC/<action>/<workspace>` status, and the
 `TFBUDDY_REQUIRE_PIPELINE_SUCCESS` gate ignores it like every `TFC/*` status.

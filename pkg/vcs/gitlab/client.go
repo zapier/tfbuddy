@@ -717,6 +717,9 @@ func (gm *GitlabMR) GetTargetBranch() string {
 func (gm *GitlabMR) GetState() string {
 	return gm.MergeRequest.State
 }
+func (gm *GitlabMR) GetHeadSHA() string {
+	return gm.SHA
+}
 
 type GitlabMRAuthor struct {
 	*gogitlab.BasicUser

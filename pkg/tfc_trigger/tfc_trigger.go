@@ -784,6 +784,13 @@ const noWorkspacesStatusBudget = 45 * time.Second
 // callers reach this before dispatch, which is where runner pipelines are
 // refused, so a refused commit never gets it: a refusal needs a workspace.
 // Failures are logged, like every other commit status.
+//
+// Discovery reads the merge request's current diff and source branch, not
+// this commit. When a later push has moved the head, what it read belongs to
+// that push, and a success here could pass a commit that needs a plan. So the
+// head must be this commit both in mr, read before discovery, and in a fresh
+// read after it; otherwise nothing is posted and a missed plan still fails the
+// CI job.
 func (t *TFCTrigger) postNoWorkspacesStatus(ctx context.Context, mr vcs.DetailedMR) {
 	if t.GetTriggerSource() != MergeRequestEventTrigger || t.GetAction() != PlanAction || !t.discovered || t.GetCommitSHA() == "" {
 		return
@@ -794,8 +801,21 @@ func (t *TFCTrigger) postNoWorkspacesStatus(ctx context.Context, mr vcs.Detailed
 		logger.Debug().Str("state", state).Msg("merge request is not open; not posting the no-workspaces status")
 		return
 	}
+	if head := mr.GetHeadSHA(); head != t.GetCommitSHA() {
+		logger.Info().Str("headSHA", head).Msg("merge request head was another commit before discovery; not posting the no-workspaces status")
+		return
+	}
 	ctx, cancel := context.WithTimeout(ctx, noWorkspacesStatusBudget)
 	defer cancel()
+	after, err := t.gl.GetMergeRequest(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace())
+	if err != nil {
+		logger.Warn().Err(err).Msg("could not read the merge request again; not posting the no-workspaces status")
+		return
+	}
+	if head := after.GetHeadSHA(); head != t.GetCommitSHA() {
+		logger.Info().Str("headSHA", head).Msg("merge request head moved during discovery; not posting the no-workspaces status")
+		return
+	}
 	if err := t.gl.SetNoWorkspacesStatus(ctx, t.GetProjectNameWithNamespace(), t.GetCommitSHA(), t.GetMergeRequestIID()); err != nil {
 		logger.Warn().Err(err).Msg("could not post the no-workspaces commit status")
 	}

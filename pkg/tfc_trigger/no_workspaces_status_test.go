@@ -47,6 +47,15 @@ func noWorkspacesTrigger(ts *mocks.TestSuite, source tfc_trigger.TriggerSource, 
 	return tfc_trigger.NewTFCTrigger(config.C, ts.MockGitClient, ts.MockApiClient, ts.MockStreamClient, tCfg)
 }
 
+// headIs has the merge request's head read as before, when it is fetched for
+// discovery, and as after on every later read.
+func headIs(ts *mocks.TestSuite, before, after string) {
+	gomock.InOrder(
+		ts.MockGitMR.EXPECT().GetHeadSHA().Return(before).Times(1),
+		ts.MockGitMR.EXPECT().GetHeadSHA().Return(after).AnyTimes(),
+	)
+}
+
 func listNoDirectories(ts *mocks.TestSuite) {
 	ts.MockGitClient.EXPECT().ListRepoDirectories(gomock.Any(), ts.MetaData.ProjectNameNS, gomock.Any(), ts.MetaData.SourceBranch).
 		Return(nil, nil).AnyTimes()
@@ -60,6 +69,7 @@ func TestTriggerTFCEvents_NoWorkspacesPostsStatus(t *testing.T) {
 			ts := deletedServiceSuite(t)
 			listNoDirectories(ts)
 			ts.MockGitMR.EXPECT().GetState().Return("opened")
+			headIs(ts, noWorkspacesSHA, noWorkspacesSHA)
 			ts.MockGitClient.EXPECT().SetNoWorkspacesStatus(gomock.Any(), ts.MetaData.ProjectNameNS, noWorkspacesSHA, ts.MetaData.MRIID).Return(nil).Times(1)
 			ts.InitTestSuite()
 
@@ -83,6 +93,7 @@ func TestTriggerTFCEvents_NoWorkspacesStatusFailureIsNotAnError(t *testing.T) {
 	ts := deletedServiceSuite(t)
 	listNoDirectories(ts)
 	ts.MockGitMR.EXPECT().GetState().Return("opened")
+	headIs(ts, noWorkspacesSHA, noWorkspacesSHA)
 	ts.MockGitClient.EXPECT().SetNoWorkspacesStatus(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(errors.New("the commit has no CI pipeline"))
 	ts.InitTestSuite()
@@ -105,6 +116,59 @@ func TestTriggerTFCEvents_NoWorkspacesStatusOnlyForOpenMergeRequests(t *testing.
 			require.NoError(t, err)
 		})
 	}
+}
+
+// Discovery reads the merge request's current diff and source branch. When a
+// later push moved the head, discovery read that push, not this commit, so
+// this commit gets no status and a missed plan still fails the CI job.
+func TestTriggerTFCEvents_NoStatusWhenTheHeadMoved(t *testing.T) {
+	const newer = "ffff99999"
+	for name, head := range map[string]struct{ before, after string }{
+		"before discovery":           {before: newer, after: newer},
+		"before discovery, and back": {before: newer, after: noWorkspacesSHA},
+		"during discovery":           {before: noWorkspacesSHA, after: newer},
+		"unknown":                    {before: "", after: ""},
+	} {
+		for kind, skip := range map[string]bool{"plan": false, "skip-auto-plan label": true} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				ts := deletedServiceSuite(t)
+				listNoDirectories(ts)
+				ts.MockGitMR.EXPECT().GetState().Return("opened").AnyTimes()
+				headIs(ts, head.before, head.after)
+				ts.MockGitClient.EXPECT().SetNoWorkspacesStatus(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+				ts.InitTestSuite()
+
+				trigger := noWorkspacesTrigger(ts, tfc_trigger.MergeRequestEventTrigger, tfc_trigger.PlanAction)
+				var result *tfc_trigger.TriggeredTFCWorkspaces
+				var err error
+				if skip {
+					result, err = trigger.SkipTFCEvents(context.Background(), skipPlanTestReason)
+				} else {
+					result, err = trigger.TriggerTFCEvents(context.Background())
+				}
+				require.NoError(t, err)
+				assert.Empty(t, result.Executed)
+			})
+		}
+	}
+}
+
+// If the merge request can't be read again after discovery, whether the head
+// moved is unknown, so nothing is posted.
+func TestTriggerTFCEvents_NoStatusWhenTheHeadCannotBeReadAgain(t *testing.T) {
+	ts := deletedServiceSuite(t)
+	listNoDirectories(ts)
+	ts.MockGitMR.EXPECT().GetState().Return("opened")
+	headIs(ts, noWorkspacesSHA, noWorkspacesSHA)
+	gomock.InOrder(
+		ts.MockGitClient.EXPECT().GetMergeRequest(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS).Return(ts.MockGitMR, nil).Times(1),
+		ts.MockGitClient.EXPECT().GetMergeRequest(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS).Return(nil, errors.New("502 Bad Gateway")).Times(1),
+	)
+	ts.MockGitClient.EXPECT().SetNoWorkspacesStatus(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	ts.InitTestSuite()
+
+	_, err := noWorkspacesTrigger(ts, tfc_trigger.MergeRequestEventTrigger, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background())
+	require.NoError(t, err)
 }
 
 // No workspace found because discovery failed is not "nothing to plan".

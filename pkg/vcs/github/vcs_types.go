@@ -60,6 +60,9 @@ func (gm *GithubPR) GetTargetBranch() string {
 func (gm *GithubPR) GetState() string {
 	return gm.PullRequest.GetState()
 }
+func (gm *GithubPR) GetHeadSHA() string {
+	return gm.PullRequest.GetHead().GetSHA()
+}
 func (gm *GithubPR) IsApproved() bool {
 	return *gm.MergeableState != "blocked"
 }
