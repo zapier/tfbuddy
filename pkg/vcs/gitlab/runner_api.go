@@ -311,7 +311,8 @@ func (a *runnerAPI) GetMergeRequest(ctx context.Context, project string, iid int
 			SourceProjectID: mr.SourceProjectID,
 			TargetBranch:    mr.TargetBranch,
 			// GitLab writes "1000+" when the diff has more files than it keeps.
-			Overflow: strings.HasSuffix(mr.ChangesCount, "+"),
+			Overflow:            strings.HasSuffix(mr.ChangesCount, "+"),
+			DetailedMergeStatus: mr.DetailedMergeStatus,
 		}, nil
 	}, createBackOffWithRetries(ctx))
 }

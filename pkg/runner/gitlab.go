@@ -61,6 +61,9 @@ type MergeRequest struct {
 	TargetBranch    string
 	// Overflow means the diff has more files than GitLab lists.
 	Overflow bool
+	// DetailedMergeStatus is GitLab's detailed_merge_status, such as
+	// "approvals_syncing" while it settles the approvals after a push.
+	DetailedMergeStatus string
 }
 
 // ApprovalRule is one rule of a merge request's approval state.

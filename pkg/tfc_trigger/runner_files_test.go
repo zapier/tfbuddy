@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -76,6 +77,11 @@ func TestRunnerMode_GuardedRepoRefusalOnPushSaysWhatToDo(t *testing.T) {
 		{name: "into another branch",
 			err:  refused{&runner.TargetBranchError{IID: 101, Target: "release", Default: "main"}},
 			want: "not the default branch main. Runner plans in this repository wait for an approved merge request into the default branch. Retarget the merge request to `main`, get it approved there, then comment `tfc plan` again."},
+		{name: "not approved while GitLab was still syncing approvals",
+			err: refused{&runner.ApprovalSyncError{Status: "approvals_syncing", Waited: 30 * time.Second,
+				Err: fmt.Errorf("merge request !101 is %w at 01234567, and runner plans in zapier/tfbuddy wait for its approval", runner.ErrNotApproved)}},
+			want: "and runner plans in zapier/tfbuddy wait for its approval. GitLab was still syncing approvals after a push (`approvals_syncing`) when TFBuddy stopped waiting after 30s. " +
+				"If this merge request was approved before the push, comment `tfc plan` again: GitLab keeps approvals when a push doesn't change the diff. Otherwise get it approved at its head, then comment `tfc plan` again."},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -204,6 +210,15 @@ func TestRunnerMode_RefusedPipelineExplainsWhy(t *testing.T) {
 			action: tfc_trigger.PlanAction, source: tfc_trigger.CommentTrigger,
 			err:  refused{fmt.Errorf("merge request !101 is %w at 01234567, and runner plans in example/terraform wait for its approval", runner.ErrNotApproved)},
 			want: ":no_entry: refusing to run runner plan for workspace service-tfbuddy: merge request !101 is not approved at 01234567, and runner plans in example/terraform wait for its approval. Get it approved at its head, then comment `tfc plan` again.",
+		},
+		{
+			name:   "plan not approved while GitLab was still syncing approvals",
+			action: tfc_trigger.PlanAction, source: tfc_trigger.CommentTrigger,
+			err: refused{&runner.ApprovalSyncError{Status: "checking", Waited: 30 * time.Second,
+				Err: fmt.Errorf("merge request !101 is %w at 01234567, and runner plans in example/terraform wait for its approval", runner.ErrNotApproved)}},
+			want: ":no_entry: refusing to run runner plan for workspace service-tfbuddy: merge request !101 is not approved at 01234567, and runner plans in example/terraform wait for its approval. " +
+				"GitLab was still syncing approvals after a push (`checking`) when TFBuddy stopped waiting after 30s. " +
+				"If this merge request was approved before the push, comment `tfc plan` again: GitLab keeps approvals when a push doesn't change the diff. Otherwise get it approved at its head, then comment `tfc plan` again.",
 		},
 		{
 			name:   "plan of a merge request into another branch in a repository whose plans wait for approval",

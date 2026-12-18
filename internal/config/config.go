@@ -47,6 +47,7 @@ const (
 	KeyRunnerApplyGitlabToken   = "runner-apply-gitlab-token"
 	KeyRunnerGuardedPaths       = "runner-guarded-paths"
 	KeyRunnerGuardedRepos       = "runner-guarded-repos"
+	KeyRunnerApprovalSyncWait   = "runner-approval-sync-wait"
 )
 
 type Config struct {
@@ -85,6 +86,7 @@ type Config struct {
 	RunnerApplyGitlabToken   string        `mapstructure:"runner-apply-gitlab-token"`
 	RunnerGuardedPaths       []string      `mapstructure:"runner-guarded-paths"`
 	RunnerGuardedRepos       []string      `mapstructure:"runner-guarded-repos"`
+	RunnerApprovalSyncWait   time.Duration `mapstructure:"runner-approval-sync-wait"`
 }
 
 // RepoNotAllowedRepoPlaceholder is replaced with the repository's path in
@@ -148,6 +150,7 @@ var bindings = []binding{
 	{key: KeyRunnerApplyGitlabToken, defaultValue: "", description: "GitLab token of a separate identity that runner mode uses only to create the pipelines that run `terraform apply`. Plans, notes and statuses use `GITLAB_TOKEN`. When it is empty or belongs to TFBuddy's own user, every runner apply is refused."},
 	{key: KeyRunnerGuardedPaths, defaultValue: []string{}, description: "Comma-separated paths whose change keeps runner mode from planning or applying a merge request until the GitLab code owner rules covering them are approved at its head. `dir/**` is everything under dir. Empty means `.gitlab-ci.yml,.gitlab/**,scripts/tfr/**,ci/**,cells/**`."},
 	{key: KeyRunnerGuardedRepos, defaultValue: []string{}, description: "Comma-separated GitLab project paths (`group/project`, compared without regard to case) whose runner plans wait until the merge request targets the default branch and is approved at its head, by GitLab's verdict on all of its approval rules. Runner applies always need both. Merge requests in other repositories plan before they are approved."},
+	{key: KeyRunnerApprovalSyncWait, defaultValue: 30 * time.Second, description: "How long the approval check of a repository in `TFBUDDY_RUNNER_GUARDED_REPOS` waits for GitLab to finish syncing approvals after a push. For up to about 15 seconds after a push GitLab reports the merge request as not approved (`detailed_merge_status` `approvals_syncing`), even when the push keeps the approvals. While GitLab reports that or another transient state (`checking`, `unchecked`, `preparing`), TFBuddy reads the approval and the head again with backoff, and refuses only once GitLab has settled or this time is up. 0 doesn't wait. At most 2m."},
 }
 
 func init() {

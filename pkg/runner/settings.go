@@ -15,6 +15,10 @@ import (
 // positive.
 const DefaultPipelineTimeout = 60 * time.Minute
 
+// MaxApprovalSyncWait caps TFBUDDY_RUNNER_APPROVAL_SYNC_WAIT. GitLab clears
+// its own flag within 15 s of a push, and the wait holds a worker.
+const MaxApprovalSyncWait = 2 * time.Minute
+
 // Settings is runner mode's configuration.
 type Settings struct {
 	Enabled bool
@@ -29,6 +33,10 @@ type Settings struct {
 	// GuardedRepos are lowercase project paths whose runner plans wait
 	// for the merge request's approval.
 	GuardedRepos []string
+	// ApprovalSyncWait bounds how long a guarded repository's approval
+	// check waits for GitLab to settle the approvals after a push. 0
+	// doesn't wait.
+	ApprovalSyncWait time.Duration
 }
 
 // NewSettings reads runner mode's settings.
@@ -40,6 +48,7 @@ func NewSettings(cfg config.Config) Settings {
 	if s.PipelineTimeout <= 0 {
 		s.PipelineTimeout = DefaultPipelineTimeout
 	}
+	s.ApprovalSyncWait = min(max(cfg.RunnerApprovalSyncWait, 0), MaxApprovalSyncWait)
 	for _, w := range cfg.RunnerWorkspaces {
 		ws := strings.ToLower(strings.TrimSpace(w))
 		if ws == "" {

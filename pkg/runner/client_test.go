@@ -35,15 +35,27 @@ type fakeGitLab struct {
 	calls []string
 	// mrs are returned in turn; the last one repeats. Empty means an open
 	// merge request at testSHA.
-	mrs             []MergeRequest
-	mrReads         int
-	mrErr           error
-	defaultBranch   string // "" means "main"
-	noDefault       bool   // the project has no default branch
-	defaultErr      error
-	notApproved     bool
-	approvedErr     error
-	rules           []ApprovalRule
+	mrs           []MergeRequest
+	mrReads       int
+	mrErr         error
+	defaultBranch string // "" means "main"
+	noDefault     bool   // the project has no default branch
+	defaultErr    error
+	notApproved   bool
+	// approvals are returned in turn and override notApproved; the last
+	// one repeats.
+	approvals     []bool
+	approvalReads int
+	approvedErr   error
+	// blockApprovalsFrom makes approval reads from this one (1-based) on
+	// block until their context is done. 0 never blocks.
+	blockApprovalsFrom int
+	// latency delays each merge request and approval read, like a network
+	// round trip; a done context ends the read early.
+	latency time.Duration
+	rules   []ApprovalRule
+	// rulesFn, when set, returns the rules in place of rules.
+	rulesFn         func() []ApprovalRule
 	rulesErr        error
 	mrFiles         []string
 	mrFilesErr      error
@@ -89,8 +101,24 @@ func (f *fakeGitLab) CancelPipeline(_ context.Context, _, pipelineID int) error 
 	return f.cancelErr
 }
 
-func (f *fakeGitLab) GetMergeRequest(context.Context, string, int) (*MergeRequest, error) {
+// roundTrip waits f.latency, and fails like an HTTP client once ctx is done.
+func (f *fakeGitLab) roundTrip(ctx context.Context) error {
+	if f.latency > 0 {
+		t := time.NewTimer(f.latency)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+		case <-t.C:
+		}
+	}
+	return ctx.Err()
+}
+
+func (f *fakeGitLab) GetMergeRequest(ctx context.Context, _ string, _ int) (*MergeRequest, error) {
 	f.calls = append(f.calls, "GetMergeRequest")
+	if err := f.roundTrip(ctx); err != nil {
+		return nil, err
+	}
 	if f.mrErr != nil {
 		return nil, f.mrErr
 	}
@@ -115,13 +143,30 @@ func (f *fakeGitLab) GetDefaultBranch(context.Context, string) (string, error) {
 	return "main", nil
 }
 
-func (f *fakeGitLab) MergeRequestApproved(context.Context, string, int) (bool, error) {
+func (f *fakeGitLab) MergeRequestApproved(ctx context.Context, _ string, _ int) (bool, error) {
 	f.calls = append(f.calls, "MergeRequestApproved")
-	return !f.notApproved, f.approvedErr
+	if f.blockApprovalsFrom > 0 && f.approvalReads+1 >= f.blockApprovalsFrom {
+		f.approvalReads++
+		<-ctx.Done()
+		return false, ctx.Err()
+	}
+	if err := f.roundTrip(ctx); err != nil {
+		f.approvalReads++
+		return false, err
+	}
+	approved := !f.notApproved
+	if len(f.approvals) > 0 {
+		approved = f.approvals[min(f.approvalReads, len(f.approvals)-1)]
+	}
+	f.approvalReads++
+	return approved, f.approvedErr
 }
 
 func (f *fakeGitLab) ListApprovalRules(context.Context, string, int) ([]ApprovalRule, error) {
 	f.calls = append(f.calls, "ListApprovalRules")
+	if f.rulesFn != nil {
+		return f.rulesFn(), f.rulesErr
+	}
 	return f.rules, f.rulesErr
 }
 

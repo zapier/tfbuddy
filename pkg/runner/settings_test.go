@@ -98,12 +98,21 @@ func TestSettingsTimeout(t *testing.T) {
 	assert.Equal(t, 20*time.Minute, NewSettings(config.Config{RunnerPipelineTimeout: 20 * time.Minute}).PipelineTimeout)
 }
 
+func TestSettingsApprovalSyncWait(t *testing.T) {
+	assert.Equal(t, 30*time.Second, NewSettings(config.Config{RunnerApprovalSyncWait: 30 * time.Second}).ApprovalSyncWait)
+	assert.Zero(t, NewSettings(config.Config{}).ApprovalSyncWait, "0 doesn't wait")
+	assert.Zero(t, NewSettings(config.Config{RunnerApprovalSyncWait: -time.Second}).ApprovalSyncWait)
+	assert.Equal(t, MaxApprovalSyncWait, NewSettings(config.Config{RunnerApprovalSyncWait: time.Hour}).ApprovalSyncWait)
+}
+
 func TestConfigDefaults(t *testing.T) {
 	cfg, err := config.Load()
 	require.NoError(t, err)
 	assert.False(t, cfg.RunnerEnabled, "runner mode must be off unless TFBUDDY_RUNNER_ENABLED is set")
 	assert.Empty(t, cfg.RunnerWorkspaces)
 	assert.Equal(t, 60*time.Minute, cfg.RunnerPipelineTimeout)
+	assert.Equal(t, 30*time.Second, cfg.RunnerApprovalSyncWait)
+	assert.Equal(t, 30*time.Second, NewSettings(cfg).ApprovalSyncWait)
 }
 
 func TestRunID(t *testing.T) {

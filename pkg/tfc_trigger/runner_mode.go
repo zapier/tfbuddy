@@ -136,6 +136,7 @@ func runnerRefusalHint(action TriggerAction, err error) string {
 	var moved *runner.HeadMovedError
 	var commit *runner.PipelineCommitError
 	var target *runner.TargetBranchError
+	var syncing *runner.ApprovalSyncError
 	switch {
 	case errors.As(err, &target) && action == ApplyAction:
 		return fmt.Sprintf(" Runner mode applies only merge requests into the default branch, whose approval rules it relies on. Retarget the merge request to `%s`, get it approved there, then comment `tfc apply` again.", target.Default)
@@ -145,6 +146,8 @@ func runnerRefusalHint(action TriggerAction, err error) string {
 		return " TFBuddy applies only the commit `tfc apply` was run on. Comment `tfc apply` again once the merge request is approved at its head."
 	case errors.As(err, &moved):
 		return " The new head gets its own plan when it is pushed, or comment `tfc plan`."
+	case errors.As(err, &syncing):
+		return fmt.Sprintf(" If this merge request was approved before the push, comment `tfc %v` again: GitLab keeps approvals when a push doesn't change the diff. Otherwise get it approved at its head, then comment `tfc %v` again.", action, action)
 	case errors.Is(err, runner.ErrNotApproved):
 		return fmt.Sprintf(" Get it approved at its head, then comment `tfc %v` again.", action)
 	case errors.As(err, &commit) || !errors.Is(err, runner.ErrRefused):
