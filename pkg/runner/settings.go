@@ -37,6 +37,9 @@ type Settings struct {
 	// check waits for GitLab to settle the approvals after a push. 0
 	// doesn't wait.
 	ApprovalSyncWait time.Duration
+	// MinTerraformVersion is the oldest Terraform a job may select; a root
+	// pinned below it keeps the job's default image.
+	MinTerraformVersion string
 }
 
 // NewSettings reads runner mode's settings.
@@ -49,6 +52,7 @@ func NewSettings(cfg config.Config) Settings {
 		s.PipelineTimeout = DefaultPipelineTimeout
 	}
 	s.ApprovalSyncWait = min(max(cfg.RunnerApprovalSyncWait, 0), MaxApprovalSyncWait)
+	s.MinTerraformVersion = cfg.RunnerMinTerraformVersion
 	for _, w := range cfg.RunnerWorkspaces {
 		ws := strings.ToLower(strings.TrimSpace(w))
 		if ws == "" {

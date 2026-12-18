@@ -643,6 +643,12 @@ func (c *Client) SetWorkspaceStatus(ctx context.Context, status vcs.WorkspaceSta
 	return nil
 }
 
+// SetNoWorkspacesStatus is not implemented for GitHub, like SetWorkspaceStatus.
+func (c *Client) SetNoWorkspacesStatus(ctx context.Context, project, commitSHA string, mrIID int) error {
+	log.Debug().Str("commitSHA", commitSHA).Msg("GitHub commit statuses are not implemented; skipping the no-workspaces status")
+	return nil
+}
+
 func (c *Client) GetPipelinesForCommit(ctx context.Context, projectWithNS string, commitSHA string) ([]vcs.ProjectPipeline, error) {
 	//TODO implement me
 	return nil, nil

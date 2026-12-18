@@ -84,6 +84,7 @@ The full list of supported environment variables and flags is described below:
 |`TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN`|`--runner-apply-gitlab-token`|GitLab token of a separate identity that runner mode uses only to create the pipelines that run `terraform apply`. Plans, notes and statuses use `GITLAB_TOKEN`. When it is empty or belongs to TFBuddy's own user, every runner apply is refused.||
 |`TFBUDDY_RUNNER_GUARDED_PATHS`|`--runner-guarded-paths`|Comma-separated paths whose change keeps runner mode from planning or applying a merge request until the GitLab code owner rules covering them are approved at its head. `dir/**` is everything under dir. Empty means `.gitlab-ci.yml,.gitlab/**,scripts/tfr/**,ci/**,cells/**`.||
 |`TFBUDDY_RUNNER_GUARDED_REPOS`|`--runner-guarded-repos`|Comma-separated GitLab project paths (`group/project`, compared without regard to case) whose runner plans wait until the merge request targets the default branch and is approved at its head, by GitLab's verdict on all of its approval rules. Runner applies always need both. Merge requests in other repositories plan before they are approved.||
+|`TFBUDDY_RUNNER_MIN_TERRAFORM_VERSION`|`--runner-min-terraform-version`|Oldest Terraform a runner job may select. A workspace root pinned below it, or with no exact pin, keeps the job's default image. Must be an exact x.y.z.|`1.10.0`|
 |`TFBUDDY_RUNNER_APPROVAL_SYNC_WAIT`|`--runner-approval-sync-wait`|How long the approval check of a repository in `TFBUDDY_RUNNER_GUARDED_REPOS` waits for GitLab to finish syncing approvals after a push. For up to about 15 seconds after a push GitLab reports the merge request as not approved (`detailed_merge_status` `approvals_syncing`), even when the push keeps the approvals. While GitLab reports that or another transient state (`checking`, `unchecked`, `preparing`), TFBuddy reads the approval and the head again with backoff, and refuses only once GitLab has settled or this time is up. 0 doesn't wait. At most 2m.|`30s`|
 <!-- END GENERATED CONFIGURATION -->
 
@@ -200,6 +201,38 @@ failure, since no run actually exists to report on. If the GitLab project
 also has **Pipelines must succeed** enabled, a pending status that never
 resolves can block the merge request from merging; plan carefully before
 combining the two.
+
+##### Pushes that change no workspace
+
+When a push to an open GitLab merge request changes no workspace, TFBuddy has
+nothing to plan. It posts one `TFC/no-workspaces` commit status, in the
+`success` state, on the commit's CI pipeline, so the `tfc status` CI job sees
+that TFBuddy got the push instead of waiting out `TFBUDDY_STATUS_TRIGGER_WAIT`
+and reporting a missed webhook. A push whose webhook never arrives still gets no
+status, and the job still fails it.
+
+TFBuddy only posts it after discovery has read `.tfbuddy.yaml` and finished
+without an error. It posts nothing when `.tfbuddy.yaml` is missing or can't be
+parsed, when discovery fails, for a merge request that is closed or merged, or
+for a `tfc` command. Runner plans are refused per workspace, so a refused commit
+always has a workspace and never gets it.
+
+Discovery reads the merge request's current diff and source branch, not the
+pushed commit. So TFBuddy also posts nothing unless the merge request's head is
+that commit both before and after discovery: when a later push has moved it,
+discovery read the later push, and the earlier commit keeps failing the job if
+it needed a plan. The read after discovery must also still show the merge
+request open.
+
+The status never stands in for a plan or an apply. It has no workspace in its
+name, so it never replaces a `TFC/<action>/<workspace>` status, and the
+`TFBUDDY_REQUIRE_PIPELINE_SUCCESS` gate ignores it like every `TFC/*` status.
+TFBuddy waits up to 30 seconds for GitLab to create the commit's CI pipeline,
+and posts nothing if there is none: GitLab would otherwise put the status on a
+pipeline of its own, and on a commit with no CI that pipeline could pass
+**Pipelines must succeed** by itself. TFBuddy's own runner pipelines don't count
+as CI here: like the apply gate, it skips a pipeline created through the API
+whose `tfr:plan` or `tfr:apply` job ran.
 
 ##### .tfbuddy.yaml
 

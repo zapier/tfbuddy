@@ -1,5 +1,7 @@
 package vcs
 
+import "errors"
+
 // CommitState is the provider-agnostic state of a TFBuddy commit status.
 // GitLab maps these onto gogitlab.BuildStateValue. The set is deliberately
 // limited to the values GitLab's commit status API accepts:
@@ -31,3 +33,21 @@ type WorkspaceStatus struct {
 	// StatusPrefix replaces "TFC/" in the status name when set.
 	StatusPrefix string
 }
+
+const (
+	// NoWorkspacesStatusName names the commit status TFBuddy posts on a merge
+	// request commit that changes no workspace, so a CI job that waits for a
+	// TFBuddy status (`tfbuddy tfc status`) knows TFBuddy saw the commit.
+	//
+	// It starts with CommitStatusPrefix, which that job counts and the apply
+	// gate skips like every other TFBuddy status. It has no workspace part, so
+	// nothing reads it as a TFC/<action>/<workspace> status, and GitLab keys
+	// commit statuses by name, so it never updates a plan or apply status.
+	NoWorkspacesStatusName = CommitStatusPrefix + "no-workspaces"
+	// NoWorkspacesStatusDescription is that status's description.
+	NoWorkspacesStatusDescription = "TFBuddy saw this commit. It changes no Terraform workspace, so there is nothing to plan."
+)
+
+// ErrNoCIPipeline is returned when a commit has no CI pipeline to post a
+// status onto.
+var ErrNoCIPipeline = errors.New("the commit has no CI pipeline")

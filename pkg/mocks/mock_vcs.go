@@ -351,6 +351,20 @@ func (mr *MockGitClientMockRecorder) SetCommitStatus(ctx, projectWithNS, commitS
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetCommitStatus", reflect.TypeOf((*MockGitClient)(nil).SetCommitStatus), ctx, projectWithNS, commitSHA, status)
 }
 
+// SetNoWorkspacesStatus mocks base method.
+func (m *MockGitClient) SetNoWorkspacesStatus(ctx context.Context, project, commitSHA string, mrIID int) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetNoWorkspacesStatus", ctx, project, commitSHA, mrIID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetNoWorkspacesStatus indicates an expected call of SetNoWorkspacesStatus.
+func (mr *MockGitClientMockRecorder) SetNoWorkspacesStatus(ctx, project, commitSHA, mrIID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetNoWorkspacesStatus", reflect.TypeOf((*MockGitClient)(nil).SetNoWorkspacesStatus), ctx, project, commitSHA, mrIID)
+}
+
 // SetWorkspaceStatus mocks base method.
 func (m *MockGitClient) SetWorkspaceStatus(ctx context.Context, status vcs.WorkspaceStatus) error {
 	m.ctrl.T.Helper()
@@ -692,6 +706,20 @@ func (m *MockDetailedMR) GetAuthor() vcs.MRAuthor {
 func (mr *MockDetailedMRMockRecorder) GetAuthor() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAuthor", reflect.TypeOf((*MockDetailedMR)(nil).GetAuthor))
+}
+
+// GetHeadSHA mocks base method.
+func (m *MockDetailedMR) GetHeadSHA() string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetHeadSHA")
+	ret0, _ := ret[0].(string)
+	return ret0
+}
+
+// GetHeadSHA indicates an expected call of GetHeadSHA.
+func (mr *MockDetailedMRMockRecorder) GetHeadSHA() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetHeadSHA", reflect.TypeOf((*MockDetailedMR)(nil).GetHeadSHA))
 }
 
 // GetInternalID mocks base method.

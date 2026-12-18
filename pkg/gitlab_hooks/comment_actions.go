@@ -292,7 +292,7 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 			w.postErrorToMergeRequest(ctx, event, fmt.Errorf("could not get commit statuses from GitlabAPI: %v", err))
 			return false
 		}
-		candidates = withoutRunnerPipelines(candidates, all)
+		candidates = runner.WithoutRunnerPipelines(candidates, all)
 	}
 	pipeline := vcs.SelectPipelineForCommit(candidates)
 	if pipeline == nil {
@@ -346,25 +346,4 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 		vcs.DescribePipeline(pipeline), pipeline.GetStatus(), strings.Join(blocking, ", "),
 	))
 	return false
-}
-
-// withoutRunnerPipelines drops API-created pipelines whose tfr job ran. Other
-// pipelines may be real CI, even with a manual or skipped tfr job.
-func withoutRunnerPipelines(pipelines []vcs.ProjectPipeline, statuses []vcs.CommitJobStatus) []vcs.ProjectPipeline {
-	runnerPipelines := map[int]bool{}
-	for _, s := range statuses {
-		if s.GetStatus() == "manual" || s.GetStatus() == "skipped" {
-			continue
-		}
-		if s.GetName() == runner.JobName(runner.ActionPlan) || s.GetName() == runner.JobName(runner.ActionApply) {
-			runnerPipelines[s.GetPipelineID()] = true
-		}
-	}
-	out := make([]vcs.ProjectPipeline, 0, len(pipelines))
-	for _, p := range pipelines {
-		if p.GetSource() != vcs.PipelineSourceAPI || !runnerPipelines[p.GetID()] {
-			out = append(out, p)
-		}
-	}
-	return out
 }

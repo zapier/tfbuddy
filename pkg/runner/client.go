@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path"
-	"slices"
 	"time"
 
 	"github.com/hashicorp/go-tfe"
@@ -72,26 +70,8 @@ func (c *Client) CanApply() error {
 
 // DetectBackend reports the backend of the root in dir at sha.
 func (c *Client) DetectBackend(ctx context.Context, project, dir, sha string) (Detection, error) {
-	names, err := c.api.ListDirectoryFiles(ctx, project, dir, sha)
-	if err != nil {
-		return Detection{}, fmt.Errorf("could not list %s at %s: %w", dir, shortSHA(sha), err)
-	}
-	if !slices.ContainsFunc(names, IsTerraformFile) {
-		// Fail closed: a root without Terraform files never falls back to
-		// Terraform Cloud.
-		return Detection{}, fmt.Errorf("%s has no Terraform files at %s", dir, shortSHA(sha))
-	}
-	return detectRoot(names, func(name string) ([]byte, error) {
-		file := path.Join(dir, name)
-		b, err := c.api.GetFile(ctx, project, file, sha, maxTerraformFileBytes+1)
-		if err != nil {
-			return nil, fmt.Errorf("could not read %s at %s: %w", file, shortSHA(sha), err)
-		}
-		if len(b) > maxTerraformFileBytes {
-			return nil, fmt.Errorf("%s is larger than %d bytes", file, maxTerraformFileBytes)
-		}
-		return b, nil
-	})
+	root, err := c.DetectRoot(ctx, project, dir, sha)
+	return root.Detection, err
 }
 
 // StartPipeline creates the pipeline for req and returns it as a pending run.
@@ -99,6 +79,10 @@ func (c *Client) DetectBackend(ctx context.Context, project, dir, sha string) (D
 func (c *Client) StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.Run, error) {
 	if err := req.Validate(); err != nil {
 		return nil, fmt.Errorf("refusing to create a pipeline: %w", err)
+	}
+	if floor := c.minTerraformVersion(); req.TerraformVersion != "" && !TerraformVersionAtLeast(req.TerraformVersion, floor) {
+		return nil, fmt.Errorf("refusing to create a pipeline: terraform version %q is older than the configured minimum %s",
+			req.TerraformVersion, floor)
 	}
 	start := c.startPlan
 	if req.Action == ActionApply {

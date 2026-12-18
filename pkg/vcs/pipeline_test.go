@@ -85,6 +85,9 @@ func TestIsTFBuddyCommitStatus(t *testing.T) {
 	}{
 		{name: "TFC/plan/service-tfbuddy", want: true},
 		{name: "TFC/apply/service-tfbuddy", want: true},
+		// The apply gate skips TFBuddy's own statuses, so this one can't hold
+		// or clear an apply either.
+		{name: NoWorkspacesStatusName, want: true},
 		{name: "lint", want: false},
 		{name: "terraform-fmt", want: false},
 	}
