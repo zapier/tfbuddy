@@ -790,7 +790,8 @@ const noWorkspacesStatusBudget = 45 * time.Second
 // that push, and a success here could pass a commit that needs a plan. So the
 // head must be this commit both in mr, read before discovery, and in a fresh
 // read after it; otherwise nothing is posted and a missed plan still fails the
-// CI job.
+// CI job. The fresh read must also still show the merge request open: closing,
+// merging or locking it leaves the head where it was.
 func (t *TFCTrigger) postNoWorkspacesStatus(ctx context.Context, mr vcs.DetailedMR) {
 	if t.GetTriggerSource() != MergeRequestEventTrigger || t.GetAction() != PlanAction || !t.discovered || t.GetCommitSHA() == "" {
 		return
@@ -810,6 +811,10 @@ func (t *TFCTrigger) postNoWorkspacesStatus(ctx context.Context, mr vcs.Detailed
 	after, err := t.gl.GetMergeRequest(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace())
 	if err != nil {
 		logger.Warn().Err(err).Msg("could not read the merge request again; not posting the no-workspaces status")
+		return
+	}
+	if state := after.GetState(); state != "opened" {
+		logger.Debug().Str("state", state).Msg("merge request is no longer open; not posting the no-workspaces status")
 		return
 	}
 	if head := after.GetHeadSHA(); head != t.GetCommitSHA() {

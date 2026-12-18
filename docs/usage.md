@@ -220,7 +220,8 @@ Discovery reads the merge request's current diff and source branch, not the
 pushed commit. So TFBuddy also posts nothing unless the merge request's head is
 that commit both before and after discovery: when a later push has moved it,
 discovery read the later push, and the earlier commit keeps failing the job if
-it needed a plan.
+it needed a plan. The read after discovery must also still show the merge
+request open.
 
 The status never stands in for a plan or an apply. It has no workspace in its
 name, so it never replaces a `TFC/<action>/<workspace>` status, and the

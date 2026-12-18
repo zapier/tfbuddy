@@ -56,6 +56,15 @@ func headIs(ts *mocks.TestSuite, before, after string) {
 	)
 }
 
+// stateIs has the merge request's state read as before, when it is fetched
+// for discovery, and as after on every later read.
+func stateIs(ts *mocks.TestSuite, before, after string) {
+	gomock.InOrder(
+		ts.MockGitMR.EXPECT().GetState().Return(before).Times(1),
+		ts.MockGitMR.EXPECT().GetState().Return(after).AnyTimes(),
+	)
+}
+
 func listNoDirectories(ts *mocks.TestSuite) {
 	ts.MockGitClient.EXPECT().ListRepoDirectories(gomock.Any(), ts.MetaData.ProjectNameNS, gomock.Any(), ts.MetaData.SourceBranch).
 		Return(nil, nil).AnyTimes()
@@ -68,7 +77,7 @@ func TestTriggerTFCEvents_NoWorkspacesPostsStatus(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ts := deletedServiceSuite(t)
 			listNoDirectories(ts)
-			ts.MockGitMR.EXPECT().GetState().Return("opened")
+			stateIs(ts, "opened", "opened")
 			headIs(ts, noWorkspacesSHA, noWorkspacesSHA)
 			ts.MockGitClient.EXPECT().SetNoWorkspacesStatus(gomock.Any(), ts.MetaData.ProjectNameNS, noWorkspacesSHA, ts.MetaData.MRIID).Return(nil).Times(1)
 			ts.InitTestSuite()
@@ -92,7 +101,7 @@ func TestTriggerTFCEvents_NoWorkspacesPostsStatus(t *testing.T) {
 func TestTriggerTFCEvents_NoWorkspacesStatusFailureIsNotAnError(t *testing.T) {
 	ts := deletedServiceSuite(t)
 	listNoDirectories(ts)
-	ts.MockGitMR.EXPECT().GetState().Return("opened")
+	stateIs(ts, "opened", "opened")
 	headIs(ts, noWorkspacesSHA, noWorkspacesSHA)
 	ts.MockGitClient.EXPECT().SetNoWorkspacesStatus(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(errors.New("the commit has no CI pipeline"))
@@ -115,6 +124,37 @@ func TestTriggerTFCEvents_NoWorkspacesStatusOnlyForOpenMergeRequests(t *testing.
 			_, err := noWorkspacesTrigger(ts, tfc_trigger.MergeRequestEventTrigger, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background())
 			require.NoError(t, err)
 		})
+	}
+}
+
+// Closing, merging or locking the merge request during discovery leaves its
+// head where it was, so the fresh read must also show it still open.
+func TestTriggerTFCEvents_NoWorkspacesStatusOnlyIfStillOpen(t *testing.T) {
+	for _, after := range []string{"opened", "closed", "merged", "locked"} {
+		for kind, skip := range map[string]bool{"plan": false, "skip-auto-plan label": true} {
+			t.Run(after+"/"+kind, func(t *testing.T) {
+				ts := deletedServiceSuite(t)
+				listNoDirectories(ts)
+				stateIs(ts, "opened", after)
+				headIs(ts, noWorkspacesSHA, noWorkspacesSHA)
+				posts := 0
+				if after == "opened" {
+					posts = 1
+				}
+				ts.MockGitClient.EXPECT().SetNoWorkspacesStatus(gomock.Any(), ts.MetaData.ProjectNameNS, noWorkspacesSHA, ts.MetaData.MRIID).
+					Return(nil).Times(posts)
+				ts.InitTestSuite()
+
+				trigger := noWorkspacesTrigger(ts, tfc_trigger.MergeRequestEventTrigger, tfc_trigger.PlanAction)
+				var err error
+				if skip {
+					_, err = trigger.SkipTFCEvents(context.Background(), skipPlanTestReason)
+				} else {
+					_, err = trigger.TriggerTFCEvents(context.Background())
+				}
+				require.NoError(t, err)
+			})
+		}
 	}
 }
 
