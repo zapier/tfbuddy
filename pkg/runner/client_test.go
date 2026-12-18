@@ -44,10 +44,15 @@ type fakeGitLab struct {
 	notApproved   bool
 	// approvals are returned in turn and override notApproved; the last
 	// one repeats.
-	approvals       []bool
-	approvalReads   int
-	approvedErr     error
-	rules           []ApprovalRule
+	approvals     []bool
+	approvalReads int
+	approvedErr   error
+	// blockApprovalsFrom makes approval reads from this one (1-based) on
+	// block until their context is done. 0 never blocks.
+	blockApprovalsFrom int
+	rules              []ApprovalRule
+	// rulesFn, when set, returns the rules in place of rules.
+	rulesFn         func() []ApprovalRule
 	rulesErr        error
 	mrFiles         []string
 	mrFilesErr      error
@@ -119,8 +124,13 @@ func (f *fakeGitLab) GetDefaultBranch(context.Context, string) (string, error) {
 	return "main", nil
 }
 
-func (f *fakeGitLab) MergeRequestApproved(context.Context, string, int) (bool, error) {
+func (f *fakeGitLab) MergeRequestApproved(ctx context.Context, _ string, _ int) (bool, error) {
 	f.calls = append(f.calls, "MergeRequestApproved")
+	if f.blockApprovalsFrom > 0 && f.approvalReads+1 >= f.blockApprovalsFrom {
+		f.approvalReads++
+		<-ctx.Done()
+		return false, ctx.Err()
+	}
 	approved := !f.notApproved
 	if len(f.approvals) > 0 {
 		approved = f.approvals[min(f.approvalReads, len(f.approvals)-1)]
@@ -131,6 +141,9 @@ func (f *fakeGitLab) MergeRequestApproved(context.Context, string, int) (bool, e
 
 func (f *fakeGitLab) ListApprovalRules(context.Context, string, int) ([]ApprovalRule, error) {
 	f.calls = append(f.calls, "ListApprovalRules")
+	if f.rulesFn != nil {
+		return f.rulesFn(), f.rulesErr
+	}
 	return f.rules, f.rulesErr
 }
 

@@ -103,18 +103,21 @@ func (c *Client) CheckRunnerFiles(ctx context.Context, project string, iid int, 
 		return fmt.Errorf("could not list the files of merge request !%d: %w", iid, err)
 	}
 	guarded := c.settings.Guarded(files)
-	var rules []ApprovalRule
-	if len(guarded) > 0 {
-		if rules, err = c.api.ListApprovalRules(ctx, project, iid); err != nil {
-			return fmt.Errorf("could not read the approval rules of merge request !%d: %w", iid, err)
-		}
-	}
 	approval := approvalRead{approved: true}
 	if needApproval {
 		// mr was read before the approval, so its status says whether
 		// GitLab had settled the approvals when they were read.
 		if approval, err = c.readApproval(ctx, project, iid, sha, def, mr.DetailedMergeStatus); err != nil {
 			return err
+		}
+	}
+	// The code owner rules are read after the approval, so a wait for
+	// GitLab to settle the approvals also covers them: a push can remove a
+	// code owner's approval while the merge request stays approved.
+	var rules []ApprovalRule
+	if len(guarded) > 0 && approval.approved {
+		if rules, err = c.api.ListApprovalRules(ctx, project, iid); err != nil {
+			return fmt.Errorf("could not read the approval rules of merge request !%d: %w", iid, err)
 		}
 	}
 	// The files, rules and approval are sha's only if the head didn't move
@@ -200,12 +203,36 @@ type approvalRead struct {
 // approval read follows a fresh read of the head, target and status, so a
 // head that moves during the wait is refused as moved. Only GitLab's own
 // verdict counts, and the caller reads the head once more after it.
+//
+// The reads after the first one share the wait's deadline, so a slow or
+// stalled GitLab can't stretch the wait past ApprovalSyncWait. Running out of
+// it ends the wait like the budget does; a canceled ctx is still an error.
 func (c *Client) readApproval(ctx context.Context, project string, iid int, sha, def, status string) (approvalRead, error) {
 	start := c.now()
+	waitCtx, cancel := context.WithTimeout(ctx, c.settings.ApprovalSyncWait)
+	defer cancel()
+	stopped := func(reads int) (approvalRead, bool) {
+		if ctx.Err() != nil || waitCtx.Err() == nil {
+			return approvalRead{}, false
+		}
+		waited := c.now().Sub(start)
+		log.Info().Str("project", project).Int("mergeRequestID", iid).Str("sha", sha).Str("status", status).
+			Dur("waited", waited).Int("reads", reads).Msg("GitLab was still syncing the approvals when the wait's deadline passed")
+		return approvalRead{unsettled: status, waited: waited}, true
+	}
 	delay := approvalSyncFirstDelay
 	for reads := 1; ; reads++ {
-		approved, err := c.api.MergeRequestApproved(ctx, project, iid)
+		readCtx := ctx
+		if reads > 1 {
+			readCtx = waitCtx
+		}
+		approved, err := c.api.MergeRequestApproved(readCtx, project, iid)
 		if err != nil {
+			if reads > 1 {
+				if r, ok := stopped(reads); ok {
+					return r, nil
+				}
+			}
 			return approvalRead{}, fmt.Errorf("could not read the approvals of merge request !%d: %w", iid, err)
 		}
 		waited := c.now().Sub(start)
@@ -223,12 +250,18 @@ func (c *Client) readApproval(ctx context.Context, project string, iid int, sha,
 				Dur("waited", waited).Int("reads", reads).Msg("GitLab was still syncing the approvals when TFBuddy stopped waiting")
 			return approvalRead{unsettled: status, waited: waited}, nil
 		}
-		if err := c.sleep(ctx, min(delay, left)); err != nil {
+		if err := c.sleep(waitCtx, min(delay, left)); err != nil {
+			if r, ok := stopped(reads); ok {
+				return r, nil
+			}
 			return approvalRead{}, fmt.Errorf("stopped waiting for GitLab to sync the approvals of merge request !%d: %w", iid, err)
 		}
 		delay = min(2*delay, approvalSyncMaxDelay)
-		mr, err := c.checkHead(ctx, project, iid, sha)
+		mr, err := c.checkHead(waitCtx, project, iid, sha)
 		if err != nil {
+			if r, ok := stopped(reads); ok {
+				return r, nil
+			}
 			return approvalRead{}, err
 		}
 		if err := checkTarget(mr, iid, def); err != nil {

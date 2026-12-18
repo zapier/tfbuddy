@@ -422,6 +422,70 @@ func TestCheckRunnerFilesApprovalSyncOnlyInGuardedRepos(t *testing.T) {
 	assert.Equal(t, []string{"GetMergeRequest", "ListMergeRequestFiles", "GetMergeRequest"}, gl.calls)
 }
 
+func TestCheckRunnerFilesGuardedRepoReadsCodeOwnerRulesAfterApprovalSync(t *testing.T) {
+	ciRules := func(approved bool) []ApprovalRule {
+		r := ApprovalRule{Name: "/.gitlab-ci.yml", Section: "codeowners", CodeOwner: true, ApprovalsRequired: 1}
+		if approved {
+			r.Approved, r.ApprovedBy = true, 1
+		}
+		return []ApprovalRule{r}
+	}
+	ci := []string{".gitlab-ci.yml"}
+	syncing := func() []MergeRequest {
+		return mrsWithStatus(testSHA, "approvals_syncing", "approvals_syncing", "mergeable")
+	}
+
+	// The push removed the code owner's approval while the merge request
+	// stayed approved: the rules count as GitLab reports them once it has
+	// settled the approvals.
+	gl := &fakeGitLab{mrFiles: ci, mrs: syncing(), approvals: []bool{false, false, true}}
+	gl.rulesFn = func() []ApprovalRule { return ciRules(gl.approvalReads < 3) }
+	var ferr *RunnerFilesError
+	require.ErrorAs(t, checkSync(syncClient(gl, 30*time.Second), "example/terraform"), &ferr)
+	assert.Equal(t, []string{"/.gitlab-ci.yml"}, ferr.Unapproved)
+	assert.Equal(t, []string{"MergeRequestApproved", "ListApprovalRules", "GetMergeRequest"}, gl.calls[len(gl.calls)-3:],
+		"the rules are read after the last approval read and before the last head read")
+
+	// A code owner who approved during the wait counts.
+	gl = &fakeGitLab{mrFiles: ci, mrs: syncing(), approvals: []bool{false, false, true}}
+	gl.rulesFn = func() []ApprovalRule { return ciRules(gl.approvalReads >= 3) }
+	require.NoError(t, checkSync(syncClient(gl, 30*time.Second), "example/terraform"))
+
+	// Not approved: refused without reading the rules.
+	gl = &fakeGitLab{mrFiles: ci, mrs: mrsWithStatus(testSHA, "not_approved"), notApproved: true, rules: ciRules(true)}
+	require.ErrorIs(t, checkSync(syncClient(gl, 30*time.Second), "example/terraform"), ErrNotApproved)
+	assert.NotContains(t, gl.calls, "ListApprovalRules")
+}
+
+func TestCheckRunnerFilesGuardedRepoApprovalSyncDeadline(t *testing.T) {
+	// A stalled approval read ends the wait at its deadline instead of
+	// holding the worker past it.
+	gl := &fakeGitLab{mrFiles: []string{"main.tf"}, mrs: mrsWithStatus(testSHA, "approvals_syncing"), notApproved: true, blockApprovalsFrom: 2}
+	started := time.Now()
+	err := checkSync(syncClient(gl, 50*time.Millisecond), "example/terraform")
+	assert.Less(t, time.Since(started), 5*time.Second)
+	require.ErrorIs(t, err, ErrRefused)
+	var serr *ApprovalSyncError
+	require.ErrorAs(t, err, &serr, "an expired deadline is still GitLab syncing")
+	assert.Equal(t, "approvals_syncing", serr.Status)
+	assert.Equal(t, 2, countCalls(gl.calls, "MergeRequestApproved"))
+	assert.Equal(t, "GetMergeRequest", gl.calls[len(gl.calls)-1], "the head is still read once more after the wait")
+
+	// The caller's cancellation is still an error, not a refusal.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gl = &fakeGitLab{mrFiles: []string{"main.tf"}, mrs: mrsWithStatus(testSHA, "approvals_syncing"), notApproved: true, blockApprovalsFrom: 2}
+	c := syncClient(gl, 30*time.Second)
+	sleep := c.sleep
+	c.sleep = func(sctx context.Context, d time.Duration) error {
+		cancel()
+		return sleep(sctx, d)
+	}
+	err = c.CheckRunnerFiles(ctx, "example/terraform", 42, testSHA)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.NotErrorIs(t, err, ErrRefused)
+}
+
 func countCalls(calls []string, prefix string) int {
 	return len(callsWithPrefix(calls, prefix))
 }
