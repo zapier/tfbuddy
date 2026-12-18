@@ -29,6 +29,10 @@ const (
 )
 
 type fakeRunner struct {
+	terraformVersion string
+	versionErr       error
+	versionReads     []string
+
 	*mocks.MockApiClient
 	listed    bool
 	settings  *runner.Settings // when set, decides instead of listed
@@ -64,6 +68,18 @@ func (f *fakeRunner) DetectBackend(_ context.Context, project, dir, sha string) 
 	defer f.mu.Unlock()
 	f.detected = append(f.detected, project+" "+dir+" "+sha)
 	return f.detection, f.detectErr
+}
+
+func (f *fakeRunner) DetectRoot(_ context.Context, project, dir, sha string) (runner.Root, error) {
+	f.versionReads = append(f.versionReads, project+"@"+sha+" "+dir)
+	if f.versionErr != nil {
+		return runner.Root{}, f.versionErr
+	}
+	detection, err := f.DetectBackend(context.Background(), project, dir, sha)
+	if err != nil {
+		return runner.Root{}, err
+	}
+	return runner.Root{Detection: detection, TerraformVersion: f.terraformVersion}, nil
 }
 
 func (f *fakeRunner) CanApply() error { return f.applyErr }
@@ -267,14 +283,15 @@ func TestRunnerMode_PlanS3RootRunsPipeline(t *testing.T) {
 	assert.Equal(t, []string{"zapier/tfbuddy!101@" + runnerSHA}, rt.fake.filesChecks, "runner files are checked at the trigger's commit")
 	require.Len(t, rt.fake.started, 1)
 	assert.Equal(t, runner.PipelineRequest{
-		Project:         "zapier/tfbuddy",
-		Ref:             rt.suite.MetaData.SourceBranch,
-		Action:          "plan",
-		Dir:             runnerDir,
-		Organization:    "zapier-test",
-		Workspace:       "service-tfbuddy",
-		MergeRequestIID: 101,
-		SHA:             runnerSHA,
+		Project:          "zapier/tfbuddy",
+		Ref:              rt.suite.MetaData.SourceBranch,
+		Action:           "plan",
+		Dir:              runnerDir,
+		Organization:     "zapier-test",
+		Workspace:        "service-tfbuddy",
+		MergeRequestIID:  101,
+		SHA:              runnerSHA,
+		TerraformVersion: "",
 	}, rt.fake.started[0])
 
 	require.NotNil(t, rmd)
