@@ -12,28 +12,28 @@ import (
 	"go.opentelemetry.io/otel"
 )
 
-// terminalPlanStatuses are the run states after which a plan run's
-// TFC/plan/<workspace> status no longer changes.
+// terminalPlanStatuses are the states of a runner plan run after which its
+// TFR/plan/<workspace> status no longer changes: the job succeeded with a
+// summary TFBuddy accepted, or it failed, timed out or was canceled. The
+// runner has no soft-failed or overridable policy state.
 var terminalPlanStatuses = map[tfe.RunStatus]bool{
 	tfe.RunPlannedAndFinished: true,
-	tfe.RunPolicySoftFailed:   true,
 	tfe.RunErrored:            true,
 	tfe.RunCanceled:           true,
-	tfe.RunDiscarded:          true,
 }
 
-// updateClassStatus keeps the TFC/class status of an Auto Mode merge request in
+// updateClassStatus keeps the TFR/class status of an Auto Mode merge request in
 // step with its plans. It runs after every run event, and only a plan run with
 // a class reaching a final state can change the result.
 //
-// The class is judged from the plans' own outcomes: a plan that errored, was
-// canceled or discarded, or failed any policy fails the class, and the MR
-// falls back to Manual Mode. Each outcome is recorded in a compare-and-swap
-// aggregate rather than read back from GitLab's commit statuses, so when the
-// last plans finish together exactly one of them sees them all and reports
-// the result. This proof of concept does not read a Sentinel class-policy
-// result, because that policy does not exist yet; once it does, its result is
-// what should decide TFC/class.
+// The class is judged from the plan pipelines' own outcomes. The job runs the
+// class policy with TFR_CLASS and fails when it denies the plan, so a plan
+// that failed for any reason, or was canceled, fails the class, and the MR
+// falls back to Manual Mode. A plan that passed records whether it has
+// changes: a class whose plans all passed without changes has nothing to
+// apply. Each outcome is recorded in a compare-and-swap aggregate rather than
+// read back from GitLab's commit statuses, so when the last plans finish
+// together exactly one of them sees them all and reports the result.
 //
 // It returns an error when the outcome, the fallback or the report could not
 // be recorded, so that the event is handled again: no later event is sure to
@@ -50,11 +50,11 @@ func (p *RunStatusUpdater) updateClassStatus(ctx context.Context, run *tfe.Run, 
 	var errs []error
 	passed := run.Status == tfe.RunPlannedAndFinished
 	ref := tfc_trigger.ClassPlanRef(rmd.GetMRProjectNameWithNamespace(), rmd.GetMRInternalID(), rmd.GetCommitSHA())
-	state, finished, err := p.rs.RecordClassPlanResult(ref, rmd.GetWorkspace(), rmd.GetRunID(), rmd.GetClassTrigger(), passed, string(run.Status))
+	state, finished, err := p.rs.RecordClassPlanResult(ref, rmd.GetWorkspace(), rmd.GetRunID(), rmd.GetClassTrigger(), passed, run.HasChanges, string(run.Status))
 	switch {
 	case errors.Is(err, runstream.ErrClassPlansNotFound):
-		// A run with the class marker outside a class plan, such as one from
-		// `tfc plan -w`: it does not decide TFC/class, but a failure still
+		// A run with TFR_CLASS outside a class plan, such as one from
+		// `tfc plan -w`: it does not decide TFR/class, but a failure still
 		// puts the MR in Manual Mode below.
 		log.Debug().Str("project", rmd.GetMRProjectNameWithNamespace()).Int("mergeRequestID", rmd.GetMRInternalID()).
 			Str("runID", rmd.GetRunID()).Msg("plan run is not part of a class plan")
@@ -65,9 +65,9 @@ func (p *RunStatusUpdater) updateClassStatus(ctx context.Context, run *tfe.Run, 
 		errs = append(errs, fmt.Errorf("could not record the plan's outcome for the class status: %w", err))
 	}
 	if !passed {
-		// Any plan with the class marker that does not pass is a failed class
+		// Any plan with TFR_CLASS that does not pass is a failed class
 		// check: the MR runs in Manual Mode from now on, and its head is
-		// planned again without the class.
+		// planned again without TFR_CLASS.
 		if err := p.fallBackToManualMode(ctx, rmd, fmt.Sprintf("the plan for %s did not pass (%s)", rmd.GetWorkspace(), run.Status)); err != nil {
 			errs = append(errs, err)
 		}
@@ -102,7 +102,7 @@ func (p *RunStatusUpdater) fallBackToManualMode(ctx context.Context, rmd runstre
 		Class:           rmd.GetChangeClass(),
 		Reason:          reason,
 		// Every run-event fallback is a failed run of an Auto Mode MR, whose
-		// plans carry the class marker: plan the head again without it.
+		// plans carry TFR_CLASS: plan the head again without it.
 		Replan: true,
 	})
 	if err != nil {

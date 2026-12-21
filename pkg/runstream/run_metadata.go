@@ -48,11 +48,11 @@ type TFRunMetadata struct {
 	AutoMergeGeneration string
 	AutoMergeSequence   int64
 
-	// ChangeClass is the Auto Mode change class named in the run message, and is
-	// empty for every run that is not an Auto Mode run.
+	// ChangeClass is the Auto Mode change class the runner pipeline got as
+	// TFR_CLASS, and is empty for every run that is not an Auto Mode run.
 	ChangeClass string
 	// ClassWorkspaces are the workspaces whose plans decide the merge request's
-	// TFC/class status.
+	// TFR/class status.
 	ClassWorkspaces []string
 	// ClassTrigger is the trigger whose class plans the run belongs to. Its
 	// outcome counts only for those plans, not for plans another trigger

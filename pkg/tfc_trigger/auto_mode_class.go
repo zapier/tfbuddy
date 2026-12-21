@@ -43,9 +43,9 @@ func (t *TFCTrigger) recordUnplannedWorkspaces(status *TriggeredTFCWorkspaces) (
 			continue
 		}
 		notPlanned = append(notPlanned, name)
-		state, finished, err := t.runstream.RecordClassPlanResult(t.classPlanRef(), name, "", t.dispatchTrigger(), false, detail)
+		state, finished, err := t.runstream.RecordClassPlanResult(t.classPlanRef(), name, "", t.dispatchTrigger(), false, false, detail)
 		if err != nil {
-			// TFC/class still fails: the caller falls back to Manual Mode.
+			// TFR/class still fails: the caller falls back to Manual Mode.
 			log.Error().Err(err).Str("workspace", name).Msg("could not record a workspace that did not plan")
 			continue
 		}
@@ -57,13 +57,13 @@ func (t *TFCTrigger) recordUnplannedWorkspaces(status *TriggeredTFCWorkspaces) (
 }
 
 // ReportClassPlans publishes the result of a commit whose class plans have
-// all finished: TFC/class, and one MR comment, posted once and then updated,
+// all finished: TFR/class, and one MR comment, posted once and then updated,
 // that names the class, the commit and each workspace's plan run and result.
-// TFC/class passes only when every plan passed and the MR has not fallen back
+// TFR/class passes only when every plan passed and the MR has not fallen back
 // to Manual Mode in the meantime; for an MR that has, it is skipped with the
 // reason, so that it does not block the merge.
 //
-// It returns an error when the MR's mode could not be read, TFC/class could
+// It returns an error when the MR's mode could not be read, TFR/class could
 // not be written, or the report could not be recorded, so that the caller
 // can retry: until then the state is finished but not reported, and the next
 // event for the commit reports it again. The summary comment is a
@@ -101,6 +101,10 @@ func ReportClassPlans(ctx context.Context, gl vcs.GitClient, rs runstream.Stream
 		status.State = vcs.CommitStateSkipped
 		status.Description = ManualModeClassDescription(reason)
 		result = "skipped"
+	case state.NoChanges():
+		status.State = vcs.CommitStateSuccess
+		status.Description = fmt.Sprintf("class %s: every plan passed without changes", state.Class)
+		result = "passed"
 	case state.Passed():
 		status.State = vcs.CommitStateSuccess
 		status.Description = fmt.Sprintf("class %s: every plan passed", state.Class)
@@ -114,7 +118,7 @@ func ReportClassPlans(ctx context.Context, gl vcs.GitClient, rs runstream.Stream
 		return fmt.Errorf("could not report the class plans of commit %s: %w", ref.CommitSHA, serr)
 	}
 	if err != nil {
-		// TFC/class fails closed until a retry can read the mode.
+		// TFR/class fails closed until a retry can read the mode.
 		span.RecordError(err)
 		return fmt.Errorf("could not read whether the MR fell back to Manual Mode: %w", err)
 	}
@@ -126,7 +130,7 @@ func ReportClassPlans(ctx context.Context, gl vcs.GitClient, rs runstream.Stream
 	return nil
 }
 
-// classSummary is the body of the class plan comment. result is what TFC/class
+// classSummary is the body of the class plan comment. result is what TFR/class
 // became, and manualReason why the MR is in Manual Mode, if it is.
 func classSummary(state *runstream.ClassPlanState, result, manualReason string) string {
 	var b strings.Builder
@@ -135,7 +139,10 @@ func classSummary(state *runstream.ClassPlanState, result, manualReason string) 
 	if manualReason != "" {
 		fmt.Fprintf(&b, " The MR is in Manual Mode because %s: a person must approve it, and someone must comment `tfc apply`.", manualReason)
 	}
-	b.WriteString("\n\n| Workspace | Plan run | Result |\n| --- | --- | --- |\n")
+	if result == "passed" && state.NoChanges() {
+		b.WriteString(" No plan has changes, so an approval merges the MR without an apply.")
+	}
+	b.WriteString("\n\n| Workspace | Plan pipeline | Result |\n| --- | --- | --- |\n")
 	names := make([]string, 0, len(state.Workspaces))
 	for name := range state.Workspaces {
 		names = append(names, name)
@@ -148,7 +155,12 @@ func classSummary(state *runstream.ClassPlanState, result, manualReason string) 
 			run = "`" + ws.RunID + "`"
 		}
 		outcome := string(ws.Outcome)
-		if ws.Detail != "" && ws.Outcome != runstream.ClassPlanPassed {
+		switch {
+		case ws.Outcome == runstream.ClassPlanPassed && ws.HasChanges:
+			outcome += ", with changes"
+		case ws.Outcome == runstream.ClassPlanPassed:
+			outcome += ", no changes"
+		case ws.Detail != "":
 			outcome = fmt.Sprintf("%s: %s", ws.Outcome, strings.ReplaceAll(ws.Detail, "|", "\\|"))
 		}
 		fmt.Fprintf(&b, "| `%s` | %s | %s |\n", name, run, outcome)

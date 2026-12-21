@@ -86,7 +86,7 @@ The full list of supported environment variables and flags is described below:
 |`TFBUDDY_RUNNER_GUARDED_REPOS`|`--runner-guarded-repos`|Comma-separated GitLab project paths (`group/project`, compared without regard to case) whose runner plans wait until the merge request targets the default branch and is approved at its head, by GitLab's verdict on all of its approval rules. Runner applies always need both. Merge requests in other repositories plan before they are approved.||
 |`TFBUDDY_RUNNER_MIN_TERRAFORM_VERSION`|`--runner-min-terraform-version`|Oldest Terraform a runner job may select. A workspace root pinned below it, or with no exact pin, keeps the job's default image. Must be an exact x.y.z.|`1.10.0`|
 |`TFBUDDY_RUNNER_APPROVAL_SYNC_WAIT`|`--runner-approval-sync-wait`|How long the approval check of a repository in `TFBUDDY_RUNNER_GUARDED_REPOS` waits for GitLab to finish syncing approvals after a push. For up to about 15 seconds after a push GitLab reports the merge request as not approved (`detailed_merge_status` `approvals_syncing`), even when the push keeps the approvals. While GitLab reports that or another transient state (`checking`, `unchecked`, `preparing`), TFBuddy reads the approval and the head again with backoff, and refuses only once GitLab has settled or this time is up. 0 doesn't wait. At most 2m.|`30s`|
-|`TFBUDDY_AUTO_MODE_ENABLED`|`--auto-mode-enabled`|Enable Auto Mode for GitLab: merge requests whose author is listed under `autoMode` in the target branch's .tfbuddy.yaml are planned with a change class in the run message and applied through the `tfc apply` path once they are approved after their last push. When disabled, those merge requests take Manual Mode, the normal `tfc apply` flow.|`false`|
+|`TFBUDDY_AUTO_MODE_ENABLED`|`--auto-mode-enabled`|Proof of concept, runner mode only. Merge requests whose author is listed under `autoMode` in the default branch's .tfbuddy.yaml run their runner pipelines with their change class in `TFR_CLASS`, and are applied through the runner apply path of `tfc apply` once they are approved at their head, or merged when no plan has changes. Needs `TFBUDDY_RUNNER_ENABLED`. When either is off, those merge requests take Manual Mode, the normal `tfc apply` flow. See Auto Mode.|`false`|
 <!-- END GENERATED CONFIGURATION -->
 
 For sensitive environment variables use `secrets.envs` which can contain a list of key/value pairs
@@ -457,7 +457,8 @@ path, or merge requests that change it are refused.
 1. Add `tfr:plan` and `tfr:apply` jobs to the project's CI. TFBuddy creates the
    pipeline (a plan on the source branch, an apply on its `tfr/apply/` branch)
    with `TFR_ACTION` (`plan` or
-   `apply`), `TFR_DIR`, `TFR_WORKSPACE`, `TFR_MR_IID` and `TFR_SHA`. These
+   `apply`), `TFR_DIR`, `TFR_WORKSPACE`, `TFR_MR_IID` and `TFR_SHA`, and, for
+   an Auto Mode merge request only, `TFR_CLASS` (see Auto Mode). These
    pipelines must run only the `tfr` jobs. The jobs must run only `TFR_SHA`,
    must not be `interruptible`, and must share one
    `resource_group` per workspace with `process_mode: oldest_first`.
@@ -508,20 +509,30 @@ path, or merge requests that change it are refused.
 Not supported: cost estimates, policy checks, `-t`/`-v`, `tfc lock`, GitHub,
 merge requests from forks, and workspaces at the repository root.
 
-### Auto Mode: apply on approval
+### Auto Mode: apply on approval (proof of concept)
 
-Auto Mode is for automation, on GitLab only. An Auto Mode merge request is applied
-automatically once it is approved, through the same path as a `tfc apply`
-comment: the same lock, statuses and divergence check, then auto-merge. Merge
-requests from people, and every merge request while Auto Mode is off, take
-Manual Mode: the normal flow, where someone comments `tfc apply`.
+Auto Mode is for automation, on GitLab and in runner mode only. An Auto Mode
+merge request is applied automatically once it is approved, through the same
+runner apply path as a `tfc apply` comment: the same runner lock, `tfr/apply/`
+branch, apply identity and `TFR/*` statuses, then auto-merge. An Auto Mode
+merge request whose plans have no changes has nothing to apply, and TFBuddy
+merges it instead. Merge requests from people, and every merge request while
+Auto Mode or runner mode is off, take Manual Mode: the normal flow, where
+someone comments `tfc apply`.
+
+Every runner pipeline of an Auto Mode merge request, plan and apply, gets its
+change class as one more pipeline variable, `TFR_CLASS`. The `tfr` jobs pass
+it to a mandatory class policy, which fails the job when the plan does more
+than the class allows. Pipelines of Manual Mode merge requests get no
+`TFR_CLASS`, so they get only the policies every job enforces.
 
 In a repository that is not on `TFBUDDY_RUN_REPO_ALLOW_LIST`, Auto Mode does
 nothing either: an approval starts no apply and TFBuddy plans nothing again,
 as for any merge request there.
 
-Turn it on with `TFBUDDY_AUTO_MODE_ENABLED=true`, and list the automation users in
-`.tfbuddy.yaml`:
+Turn it on with `TFBUDDY_RUNNER_ENABLED=true` and
+`TFBUDDY_AUTO_MODE_ENABLED=true`, and list the automation users in the default
+branch's `.tfbuddy.yaml`:
 
 ```yaml
 autoMode:
@@ -548,11 +559,11 @@ autoMode:
   - name: tags
     authors: [tags-bot]
     paths: ["services/*/*/*/tags.auto.tfvars.json"]
-    # TFC workspace names. A class without workspaces matches no MR.
+    # Workspace names. A class without workspaces matches no MR.
     workspaces: ["app-*"]
   - name: renovate-safe-plan
     authors: [renovate-bot]
-    # Only Terraform files: the Sentinel class policy cannot see anything else.
+    # Only Terraform files and lock files.
     paths: ["services/**/*.tf", "services/**/.terraform.lock.hcl", "workspaces/**/*.tf", "workspaces/**/.terraform.lock.hcl"]
     workspaces: ["app-*", "workspaces-app-*"]
     # The only Terraform changes the class takes: version bumps. See
@@ -574,7 +585,7 @@ autoMode:
   under `authors`. The note author and the commit author are never used.
 * Its change class is the first class whose `authors` include the MR author,
   whose `paths` (doublestar globs) match every file the MR changes, and whose
-  `workspaces` (doublestar globs over TFC workspace names) match every
+  `workspaces` (doublestar globs over workspace names) match every
   workspace the MR affects, plus the one named by `tfc plan -w` or
   `tfc apply -w`. A class without `workspaces` matches no merge request, and
   neither does a merge request that affects no workspace. A merge
@@ -583,58 +594,59 @@ autoMode:
   `commitEmails`. Those emails are
   declared by whoever makes the commit, so this check is evidence, not proof:
   anyone who can push to the branch can claim them.
+* Auto Mode runs only in runner mode, so every workspace the MR affects must
+  run in runner mode: listed in `TFBUDDY_RUNNER_WORKSPACES` (or all of them)
+  and with a root that declares `backend "s3"`. An MR that affects any other
+  workspace falls back to Manual Mode, and that workspace plans where it
+  always would. A workspace whose backend TFBuddy cannot read decides nothing:
+  the event fails, as for any runner workspace, and the MR's mode is decided
+  again on its next event.
 * A class can also limit the Terraform changes it takes with
   `allowedChanges`, and the files its workspaces must have with
   `requiredFiles`; see "Terraform-aware classes" below.
 * Whatever the classes say, a merge request that changes any file under a
   `.gitlab/` directory or a directory listed in `protectedDirs`, or any file
-  named `.gitlab-ci.yml` or `.tfbuddy.yaml`, at any depth, is a Manual Mode
-  MR. The CI files decide what CI runs, including the review jobs that Auto
-  Mode relies on, so list the directories that configure those reviews in
+  named `.gitlab-ci.yml` or `.tfbuddy.yaml`, at any depth, or any file in
+  `TFBUDDY_RUNNER_GUARDED_PATHS`, is a Manual Mode MR. The CI files and the
+  runner's files decide what CI runs, including the review jobs Auto Mode
+  relies on and the class policy itself, which runs in the MR's own
+  pipeline, so list the directories that configure those reviews in
   `protectedDirs`. `.tfbuddy.yaml`, which TFBuddy reads from the MR's own
-  branch, maps the MR's files to workspaces and their TFC organizations.
-  Names match case-insensitively.
-* Every plan and apply run of an Auto Mode merge request has a run message that
-  TFBuddy builds from fixed fields only, without the MR title:
-  `MR [!123] [tfbuddy-class=tags] sha=<head SHA> author=tags-bot`.
-  A Sentinel policy reads the class there. TFBuddy refuses to create an Auto Mode
-  run without a class. Runs of other merge requests keep the title, so a
-  marker in a person's title can only restrict their own run.
-* An Auto Mode run is made from exactly the commit its run message names:
-  TFBuddy checks out that SHA in its clone, rather than run whatever the
-  source branch's tip is by then, and checks divergence from it. When the
-  clone does not contain the commit (a force-push dropped it, or
-  `TFBUDDY_GITLAB_CLONE_DEPTH` is too shallow for a branch that moved on),
-  TFBuddy creates no run and fails the workspace statuses. That commit's class
-  fails, but the merge request does not fall back to Manual Mode for it: its
-  new head is planned by its own push. The class is decided from the MR's
-  current changes, which are its head's, so TFBuddy also refuses an Auto Mode
-  plan or apply of a commit that is no longer the head, such as one a delayed
-  push event or comment asks for.
-* Every run of an Auto Mode author's MR that fell back to Manual Mode is made
-  from exactly its commit too: the author is automation that may push again
-  at any time, such as a rebase, so the commit a person approved is the one
-  that runs. Its `tfc apply` of a commit that is no longer the head is
-  refused. This holds even after its author is removed from `authors`.
-* TFBuddy posts a `TFC/class` commit status on the head commit: pending while
-  the plans run, and success once every affected workspace's plan has passed.
-  When any plan errored, was canceled, failed a policy (soft failures
-  included), or a workspace the MR affects did not plan, the merge request
-  falls back to Manual Mode, as below, and `TFC/class` becomes `skipped`.
-  TFBuddy records
-  each plan's outcome in NATS (the `AUTO_MODE_CLASS_PLANS` key-value bucket)
-  with compare-and-swap, so when the last plans finish together exactly one of
-  them sees every outcome and sets the result. When an outcome or `TFC/class`
+  branch, maps the MR's files to workspaces and their organizations. Names
+  under `protectedDirs` match case-insensitively.
+* TFBuddy refuses to create an Auto Mode pipeline without a valid class, and
+  a pipeline with a class for a Manual Mode MR: the runner checks both before
+  it creates the pipeline. A class name uses only lowercase letters, digits
+  and `-`.
+* Runner mode only ever runs the commit TFBuddy was asked to run (see Runner
+  mode). The class is decided from the MR's current changes, which are its
+  head's, so TFBuddy also refuses an Auto Mode plan or apply of a commit that
+  is no longer the head, such as one a delayed push event or comment asks
+  for. A `tfc apply` of an Auto Mode author's MR that fell back to Manual Mode
+  is refused for such a commit too, even after its author is removed from
+  `authors`: the author is automation that may push again at any time.
+* TFBuddy posts a `TFR/class` commit status on the head commit: pending while
+  the plans run, and success once every affected workspace's plan pipeline
+  has passed. When any plan pipeline failed (the class policy fails the job
+  when it denies the plan), timed out, was canceled or wrote a summary TFBuddy
+  refused, or a workspace the MR affects did not plan, the merge request
+  falls back to Manual Mode, as below, and `TFR/class` becomes `skipped`.
+  TFBuddy does not read the policy result itself: the job's outcome decides.
+  TFBuddy records each plan's outcome, and whether a plan that passed has
+  changes, in NATS (the `AUTO_MODE_CLASS_PLANS` key-value bucket) with
+  compare-and-swap, so when the last plans finish together exactly one of
+  them sees every outcome and sets the result. When an outcome or `TFR/class`
   cannot be written, or the MR's mode cannot be read, the event is handled
-  again later, and a finished class whose `TFC/class` was not written is
+  again later, and a finished class whose `TFR/class` was not written is
   reported by that retry. A redelivered MR event keeps the plans its first
   delivery began; a new trigger for the same commit, such as a `tfc plan`
-  comment, begins them again, and the runs and outcomes of the plans it
-  replaced no longer count; a late redelivery of the replaced trigger leaves the newer plans
-  alone. TFBuddy does not yet read a Sentinel class-policy result.
+  comment, begins them again, and the pipelines and outcomes of the plans it
+  replaced no longer count; a late redelivery of the replaced trigger leaves
+  the newer plans alone.
 * Once every plan has finished, TFBuddy posts one comment on the MR, and
   updates that same comment for later commits, with the class, the head SHA,
-  each workspace's plan run ID and result, and, for an MR in Manual Mode, why.
+  each workspace's plan pipeline, its result and whether it has changes, and,
+  for an MR in Manual Mode, why.
 
 #### Terraform-aware classes
 
@@ -671,19 +683,26 @@ weakens every later plan. `allowedChanges` closes that gap:
   update the MR's diff after a push before it decides. A class without
   `allowedChanges` or `requiredFiles` reads nothing and works as before.
 
+These checks look at the MR's files. What its plan does is for the class
+policy, which sees the plan.
+
 #### Falling back to Manual Mode
 
 Once an Auto Mode author's merge request falls back to Manual Mode, it stays in
 Manual Mode until it merges. It falls back when:
 
 * it fits no class: a commit fails the author check, a changed file is outside
-  the class paths or is a denied path, or a workspace is outside the class;
-* a class check fails: a plan with the class marker does not pass, or a
+  the class paths or is a denied path, a workspace is outside the class, or a
+  workspace does not run in runner mode;
+* a class check fails: a plan pipeline with `TFR_CLASS` does not pass, or a
   workspace does not plan;
-* an Auto Mode apply soft-fails a policy (see below), errors, or cannot be
-  started for a workspace, for example because another MR holds its lock.
-  TFBuddy does not tell a failed class policy from any other error, so any
-  errored Auto Mode apply falls back;
+* an Auto Mode apply pipeline fails, or TFBuddy cannot start it for a
+  workspace, for example because another MR holds its runner lock. The apply
+  job checks the class policy again before it applies anything, and TFBuddy
+  does not tell a denied class from any other failure of the job. The runner
+  has no policy override, so nobody applies past a failed class policy;
+* an approval would merge an MR without changes (see below), but the target
+  branch changed a workspace's paths since the MR's branch diverged;
 * a person comments `tfc apply` while the Auto Mode gate does not pass (see
   below): the person takes the MR over.
 
@@ -692,20 +711,20 @@ Every fallback takes the same path:
 1. TFBuddy records the fallback for the merge request (project and IID) in
    NATS, in the `AUTO_MODE_MERGE_REQUESTS` key-value bucket, which has no TTL.
    It does not use a label, which anyone with Developer access can edit.
-2. `TFC/class` becomes `skipped`, with the description `Manual Mode: <reason>`,
+2. `TFR/class` becomes `skipped`, with the description `Manual Mode: <reason>`,
    on the commit that fell back, and every later plan of the MR does the
    same. `skipped` never passes the Auto Mode gate, and an approval bot that
    waits for `success` never approves the MR; unlike `failed`, it
    does not turn the pipeline red, so the Manual Mode MR can merge once it is
-   applied. `TFC/class` is `failed` only when TFBuddy could not record the
+   applied. `TFR/class` is `failed` only when TFBuddy could not record the
    fallback, after retrying for a few seconds, or could not read it back. A
    fallback seen in a run event is then retried with the event.
 3. The first fallback posts a comment that says why.
-4. TFBuddy plans the head commit again without the class, so that a person
+4. TFBuddy plans the head commit again without `TFR_CLASS`, so that a person
    reviews Manual Mode plans. The exceptions are a fallback decided while
    TFBuddy plans the commit (the MR fits no class), whose plan is already a
-   Manual Mode plan, and a takeover by `tfc apply`, whose apply plans without
-   the class. The plan never runs in the callback that saw the failure:
+   Manual Mode plan, and a takeover by `tfc apply`, whose apply runs without
+   `TFR_CLASS`. The plan never runs in the callback that saw the failure:
    TFBuddy publishes a merge request event of its own
    (`tfbuddy_manual_mode_replan`) to the hooks stream, and the merge request
    event worker plans the commit like a push, unless the MR is no longer open.
@@ -715,17 +734,16 @@ Every fallback takes the same path:
    planned twice. If the request cannot be published, the comment asks for a
    `tfc plan`.
 
-From then on no plan or apply of the merge request carries the class marker,
-whatever later pushes, force-pushes or comments change, so the hard-mandatory
-class policy does not fail it again, and its approval starts no apply. A person
-approves it and someone comments `tfc apply`, as for any Manual Mode MR.
-TFBuddy deletes the record once the merge request merges. A closed merge
-request keeps it, so reopening it does not bring Auto Mode back. If the record
-cannot be read, TFBuddy runs nothing for the merge request rather than guess
-its mode.
+From then on no pipeline of the merge request gets `TFR_CLASS`, whatever
+later pushes, force-pushes or comments change, so the class policy does not
+fail it again, and its approval starts no apply. A person approves it and
+someone comments `tfc apply`, as for any Manual Mode MR. TFBuddy deletes the
+record once the merge request merges. A closed merge request keeps it, so
+reopening it does not bring Auto Mode back. If the record cannot be read,
+TFBuddy runs nothing for the merge request rather than guess its mode.
 
 Automation may have approved the MR before it fell back: an approval bot,
-for example, may approve on a green `TFC/class` and, as a code owner of the
+for example, may approve on a green `TFR/class` and, as a code owner of the
 class files, its approval alone can satisfy GitLab's approval rules. So for a
 fallen-back MR, TFBuddy refuses `tfc apply`, and says why, unless at least one
 current approval comes from a user who is neither listed under
@@ -739,11 +757,7 @@ autoMode:
   automaticApprovers: [approver-bot]
 ```
 
-Known limits: a transient TFC error on a class plan or an Auto Mode apply, or
-a lock another MR or automation holds when an Auto Mode apply starts, puts
-the MR in Manual Mode for good; a commit that is not in TFBuddy's clone fails
-its runs without a fallback; and an MR whose changes trigger no workspace is
-not judged, so it gets no fallback either.
+#### Applying on approval
 
 When GitLab sends the `approved` merge request event (the one sent once every
 approval rule is satisfied), TFBuddy applies an Auto Mode merge request only when
@@ -753,23 +767,25 @@ all of these hold, and otherwise says why on the MR:
 2. It is approved. Turn on GitLab's "reset approvals on push" in the repo, so
    that every push removes the approvals and an approval always covers the
    head commit.
-3. Every `TFC/plan/<workspace>` status on the head commit is green, and
-   `TFC/class` has passed. Only statuses that TFBuddy's own GitLab account
+3. Every `TFR/plan/<workspace>` status on the head commit is green, and
+   `TFR/class` has passed. Only statuses that TFBuddy's own GitLab account
    posted count. Anyone with Developer access can post a status with any
-   name, so a `TFC/plan/*` or `TFC/class` status from anyone else is ignored,
+   name, so a `TFR/plan/*` or `TFR/class` status from anyone else is ignored,
    and one of those names that only someone else posted blocks the apply.
    The head commit's class plans recorded in NATS must also have finished
-   and passed, with the class the apply would use: `TFC/class` is only what
+   and passed, with the class the apply would use: `TFR/class` is only what
    TFBuddy last wrote to GitLab, and a write that failed, or a late one from
    plans begun again since, can leave it green.
 4. The head commit has a CI pipeline of this MR (a merge request pipeline)
    or, without one, of its source branch (a push pipeline), and every job in
    the newest one has succeeded, whatever `TFBUDDY_REQUIRE_PIPELINE_SUCCESS`
-   says. No other pipeline of the commit counts: a pipeline of another MR or
-   branch with the same commit reviews other changes, and one started by
-   hand, through the API, a trigger or a schedule can carry variables a person
-   set. As for `tfc apply`, a `manual` or `skipped` job, and a job allowed to
-   fail, does not block.
+   says. No other pipeline of the commit counts: TFBuddy's own runner
+   pipelines, which GitLab lists as created through the API, a pipeline of
+   another MR or branch with the same commit, which reviews other changes,
+   and one started by hand, through the API, a trigger or a schedule, which
+   can carry variables a person set. As for `tfc apply`, a `manual` or
+   `skipped` job, a job allowed to fail, and TFBuddy's own `TFR/*` statuses
+   do not block.
 5. Every job listed under `autoMode.requiredJobs` is in that pipeline, and its
    latest run has succeeded. Here a `manual`, `skipped` or allowed-to-fail job
    does not count: a review job that never ran does not pass. TFBuddy reads
@@ -790,38 +806,77 @@ An `approved` event for a commit that is no longer the MR's head starts
 nothing and posts nothing: the head's own approval sends its own event. The
 apply reads the head again, and runs nothing if it has moved on.
 
-A `tfc apply` comment on an Auto Mode merge request takes the same checks
-after the usual ones for `tfc apply`. When they all hold, the apply runs in
-Auto Mode, as on approval. When one does not, for example because a review
-job failed or `TFC/class` did not pass, the person who commented takes the MR
-over: it falls back to Manual Mode until it merges, and the apply runs at
-once as a Manual Mode apply, without the class marker. Like any fallen-back
-MR's, it needs an approval from a person, so a person can always fix and
-apply what automation could not. If TFBuddy cannot record the takeover,
-nothing runs.
-
 The apply then decides the MR's mode again, through the same code as a plan,
 and runs nothing if the MR no longer runs in Auto Mode: an approval never
-starts a Manual Mode apply. The lock check then refuses workspaces another MR
-or automation holds, and the divergence check refuses workspaces whose paths
-changed on the target branch.
-For Auto Mode, a divergence check that cannot run blocks every workspace instead
-of posting a warning; for a plan, that is a failed class check. An Auto Mode
-apply that errors, or that TFBuddy cannot start for a workspace, falls back to
-Manual Mode, so a retry is a Manual Mode `tfc apply`, which needs a person's
+starts a Manual Mode apply. For Auto Mode, a divergence check that cannot run
+blocks every workspace instead of posting a warning; for a plan, that is a
+failed class check. Then every affected workspace goes through the runner
+apply path, exactly as for `tfc apply`: TFBuddy refuses it without a separate
+apply identity, checks the code owners of guarded paths, takes the
+workspace's runner lock, reads from GitLab that the MR targets the default
+branch, is approved by GitLab's verdict on all of its approval rules and has
+the commit as its head, creates the `tfr/apply/` branch at that commit, and
+creates the `tfr:apply` pipeline with the apply identity and
+`TFR_CLASS=<class>`. Once every workspace has applied, the MR merges through
+GitLab auto-merge, pinned to that commit. An Auto Mode apply pipeline that
+fails, or that TFBuddy cannot start for a workspace, falls back to Manual
+Mode, so a retry is a Manual Mode `tfc apply`, which needs a person's
 approval.
 
-TFBuddy never overrides a Sentinel policy for Auto Mode. When an Auto Mode
-apply soft-fails a policy (TFC reports a run that would apply as
-`policy_override`, and a plan-only run as `policy_soft_failed`; both are
-handled), TFBuddy puts the merge request in Manual Mode through the same
-fallback as above, re-plan included, then discards the run in TFC, fails
-`TFC/apply/<workspace>`, and comments that the apply was discarded and why.
-The fallback comes first because a discarded run sends no event that could
-retry it: if TFBuddy cannot record the fallback, it leaves the run waiting
-for an override, which applies nothing, and handles the event again later.
-If the discard fails, the comment says
-so: discard the run in TFC by hand, and do not override the policy. Other
-workspaces of the same apply are not affected, and the MR does not auto-merge,
-because that workspace never applied. A Manual Mode apply that soft-fails
-works as before: a person decides in TFC.
+An Auto Mode MR whose plans have changes in only some workspaces applies all
+of its affected workspaces, as `tfc apply` does: a runner apply without
+changes applies nothing, and auto-merge needs every affected workspace
+applied.
+
+#### Merging an MR without changes
+
+A runner plan without changes posts no `TFR/apply/<workspace>` status, so an
+Auto Mode MR whose class plans all passed without changes, such as a provider
+bump that changes nothing, has nothing to apply. On its `approved` event,
+after the same checks as above, TFBuddy merges it instead of starting apply
+pipelines that would change nothing:
+
+1. The head commit's recorded class plans must have finished, all passed,
+   none with changes, for this class and exactly the MR's affected
+   workspaces. Otherwise the approval applies as above.
+2. The target branch must not have changed a workspace's paths since the MR's
+   branch diverged. When it has, the plans without changes may be stale, so
+   the MR falls back to Manual Mode and nothing merges.
+3. The runner's apply check passes: the MR targets the default branch, GitLab
+   says it is approved under all of its approval rules, and its head is the
+   commit that was planned.
+4. TFBuddy posts a comment and requests GitLab auto-merge pinned to that
+   commit, so GitLab still enforces approvals, conflicts and required
+   pipelines. A redelivery of the same approval merges nothing again, and a
+   merge GitLab refuses is reported on the MR: merge it by hand.
+
+No lock is taken and no pipeline runs. A `tfc apply` comment on such an MR is
+a person asking for an apply, so it applies as usual.
+
+#### `tfc apply` on an Auto Mode MR
+
+A `tfc apply` comment on an Auto Mode merge request takes the same checks
+after the usual ones for `tfc apply`. When they all hold, the apply runs in
+Auto Mode, as on approval, with `TFR_CLASS`. When one does not, for example
+because a review job failed or `TFR/class` did not pass, the person who
+commented takes the MR over: it falls back to Manual Mode until it merges, and
+the apply runs at once as a Manual Mode runner apply, without `TFR_CLASS`.
+Like any fallen-back MR's, it needs an approval from a person, so a person can
+always fix and apply what automation could not. If TFBuddy cannot record the
+takeover, nothing runs.
+
+#### Known limits
+
+* A transient error on a class plan or an Auto Mode apply, or a lock another
+  MR or automation holds when an Auto Mode apply starts, puts the MR in
+  Manual Mode for good. How long an Auto Mode apply should wait for a lock is
+  not decided.
+* In a repository listed in `TFBUDDY_RUNNER_GUARDED_REPOS`, runner plans wait
+  for an approval, but an approval bot approves only after `TFR/class`
+  passed, so every Auto Mode MR there falls back to Manual Mode. Do not turn
+  on Auto Mode for such a repository.
+* An MR whose changes trigger no workspace is not judged, so it gets no
+  fallback either.
+* A merge without changes is not counted in the auto-merge metrics as an
+  auto-merge.
+* Auto Mode does not run on Terraform Cloud: nothing passes the class there.

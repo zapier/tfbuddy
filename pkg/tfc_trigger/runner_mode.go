@@ -191,6 +191,13 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 		return &runnerDispatchError{err: err}
 	}
 
+	// Before the lock, so a pipeline TFBuddy refuses never holds the
+	// workspace. StartPipeline refuses it again.
+	class, err := t.runnerClass(cfgWS)
+	if err != nil {
+		return fail(err)
+	}
+
 	if t.GetAction() == ApplyAction {
 		// Never fall back to TFBuddy's own token for an apply.
 		if err := b.CanApply(); err != nil {
@@ -232,6 +239,8 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 		MergeRequestIID:  t.GetMergeRequestIID(),
 		SHA:              t.GetCommitSHA(),
 		TerraformVersion: root.TerraformVersion,
+		AutoMode:         t.cfg.AutoMode,
+		Class:            class,
 	})
 	if err != nil {
 		if errors.Is(err, runner.ErrRefused) {
@@ -252,6 +261,21 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 		return fail(err)
 	}
 	return nil
+}
+
+// runnerClass returns the change class a runner pipeline of this trigger
+// gets as TFR_CLASS: the MR's class in Auto Mode, and none in Manual Mode. It
+// refuses an Auto Mode pipeline without a valid class: the job would run
+// only the policies every job enforces, not the class policy.
+func (t *TFCTrigger) runnerClass(ws *TFCWorkspace) (string, error) {
+	if !t.cfg.AutoMode {
+		return "", nil
+	}
+	if !runner.ClassPattern.MatchString(t.cfg.ChangeClass) {
+		return "", fmt.Errorf("refusing to start an Auto Mode runner %v for workspace %s without a valid change class (got %q). %w",
+			t.GetAction(), ws.Name, t.cfg.ChangeClass, utils.ErrPermanent)
+	}
+	return t.cfg.ChangeClass, nil
 }
 
 func (t *TFCTrigger) postRunnerWorkspaceStatus(ctx context.Context, ws *TFCWorkspace, state vcs.CommitState, description string) {

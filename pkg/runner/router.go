@@ -20,6 +20,16 @@ type Backend interface {
 	// CheckRunnerFiles refuses (ErrRefused) a merge request whose changed
 	// runner files lack code owner approval at sha.
 	CheckRunnerFiles(ctx context.Context, project string, iid int, sha string) error
+	// CheckApprovedHead refuses (ErrRefused) unless the merge request is
+	// open, comes from a branch of its own project, targets the default
+	// branch, is approved by GitLab's verdict on all of its approval rules,
+	// and its head is sha: what an apply checks before it creates its
+	// pipeline.
+	CheckApprovedHead(ctx context.Context, project string, iid int, sha string) error
+	// GuardedFiles returns the files that match the guarded paths
+	// (TFBUDDY_RUNNER_GUARDED_PATHS): the ones that decide what a runner
+	// pipeline runs.
+	GuardedFiles(files []string) []string
 	Locks() LockStore
 }
 
@@ -100,6 +110,19 @@ func (r *Router) StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.R
 
 func (r *Router) CheckRunnerFiles(ctx context.Context, project string, iid int, sha string) error {
 	return r.runner.CheckRunnerFiles(ctx, project, iid, sha)
+}
+
+// CheckApprovedHead refuses everything while runner mode is off, like
+// StartPipeline.
+func (r *Router) CheckApprovedHead(ctx context.Context, project string, iid int, sha string) error {
+	if !r.settings.Enabled {
+		return ErrRunnerOff
+	}
+	return r.runner.CheckApprovedHead(ctx, project, iid, sha)
+}
+
+func (r *Router) GuardedFiles(files []string) []string {
+	return r.settings.Guarded(files)
 }
 
 func (r *Router) ReleaseRef(ctx context.Context, runID string) error {

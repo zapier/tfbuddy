@@ -38,11 +38,11 @@ type StreamClient interface {
 	SetAutoModeSummaryNote(ref AutoModeMRRef, noteID int64) error
 	// BeginClassPlans, RegisterClassPlanRun, RecordClassPlanResult and
 	// MarkClassPlansReported keep the outcome of each class plan of an Auto
-	// Mode commit, and whether TFC/class reports it yet; GetClassPlans reads
+	// Mode commit, and whether TFR/class reports it yet; GetClassPlans reads
 	// them.
 	BeginClassPlans(ref ClassPlanRef, class string, workspaces []string, trigger string) (bool, error)
 	RegisterClassPlanRun(ref ClassPlanRef, workspace, runID, trigger string) error
-	RecordClassPlanResult(ref ClassPlanRef, workspace, runID, trigger string, passed bool, detail string) (*ClassPlanState, bool, error)
+	RecordClassPlanResult(ref ClassPlanRef, workspace, runID, trigger string, passed, hasChanges bool, detail string) (*ClassPlanState, bool, error)
 	MarkClassPlansReported(ref ClassPlanRef, trigger string) error
 	GetClassPlans(ref ClassPlanRef) (*ClassPlanState, error)
 	NewTFRunPollingTask(meta RunMetadata, delay time.Duration) RunPollingTask

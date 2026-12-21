@@ -321,28 +321,26 @@ func TestParseAutoModeConfig(t *testing.T) {
 	}
 }
 
-func TestRunMessage(t *testing.T) {
-	mode1 := &TFCTrigger{cfg: &TFCTriggerOptions{MergeRequestIID: 7}}
-	got, err := mode1.runMessage("Add bucket [tfbuddy-class=tags]")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "MR [!7]: Add bucket [tfbuddy-class=tags]" {
-		t.Errorf("Mode 1 message = %q, want the title unchanged", got)
-	}
-
-	autoMode := &TFCTrigger{cfg: &TFCTriggerOptions{MergeRequestIID: 7, CommitSHA: "1a2b3c4", AutoMode: true, AutoModeAuthor: "tags-bot", ChangeClass: "tags"}}
-	got, err = autoMode.runMessage("Sync tags [tfbuddy-class=renovate-safe-plan]")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "MR [!7] [tfbuddy-class=tags] sha=1a2b3c4 author=tags-bot" {
-		t.Errorf("Auto Mode message = %q, want fixed fields only and no title", got)
+// A runner pipeline of an Auto Mode MR carries its class as TFR_CLASS, one of
+// a Manual Mode MR carries none, and TFBuddy refuses an Auto Mode pipeline
+// without a valid class.
+func TestRunnerClass(t *testing.T) {
+	ws := &TFCWorkspace{Name: "services-api"}
+	manual := &TFCTrigger{cfg: &TFCTriggerOptions{MergeRequestIID: 7, ChangeClass: "tags"}}
+	if got, err := manual.runnerClass(ws); err != nil || got != "" {
+		t.Errorf("a Manual Mode pipeline gets no class, got %q, %v", got, err)
 	}
 
-	noClass := &TFCTrigger{cfg: &TFCTriggerOptions{MergeRequestIID: 7, AutoMode: true}}
-	if _, err := noClass.runMessage("Sync tags"); !errors.Is(err, utils.ErrPermanent) {
-		t.Errorf("an Auto Mode run without a class must be refused, got %v", err)
+	autoMode := &TFCTrigger{cfg: &TFCTriggerOptions{MergeRequestIID: 7, AutoMode: true, ChangeClass: "tags"}}
+	if got, err := autoMode.runnerClass(ws); err != nil || got != "tags" {
+		t.Errorf("an Auto Mode pipeline gets its class, got %q, %v", got, err)
+	}
+
+	for _, class := range []string{"", "Tags", "tags\nTFR_ACTION=apply"} {
+		noClass := &TFCTrigger{cfg: &TFCTriggerOptions{MergeRequestIID: 7, AutoMode: true, ChangeClass: class}}
+		if _, err := noClass.runnerClass(ws); !errors.Is(err, utils.ErrPermanent) {
+			t.Errorf("an Auto Mode pipeline with class %q must be refused, got %v", class, err)
+		}
 	}
 }
 

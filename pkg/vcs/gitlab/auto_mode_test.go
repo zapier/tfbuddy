@@ -19,7 +19,7 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
-func TestSetClassStatusPostsTFCClass(t *testing.T) {
+func TestSetClassStatusPostsTFRClass(t *testing.T) {
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.RawPath
@@ -34,7 +34,7 @@ func TestSetClassStatusPostsTFCClass(t *testing.T) {
 			})
 		case strings.Contains(path, "/statuses/"):
 			json.NewDecoder(r.Body).Decode(&got)
-			json.NewEncoder(w).Encode(map[string]any{"id": 1, "name": "TFC/class", "sha": "abc123", "author": map[string]any{"username": "tfbuddy"}})
+			json.NewEncoder(w).Encode(map[string]any{"id": 1, "name": "TFR/class", "sha": "abc123", "author": map[string]any{"username": "tfbuddy"}})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -48,7 +48,7 @@ func TestSetClassStatusPostsTFCClass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got["name"] != "TFC/class" || got["state"] != "success" || got["pipeline_id"] != float64(900) {
+	if got["name"] != "TFR/class" || got["state"] != "success" || got["pipeline_id"] != float64(900) {
 		t.Errorf("unexpected status posted: %v", got)
 	}
 }
@@ -70,7 +70,7 @@ func classPlanRun(ws, runID string) *runstream.TFRunMetadata {
 	}
 }
 
-// The plan that finishes the class reports it: TFC/class and one summary
+// The plan that finishes the class reports it: TFR/class and one summary
 // comment with the class, the commit and each workspace's run and result.
 func TestUpdateClassStatusAfterLastPlan(t *testing.T) {
 	ctrl := gomock.NewController(t)
@@ -85,17 +85,17 @@ func TestUpdateClassStatusAfterLastPlan(t *testing.T) {
 	r.updateClassStatus(context.Background(), &tfe.Run{Status: tfe.RunPlannedAndFinished}, &runstream.TFRunMetadata{Action: runstream.ApplyAction, ChangeClass: "tags"})
 
 	// The first plan to pass does not finish the class.
-	rs.EXPECT().RecordClassPlanResult(classPlanRef, "a", "run-a", "", true, "planned_and_finished").Return(nil, false, nil)
-	r.updateClassStatus(context.Background(), &tfe.Run{Status: tfe.RunPlannedAndFinished}, classPlanRun("a", "run-a"))
+	rs.EXPECT().RecordClassPlanResult(classPlanRef, "a", "run-a", "", true, true, "planned_and_finished").Return(nil, false, nil)
+	r.updateClassStatus(context.Background(), &tfe.Run{Status: tfe.RunPlannedAndFinished, HasChanges: true}, classPlanRun("a", "run-a"))
 
 	finished := &runstream.ClassPlanState{
 		VcsProvider: "gitlab", Project: testProject, MergeRequest: 101, CommitSHA: "abc123", Class: "tags", Finished: true,
 		Workspaces: map[string]*runstream.ClassPlanWorkspace{
-			"a": {RunID: "run-a", Outcome: runstream.ClassPlanPassed, Detail: "planned_and_finished"},
+			"a": {RunID: "run-a", Outcome: runstream.ClassPlanPassed, HasChanges: true, Detail: "planned_and_finished"},
 			"b": {RunID: "run-b", Outcome: runstream.ClassPlanPassed, Detail: "planned_and_finished"},
 		},
 	}
-	rs.EXPECT().RecordClassPlanResult(classPlanRef, "b", "run-b", "", true, "planned_and_finished").Return(finished, true, nil)
+	rs.EXPECT().RecordClassPlanResult(classPlanRef, "b", "run-b", "", true, false, "planned_and_finished").Return(finished, true, nil)
 	mrRef := runstream.AutoModeMRRef{VcsProvider: "gitlab", Project: testProject, MergeRequest: 101}
 	rs.EXPECT().IsAutoModeManual(mrRef).Return(false, "", nil)
 	client.EXPECT().SetClassStatus(gomock.Any(), vcs.ClassStatus{
@@ -106,7 +106,7 @@ func TestUpdateClassStatusAfterLastPlan(t *testing.T) {
 	rs.EXPECT().GetAutoModeSummaryNote(mrRef).Return(int64(55), nil)
 	client.EXPECT().UpdateMergeRequestComment(gomock.Any(), 101, int64(55), testProject, gomock.Any()).
 		DoAndReturn(func(_ context.Context, _ int, _ int64, _, body string) error {
-			for _, want := range []string{"class `tags`", "head commit `abc123`", "TFC/class` **passed**", "| `a` | `run-a` | passed |", "| `b` | `run-b` | passed |"} {
+			for _, want := range []string{"class `tags`", "head commit `abc123`", "TFR/class` **passed**", "| `a` | `run-a` | passed, with changes |", "| `b` | `run-b` | passed, no changes |"} {
 				if !strings.Contains(body, want) {
 					t.Errorf("summary %q does not contain %q", body, want)
 				}
@@ -119,30 +119,7 @@ func TestUpdateClassStatusAfterLastPlan(t *testing.T) {
 	}
 }
 
-// An Auto Mode plan that soft-fails a policy fails, whatever
-// fail-ci-on-sentinel-soft-fail says, so that its class fails too.
-func TestAutoModeSoftFailFailsThePlan(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	client := mocks.NewMockGitClient(ctrl)
-	r := &RunStatusUpdater{cfg: config.C, client: client}
-	var got vcs.WorkspaceStatus
-	client.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.WorkspaceStatus) error {
-		got = s
-		return nil
-	})
-
-	err := r.updateCommitStatusForRun(context.Background(), &tfe.Run{Status: tfe.RunPolicySoftFailed}, &runstream.TFRunMetadata{
-		Action: runstream.PlanAction, Workspace: "a", ChangeClass: "tags",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Action != "plan" || got.State != vcs.CommitStateFailed {
-		t.Errorf("status = %+v, want a failed plan", got)
-	}
-}
-
-// A failed class check puts the MR in Manual Mode for good: TFC/class fails
+// A failed class check puts the MR in Manual Mode for good: TFR/class fails
 // with that message, the MR is told once, and only its head commit is planned
 // again.
 func TestUpdateClassStatusFailureFallsBackToManualMode(t *testing.T) {
@@ -154,7 +131,7 @@ func TestUpdateClassStatusFailureFallsBackToManualMode(t *testing.T) {
 	mrRef := runstream.AutoModeMRRef{VcsProvider: "gitlab", Project: testProject, MergeRequest: 101}
 
 	// a failed; b has not finished, so the class is not reported yet.
-	rs.EXPECT().RecordClassPlanResult(classPlanRef, "a", "run-a", "", false, "errored").Return(nil, false, nil)
+	rs.EXPECT().RecordClassPlanResult(classPlanRef, "a", "run-a", "", false, false, "errored").Return(nil, false, nil)
 	rs.EXPECT().MarkAutoModeManual(mrRef, "the plan for a did not pass (errored)").Return(true, nil)
 	client.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.ClassStatus) error {
 		if s.State != vcs.CommitStateSkipped || s.Description != "Manual Mode: the plan for a did not pass (errored)" {
@@ -199,11 +176,11 @@ func TestUpdateClassStatusReportsAFailedClass(t *testing.T) {
 	finished := &runstream.ClassPlanState{
 		VcsProvider: "gitlab", Project: testProject, MergeRequest: 101, CommitSHA: "abc123", Class: "tags", Finished: true,
 		Workspaces: map[string]*runstream.ClassPlanWorkspace{
-			"a": {Outcome: runstream.ClassPlanFailed, Detail: "did not plan: TFC is down"},
+			"a": {Outcome: runstream.ClassPlanFailed, Detail: "did not plan: GitLab is down"},
 			"b": {RunID: "run-b", Outcome: runstream.ClassPlanPassed, Detail: "planned_and_finished"},
 		},
 	}
-	rs.EXPECT().RecordClassPlanResult(classPlanRef, "b", "run-b", "", true, "planned_and_finished").Return(finished, true, nil)
+	rs.EXPECT().RecordClassPlanResult(classPlanRef, "b", "run-b", "", true, false, "planned_and_finished").Return(finished, true, nil)
 	rs.EXPECT().IsAutoModeManual(mrRef).Return(true, "a plan failed", nil)
 	client.EXPECT().SetClassStatus(gomock.Any(), vcs.ClassStatus{
 		Project: testProject, CommitSHA: "abc123", MergeRequestIID: 101,
@@ -212,7 +189,7 @@ func TestUpdateClassStatusReportsAFailedClass(t *testing.T) {
 	rs.EXPECT().GetAutoModeSummaryNote(mrRef).Return(int64(0), nil)
 	client.EXPECT().CreateMergeRequestCommentWithID(gomock.Any(), 101, testProject, gomock.Any()).
 		DoAndReturn(func(_ context.Context, _ int, _, body string) (int64, error) {
-			for _, want := range []string{"TFC/class` **skipped**", "in Manual Mode because a plan failed", "| `a` | none | failed: did not plan: TFC is down |", "| `b` | `run-b` | passed |"} {
+			for _, want := range []string{"TFR/class` **skipped**", "in Manual Mode because a plan failed", "| `a` | none | failed: did not plan: GitLab is down |", "| `b` | `run-b` | passed, no changes |"} {
 				if !strings.Contains(body, want) {
 					t.Errorf("summary %q does not contain %q", body, want)
 				}
@@ -228,7 +205,7 @@ func TestUpdateClassStatusReportsAFailedClass(t *testing.T) {
 }
 
 // Every plan passed, but the MR fell back to Manual Mode meanwhile (here a
-// `tfc plan -w` run with the class failed): TFC/class does not pass.
+// `tfc plan -w` run with the class failed): TFR/class does not pass.
 func TestReportClassPlansFailsAManualModeMR(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	client := mocks.NewMockGitClient(ctrl)
@@ -256,7 +233,7 @@ func TestReportClassPlansFailsAManualModeMR(t *testing.T) {
 	}
 }
 
-// A TFC/class write that fails leaves the finished class unreported, and the
+// A TFR/class write that fails leaves the finished class unreported, and the
 // event is handled again; its redelivery reports the class, once.
 func TestUpdateClassStatusReportsAgainAfterAFailedReport(t *testing.T) {
 	ctrl := gomock.NewController(t)
@@ -274,27 +251,27 @@ func TestUpdateClassStatusReportsAgainAfterAFailedReport(t *testing.T) {
 	}
 	success := vcs.ClassStatus{
 		Project: testProject, CommitSHA: "abc123", MergeRequestIID: 101,
-		State: vcs.CommitStateSuccess, Description: "class tags: every plan passed",
+		State: vcs.CommitStateSuccess, Description: "class tags: every plan passed without changes",
 	}
 	rs.EXPECT().IsAutoModeManual(mrRef).Return(false, "", nil).Times(2)
 	gomock.InOrder(
 		// The plan finishes the class, but GitLab refuses the status.
-		rs.EXPECT().RecordClassPlanResult(classPlanRef, "a", "run-a", "", true, "planned_and_finished").Return(state(false), true, nil),
+		rs.EXPECT().RecordClassPlanResult(classPlanRef, "a", "run-a", "", true, false, "planned_and_finished").Return(state(false), true, nil),
 		client.EXPECT().SetClassStatus(gomock.Any(), success).Return(errors.New("502 Bad Gateway")),
 		// The redelivery changes no outcome, and finds the class unreported.
-		rs.EXPECT().RecordClassPlanResult(classPlanRef, "a", "run-a", "", true, "planned_and_finished").Return(state(false), false, nil),
+		rs.EXPECT().RecordClassPlanResult(classPlanRef, "a", "run-a", "", true, false, "planned_and_finished").Return(state(false), false, nil),
 		client.EXPECT().SetClassStatus(gomock.Any(), success).Return(nil),
 		rs.EXPECT().GetAutoModeSummaryNote(mrRef).Return(int64(0), nil),
 		client.EXPECT().CreateMergeRequestCommentWithID(gomock.Any(), 101, testProject, gomock.Any()).Return(int64(3), nil),
 		rs.EXPECT().SetAutoModeSummaryNote(mrRef, int64(3)).Return(nil),
 		rs.EXPECT().MarkClassPlansReported(classPlanRef, "").Return(nil),
 		// Once reported, a later event reports nothing.
-		rs.EXPECT().RecordClassPlanResult(classPlanRef, "a", "run-a", "", true, "planned_and_finished").Return(state(true), false, nil),
+		rs.EXPECT().RecordClassPlanResult(classPlanRef, "a", "run-a", "", true, false, "planned_and_finished").Return(state(true), false, nil),
 	)
 
 	run := &tfe.Run{Status: tfe.RunPlannedAndFinished}
 	if err := r.updateClassStatus(context.Background(), run, classPlanRun("a", "run-a")); err == nil {
-		t.Fatal("a TFC/class write that failed must be retried")
+		t.Fatal("a TFR/class write that failed must be retried")
 	}
 	for i := range 2 {
 		if err := r.updateClassStatus(context.Background(), run, classPlanRun("a", "run-a")); err != nil {
@@ -314,11 +291,11 @@ func TestEventStreamCallbackRetriesAnUnrecordedClassPlan(t *testing.T) {
 	client.EXPECT().UpdateMergeRequestDiscussionNote(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 	client.EXPECT().AddMergeRequestDiscussionReply(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 	client.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).Return(nil)
-	// The MR was already marked, so the fallback only sets TFC/class.
+	// The MR was already marked, so the fallback only sets TFR/class.
 	client.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).Return(nil)
 	rs := mocks.NewMockStreamClient(ctrl)
 	ref := runstream.ClassPlanRef{VcsProvider: "gitlab", Project: "zapier/tfbuddy", MergeRequest: 101, CommitSHA: "commit-123"}
-	rs.EXPECT().RecordClassPlanResult(ref, "service-tfbuddy", "run-123", "", false, "errored").Return(nil, false, errors.New("nats: timeout"))
+	rs.EXPECT().RecordClassPlanResult(ref, "service-tfbuddy", "run-123", "", false, false, "errored").Return(nil, false, errors.New("nats: timeout"))
 	rs.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).Return(false, nil)
 	// No RecordRunFinished: the event is not done.
 	r := &RunStatusUpdater{cfg: config.C, tfc: tfc, client: client, rs: rs}
@@ -330,101 +307,9 @@ func TestEventStreamCallbackRetriesAnUnrecordedClassPlan(t *testing.T) {
 	}
 }
 
-// TFBuddy never overrides a policy for Auto Mode: a soft-failed Auto Mode
-// apply is discarded at once, its apply status fails, the MR falls back to
-// Manual Mode, and the MR says why. TFC reports the soft failure of a run that
-// would apply as policy_override; both statuses are handled.
-func TestAutoModeSoftFailedApplyIsDiscarded(t *testing.T) {
-	for _, status := range []tfe.RunStatus{tfe.RunPolicyOverride, tfe.RunPolicySoftFailed} {
-		for _, discardFails := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/discard fails %v", status, discardFails), func(t *testing.T) {
-				ctrl := gomock.NewController(t)
-				client := mocks.NewMockGitClient(ctrl)
-				rs := mocks.NewMockStreamClient(ctrl)
-				tfc := mocks.NewMockApiClient(ctrl)
-				replanner := &fakeReplanner{}
-				r := &RunStatusUpdater{cfg: config.C, client: client, rs: rs, tfc: tfc, replanner: replanner}
-				rmd := &runstream.TFRunMetadata{
-					Action: runstream.ApplyAction, Workspace: "a", RunID: "run-a", CommitSHA: "abc123", Organization: "zapier",
-					MergeRequestProjectNameWithNamespace: testProject, MergeRequestIID: 101, ChangeClass: "tags",
-				}
-				var discardErr error
-				if discardFails {
-					discardErr = errors.New("409 transition not allowed")
-				}
-				tfc.EXPECT().DiscardRun(gomock.Any(), "run-a", gomock.Any()).Return(discardErr)
-				client.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.WorkspaceStatus) error {
-					if s.Action != "apply" || s.State != vcs.CommitStateFailed || s.Workspace != "a" {
-						t.Errorf("status = %+v, want a failed apply", s)
-					}
-					return nil
-				})
-				rs.EXPECT().MarkAutoModeManual(runstream.AutoModeMRRef{VcsProvider: "gitlab", Project: testProject, MergeRequest: 101}, gomock.Any()).
-					Return(true, nil)
-				var comments []string
-				client.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, testProject, gomock.Any()).
-					DoAndReturn(func(_ context.Context, _ int, _, msg string) error {
-						comments = append(comments, msg)
-						return nil
-					}).Times(2)
-				// TFC/class says why there is no class, without blocking the merge.
-				client.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.ClassStatus) error {
-					if s.State != vcs.CommitStateSkipped || !strings.HasPrefix(s.Description, "Manual Mode: its apply of `a` soft-failed") {
-						t.Errorf("unexpected class status %+v", s)
-					}
-					return nil
-				})
-
-				if err := r.updateCommitStatusForRun(context.Background(), &tfe.Run{ID: "run-a", Status: status}, rmd); err != nil {
-					t.Fatal(err)
-				}
-				if !strings.Contains(comments[0], "now runs in Manual Mode because its apply of `a` soft-failed a Sentinel policy") ||
-					!strings.Contains(comments[0], "planning it again without a change class") {
-					t.Errorf("unexpected fallback comment %q", comments[0])
-				}
-				// The same fallback as a failed class check: plan the head again.
-				if len(replanner.requests) != 1 || replanner.requests[0] != testProject+"!101@abc123" {
-					t.Errorf("re-plan requests = %q, want one for the commit", replanner.requests)
-				}
-				want := "discarded the apply of `a` (run `run-a`)"
-				if discardFails {
-					want = "could not discard the run (409 transition not allowed)"
-				}
-				if !strings.Contains(comments[1], want) || !strings.Contains(comments[1], "never overrides a policy") {
-					t.Errorf("comment = %q, want it to contain %q", comments[1], want)
-				}
-			})
-		}
-	}
-}
-
-// A Manual Mode apply that soft-fails keeps today's behavior: a person
-// decides in TFC.
-func TestManualModeSoftFailedApplyIsUnchanged(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	client := mocks.NewMockGitClient(ctrl)
-	r := &RunStatusUpdater{cfg: config.C, client: client}
-	rmd := &runstream.TFRunMetadata{Action: runstream.ApplyAction, Workspace: "a", RunID: "run-a"}
-
-	// policy_override was, and is, ignored.
-	if err := r.updateCommitStatusForRun(context.Background(), &tfe.Run{Status: tfe.RunPolicyOverride}, rmd); err != nil {
-		t.Fatal(err)
-	}
-	var got vcs.WorkspaceStatus
-	client.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.WorkspaceStatus) error {
-		got = s
-		return nil
-	})
-	if err := r.updateCommitStatusForRun(context.Background(), &tfe.Run{Status: tfe.RunPolicySoftFailed}, rmd); err != nil {
-		t.Fatal(err)
-	}
-	if got.Action != "apply" || got.State != vcs.CommitStateSuccess {
-		t.Errorf("status = %+v, want today's successful apply status", got)
-	}
-}
-
-// An Auto Mode apply that errors, for whatever reason, takes the same fallback
-// as a failed class check; a Manual Mode apply that errors does not.
+// An Auto Mode apply pipeline that fails, for whatever reason, such as the
+// class policy denying the apply, takes the same fallback as a failed class
+// check; a Manual Mode apply that fails does not.
 func TestErroredAutoModeApplyFallsBackToManualMode(t *testing.T) {
 	for _, class := range []string{"tags", ""} {
 		t.Run("class "+class, func(t *testing.T) {
@@ -445,10 +330,10 @@ func TestErroredAutoModeApplyFallsBackToManualMode(t *testing.T) {
 			})
 			if class != "" {
 				rs.EXPECT().MarkAutoModeManual(runstream.AutoModeMRRef{VcsProvider: "gitlab", Project: testProject, MergeRequest: 101},
-					"its apply of `a` errored (run `run-a`)").Return(true, nil)
+					"its apply of `a` failed (pipeline run `run-a`)").Return(true, nil)
 				client.EXPECT().SetClassStatus(gomock.Any(), vcs.ClassStatus{
 					Project: testProject, CommitSHA: "abc123", MergeRequestIID: 101,
-					State: vcs.CommitStateSkipped, Description: "Manual Mode: its apply of `a` errored (run `run-a`)",
+					State: vcs.CommitStateSkipped, Description: "Manual Mode: its apply of `a` failed (pipeline run `run-a`)",
 				}).Return(nil)
 				client.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, testProject, gomock.Any()).Return(nil)
 			}
@@ -463,7 +348,7 @@ func TestErroredAutoModeApplyFallsBackToManualMode(t *testing.T) {
 	}
 }
 
-// When the MR's mode cannot be read, TFC/class fails closed, and the report is
+// When the MR's mode cannot be read, TFR/class fails closed, and the report is
 // not recorded, so that a retry can report the real result.
 func TestReportClassPlansRetriesAnUnreadableMode(t *testing.T) {
 	ctrl := gomock.NewController(t)
@@ -477,7 +362,7 @@ func TestReportClassPlansRetriesAnUnreadableMode(t *testing.T) {
 	rs.EXPECT().IsAutoModeManual(gomock.Any()).Return(false, "", errors.New("nats: timeout"))
 	client.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.ClassStatus) error {
 		if s.State != vcs.CommitStateFailed {
-			t.Errorf("TFC/class = %+v, want failed until the mode can be read", s)
+			t.Errorf("TFR/class = %+v, want failed until the mode can be read", s)
 		}
 		return nil
 	})
@@ -507,33 +392,6 @@ func TestReportClassPlansSkipsSupersededPlans(t *testing.T) {
 	}
 }
 
-// A soft-failed Auto Mode apply whose fallback NATS cannot record is not
-// discarded yet: once discarded, its events are stale and no retry could
-// record the fallback. The error makes the event retry.
-func TestAutoModeSoftFailedApplyRecordsTheFallbackFirst(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	client := mocks.NewMockGitClient(ctrl)
-	rs := mocks.NewMockStreamClient(ctrl)
-	tfc := mocks.NewMockApiClient(ctrl)
-	r := &RunStatusUpdater{cfg: config.C, client: client, rs: rs, tfc: tfc, replanner: &fakeReplanner{}}
-	rmd := &runstream.TFRunMetadata{
-		Action: runstream.ApplyAction, Workspace: "a", RunID: "run-a", CommitSHA: "abc123", Organization: "zapier",
-		MergeRequestProjectNameWithNamespace: testProject, MergeRequestIID: 101, ChangeClass: "tags",
-	}
-	rs.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).Return(false, errors.New("nats: timeout")).MinTimes(1)
-	client.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.ClassStatus) error {
-		if s.State != vcs.CommitStateFailed {
-			t.Errorf("TFC/class = %+v, want failed while the fallback is not recorded", s)
-		}
-		return nil
-	})
-	// No DiscardRun, apply status or comment.
-
-	if err := r.updateCommitStatusForRun(context.Background(), &tfe.Run{ID: "run-a", Status: tfe.RunPolicyOverride}, rmd); err == nil {
-		t.Fatal("a soft-failed apply whose fallback was not recorded must be retried")
-	}
-}
-
 // An errored Auto Mode apply whose fallback NATS cannot record is retried, so
 // that the MR does not stay in Auto Mode.
 func TestErroredAutoModeApplyRetriesAnUnrecordedFallback(t *testing.T) {
@@ -551,5 +409,65 @@ func TestErroredAutoModeApplyRetriesAnUnrecordedFallback(t *testing.T) {
 
 	if err := r.updateCommitStatusForRun(context.Background(), &tfe.Run{ID: "run-a", Status: tfe.RunErrored}, rmd); err == nil {
 		t.Fatal("an errored apply whose fallback was not recorded must be retried")
+	}
+}
+
+// A runner plan pipeline with TFR_CLASS that is canceled, like one whose job
+// fails because the class policy denies the plan, fails the class and puts
+// the MR in Manual Mode.
+func TestUpdateClassStatusCanceledPlanFallsBack(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	client := mocks.NewMockGitClient(ctrl)
+	rs := mocks.NewMockStreamClient(ctrl)
+	replanner := &fakeReplanner{}
+	r := &RunStatusUpdater{cfg: config.C, client: client, rs: rs, replanner: replanner}
+	rs.EXPECT().RecordClassPlanResult(classPlanRef, "a", "tfr-1-2", "", false, false, "canceled").Return(nil, false, nil)
+	rs.EXPECT().MarkAutoModeManual(gomock.Any(), "the plan for a did not pass (canceled)").Return(true, nil)
+	client.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).Return(nil)
+	client.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, testProject, gomock.Any()).Return(nil)
+
+	if err := r.updateClassStatus(context.Background(), &tfe.Run{Status: tfe.RunCanceled}, classPlanRun("a", "tfr-1-2")); err != nil {
+		t.Fatal(err)
+	}
+	if len(replanner.requests) != 1 {
+		t.Errorf("re-plan requests = %q, want one", replanner.requests)
+	}
+}
+
+// A class whose plans all passed without changes says so in TFR/class and
+// in the summary: its approval merges the MR without an apply.
+func TestReportClassPlansWithoutChanges(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	client := mocks.NewMockGitClient(ctrl)
+	rs := mocks.NewMockStreamClient(ctrl)
+	mrRef := runstream.AutoModeMRRef{VcsProvider: "gitlab", Project: testProject, MergeRequest: 101}
+	currentClassPlans(rs)
+	state := &runstream.ClassPlanState{
+		VcsProvider: "gitlab", Project: testProject, MergeRequest: 101, CommitSHA: "abc123", Class: "renovate-safe-plan", Finished: true,
+		Workspaces: map[string]*runstream.ClassPlanWorkspace{
+			"a": {RunID: "tfr-1-2", Outcome: runstream.ClassPlanPassed},
+			"b": {RunID: "tfr-1-3", Outcome: runstream.ClassPlanPassed},
+		},
+	}
+	rs.EXPECT().IsAutoModeManual(mrRef).Return(false, "", nil)
+	client.EXPECT().SetClassStatus(gomock.Any(), vcs.ClassStatus{
+		Project: testProject, CommitSHA: "abc123", MergeRequestIID: 101,
+		State: vcs.CommitStateSuccess, Description: "class renovate-safe-plan: every plan passed without changes",
+	}).Return(nil)
+	rs.EXPECT().GetAutoModeSummaryNote(mrRef).Return(int64(0), nil)
+	client.EXPECT().CreateMergeRequestCommentWithID(gomock.Any(), 101, testProject, gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ int, _, body string) (int64, error) {
+			for _, want := range []string{"TFR/class` **passed**", "an approval merges the MR without an apply", "| `a` | `tfr-1-2` | passed, no changes |"} {
+				if !strings.Contains(body, want) {
+					t.Errorf("summary %q does not contain %q", body, want)
+				}
+			}
+			return 4, nil
+		})
+	rs.EXPECT().SetAutoModeSummaryNote(mrRef, int64(4)).Return(nil)
+	rs.EXPECT().MarkClassPlansReported(classPlanRef, "").Return(nil)
+
+	if err := tfc_trigger.ReportClassPlans(context.Background(), client, rs, state); err != nil {
+		t.Fatal(err)
 	}
 }

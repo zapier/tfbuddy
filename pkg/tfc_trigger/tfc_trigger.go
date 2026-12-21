@@ -149,17 +149,18 @@ type TFCTriggerOptions struct {
 	Target            string `short:"t" long:"target" description:"A specific terraform target to use" required:"false"`
 	AllowEmptyRun     bool   `short:"e" long:"allow_empty_run" description:"A specific terraform AllowEmptyRun" required:"false"`
 
-	// Auto Mode marks a merge request whose author runs in Auto Mode, AutoModeAuthor is
-	// that author, ChangeClass is its change class and ClassWorkspaces the
-	// workspaces whose plans decide TFC/class. TFBuddy sets all four from the
-	// target branch's .tfbuddy.yaml; they have no flags, so no comment can set
-	// them.
+	// AutoMode marks a merge request whose author runs in Auto Mode,
+	// AutoModeAuthor is that author, ChangeClass is its change class, which
+	// every runner pipeline of the MR gets as TFR_CLASS, and ClassWorkspaces
+	// the workspaces whose plans decide TFR/class. TFBuddy sets all four from
+	// the default branch's .tfbuddy.yaml; they have no flags, so no comment
+	// can set them.
 	AutoMode        bool
 	AutoModeAuthor  string
 	ChangeClass     string
 	ClassWorkspaces []string
 	// ClassPlan marks an Auto Mode plan of every affected workspace: its runs
-	// decide TFC/class.
+	// decide TFR/class.
 	ClassPlan bool
 	// AutoModeApproval marks an apply that an Auto Mode approval started. It
 	// must run in Auto Mode or not at all: the trigger decides the mode again,
@@ -489,13 +490,7 @@ func (t *TFCTrigger) getModifiedWorkspacesOnTargetBranch(ctx context.Context, mr
 		return modifiedWSMap, fmt.Errorf("could not fetch target branch %s. %w", mr.GetTargetBranch(), err)
 	}
 	// find merge base. This is the common commit between the source branch and the target branch. This is usually the commit a branch was forked from.
-	// A run that runsExactCommit checks out its commit, which may be behind
-	// the source branch's tip, so it diverges from that commit.
-	source := mr.GetSourceBranch()
-	if t.runsExactCommit() {
-		source = t.GetCommitSHA()
-	}
-	commonSHA, err := repo.GetMergeBase(source, mr.GetTargetBranch())
+	commonSHA, err := repo.GetMergeBase(mr.GetSourceBranch(), mr.GetTargetBranch())
 	if err != nil {
 		return nil, fmt.Errorf("could not find merge base. %w", err)
 	}
@@ -588,35 +583,6 @@ func (t *TFCTrigger) getTriggeredWorkspacesForRequest(ctx context.Context, mr vc
 	}
 	return t.getTriggeredWorkspaces(ctx, mrModifiedFiles, discoverRefs)
 
-}
-
-// errAutoModeCommitUnavailable marks an Auto Mode run whose commit the clone
-// does not contain.
-var errAutoModeCommitUnavailable = errors.New("the clone does not contain the commit the run is for")
-
-// runsExactCommit reports whether this trigger's runs are made from exactly
-// its commit rather than the source branch's tip: every Auto Mode run, and
-// every run of an Auto Mode author's MR that fell back to Manual Mode. The
-// author is automation that may push again at any time, such as a rebase, so
-// the commit a person approved must be the one that runs.
-func (t *TFCTrigger) runsExactCommit() bool {
-	return t.cfg.AutoMode || t.fellBack
-}
-
-// checkoutAutoModeCommit checks out, for a run that runsExactCommit, the
-// commit it is for, rather than run whatever the source branch's tip is by
-// the time TFBuddy clones it. It fails closed: such a run is never created
-// from any other commit.
-func (t *TFCTrigger) checkoutAutoModeCommit(repo vcs.GitRepo) error {
-	if !t.runsExactCommit() {
-		return nil
-	}
-	if err := repo.CheckoutCommit(t.GetCommitSHA()); err != nil {
-		// utils.CreatePermanentError would drop the wrapped sentinel.
-		return fmt.Errorf("refusing a %s of an Auto Mode author's MR: could not check out commit %s, which the run is for (%v): %w. %w",
-			t.GetAction(), t.GetCommitSHA(), err, errAutoModeCommitUnavailable, utils.ErrPermanent)
-	}
-	return nil
 }
 
 // cloneGitRepo will clone the git repo for a specific MR and returns the temp path to be cleaned up later
@@ -792,10 +758,6 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 			log.Error().Err(err).Str("path", repo.GetLocalDirectory()).Msg("could not remove cloned repository directory")
 		}
 	}()
-	if err := t.checkoutAutoModeCommit(repo); err != nil {
-		t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed, err.Error())
-		return nil, err
-	}
 
 	blocked, err := t.getModifiedWorkspacesOnTargetBranch(ctx, mr, repo, triggeredWorkspaces)
 	if err != nil && t.cfg.AutoMode {
@@ -816,6 +778,14 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 		}
 	}
 
+	if t.cfg.AutoModeApproval {
+		// An approved MR whose class plans all passed without changes has
+		// nothing to apply: it is merged instead.
+		if merged, err := t.mergeUnchangedAutoModeMR(ctx, blocked); merged || err != nil {
+			return &TriggeredTFCWorkspaces{Errored: []*ErroredWorkspace{}, Executed: []string{}}, err
+		}
+	}
+
 	if err := t.ensureAutoMergeState(affectedWorkspaces); err != nil {
 		t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed,
 			fmt.Sprintf("could not initialize auto-merge state: %v", err))
@@ -831,7 +801,7 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 	classPlansStarted := false
 	if classPlan {
 		// Every class workspace is pending until its run reports, so a plan
-		// that is still running keeps TFC/class pending, and one that never
+		// that is still running keeps TFR/class pending, and one that never
 		// starts fails it below. A redelivery of this trigger keeps the
 		// plans it began: its dispatch claims start no new run, so the runs
 		// registered so far are the ones that count.
@@ -874,7 +844,7 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 			// A redelivery: its first delivery may have finished the class
 			// without reporting it, and no run event will come to report it.
 			// (A delivery that also recorded its fallback is planned in
-			// Manual Mode instead, which sets TFC/class to skipped.)
+			// Manual Mode instead, which sets TFR/class to skipped.)
 			state, err := t.runstream.GetClassPlans(t.classPlanRef())
 			switch {
 			case errors.Is(err, runstream.ErrClassPlansNotFound):
@@ -1374,6 +1344,13 @@ func (t *TFCTrigger) triggerRunForWorkspace(ctx context.Context, cfgWS *TFCWorks
 			}
 		}
 	}
+	if t.cfg.AutoMode {
+		// resolveAutoMode puts only runner workspaces in a class. Nothing
+		// passes the class to Terraform Cloud, so an Auto Mode run there
+		// would get only the global policies.
+		return fmt.Errorf("refusing an Auto Mode %v of workspace %s outside runner mode: Auto Mode runs only in runner mode. %w",
+			t.GetAction(), cfgWS.Name, utils.ErrPermanent)
+	}
 
 	// retrieve TFC workspace details, so we can sanity check this request.
 	ws, err := t.tfc.GetWorkspaceByName(ctx, org, wsName)
@@ -1424,12 +1401,6 @@ func (t *TFCTrigger) triggerRunForWorkspace(ctx context.Context, cfgWS *TFCWorks
 		// Unsupported action — retrying won't change it. Mark permanent so
 		// the worker ACKs and stops redelivering.
 		return fmt.Errorf("run action was not apply or plan. %w", utils.ErrPermanent)
-	}
-	// Build the message before taking the lock, so a run TFBuddy refuses to
-	// create never holds the workspace.
-	message, err := t.runMessage(mr.GetTitle())
-	if err != nil {
-		return err
 	}
 	// If the workspace is locked tell the user and don't queue a run
 	// Otherwise, TFC wil queue an apply, which might put them out of order
@@ -1525,7 +1496,7 @@ func (t *TFCTrigger) triggerRunForWorkspace(ctx context.Context, cfgWS *TFCWorks
 	run, err := t.tfc.CreateRunFromSource(ctx, &tfc_api.ApiRunOptions{
 		IsApply:       isApply,
 		Path:          pkgDir,
-		Message:       message,
+		Message:       fmt.Sprintf("MR [!%d]: %s", t.GetMergeRequestIID(), mr.GetTitle()),
 		Organization:  org,
 		Workspace:     wsName,
 		TFVersion:     t.cfg.TFVersion,
@@ -1593,7 +1564,7 @@ func (t *TFCTrigger) publishRunToStream(ctx context.Context, run *tfe.Run, cfgWS
 		switch {
 		case errors.Is(err, runstream.ErrClassPlansSuperseded):
 			// Another trigger planned the commit again meanwhile; its own
-			// runs decide TFC/class.
+			// runs decide TFR/class.
 			log.Info().Str("RunID", run.ID).Str("WS", run.Workspace.Name).
 				Msg("class plans were begun again by another trigger; this run does not count")
 		case err != nil:

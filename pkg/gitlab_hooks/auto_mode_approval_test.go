@@ -42,9 +42,9 @@ autoMode:
 
 func TestPlanStatusBlocker(t *testing.T) {
 	green := []vcs.CommitJobStatus{
-		fakeJobStatus{name: "TFC/plan/svc-a", status: "success"},
-		fakeJobStatus{name: "TFC/plan/svc-b", status: "success"},
-		fakeJobStatus{name: "TFC/apply/svc-a", status: "pending"},
+		fakeJobStatus{name: "TFR/plan/svc-a", status: "success"},
+		fakeJobStatus{name: "TFR/plan/svc-b", status: "success"},
+		fakeJobStatus{name: "TFR/apply/svc-a", status: "pending"},
 		fakeJobStatus{name: vcs.ClassStatusName, status: "success"},
 	}
 	if got := planStatusBlocker(green, tfbuddyUsername); got != "" {
@@ -65,43 +65,43 @@ func TestPlanStatusBlocker(t *testing.T) {
 		},
 		"a plan still running": {
 			statuses: []vcs.CommitJobStatus{
-				fakeJobStatus{name: "TFC/plan/svc-a", status: "running"},
+				fakeJobStatus{name: "TFR/plan/svc-a", status: "running"},
 				fakeJobStatus{name: vcs.ClassStatusName, status: "success"},
 			},
-			want: "TFC/plan/svc-a (running)",
+			want: "TFR/plan/svc-a (running)",
 		},
 		"class not set": {
-			statuses: []vcs.CommitJobStatus{fakeJobStatus{name: "TFC/plan/svc-a", status: "success"}},
-			want:     "TFC/class is not set",
+			statuses: []vcs.CommitJobStatus{fakeJobStatus{name: "TFR/plan/svc-a", status: "success"}},
+			want:     "TFR/class is not set",
 		},
 		"class failed": {
 			statuses: []vcs.CommitJobStatus{
-				fakeJobStatus{name: "TFC/plan/svc-a", status: "success"},
+				fakeJobStatus{name: "TFR/plan/svc-a", status: "success"},
 				fakeJobStatus{name: vcs.ClassStatusName, status: "failed"},
 			},
-			want: "TFC/class is failed",
+			want: "TFR/class is failed",
 		},
 		"green statuses from someone else are ignored": {
 			statuses: []vcs.CommitJobStatus{
-				fakeJobStatus{name: "TFC/plan/svc-a", status: "success", author: "mallory"},
+				fakeJobStatus{name: "TFR/plan/svc-a", status: "success", author: "mallory"},
 				fakeJobStatus{name: vcs.ClassStatusName, status: "success", author: "mallory"},
 			},
-			want: "TFC/class, TFC/plan/svc-a on the head commit was not posted by TFBuddy",
+			want: "TFR/class, TFR/plan/svc-a on the head commit was not posted by TFBuddy",
 		},
 		"a foreign green class does not replace a missing one": {
 			statuses: []vcs.CommitJobStatus{
-				fakeJobStatus{name: "TFC/plan/svc-a", status: "success"},
+				fakeJobStatus{name: "TFR/plan/svc-a", status: "success"},
 				fakeJobStatus{name: vcs.ClassStatusName, status: "success", author: "mallory"},
 			},
-			want: "TFC/class on the head commit was not posted by TFBuddy",
+			want: "TFR/class on the head commit was not posted by TFBuddy",
 		},
 		"a foreign plan for a workspace TFBuddy never planned": {
 			statuses: []vcs.CommitJobStatus{
-				fakeJobStatus{name: "TFC/plan/svc-a", status: "success"},
-				fakeJobStatus{name: "TFC/plan/svc-b", status: "success", author: "mallory"},
+				fakeJobStatus{name: "TFR/plan/svc-a", status: "success"},
+				fakeJobStatus{name: "TFR/plan/svc-b", status: "success", author: "mallory"},
 				fakeJobStatus{name: vcs.ClassStatusName, status: "success"},
 			},
-			want: "TFC/plan/svc-b on the head commit was not posted by TFBuddy",
+			want: "TFR/plan/svc-b on the head commit was not posted by TFBuddy",
 		},
 		"TFBuddy's account is unknown": {
 			statuses: green,
@@ -152,10 +152,12 @@ func newAutoModeFixture(t *testing.T, autoModeEnabled bool) *autoModeFixture {
 	}
 	cfg := config.C
 	cfg.AutoModeEnabled = autoModeEnabled
+	cfg.RunnerEnabled = true
 	cfg.GitlabProjectAllowList = []string{"zapier/"}
 	f.worker = &GitlabEventWorker{
 		cfg:       cfg,
 		gl:        f.client,
+		tfc:       &hookRunner{MockApiClient: mocks.NewMockApiClient(ctrl)},
 		runstream: f.stream,
 		triggerCreation: func(_ config.Config, _ vcs.GitClient, _ tfc_api.ApiClient, _ runstream.StreamClient, opts *tfc_trigger.TFCTriggerOptions) tfc_trigger.Trigger {
 			f.created = append(f.created, opts)
@@ -192,7 +194,7 @@ func (f *autoModeFixture) expectMR(author string) {
 	f.mr.EXPECT().HasConflicts().Return(false).AnyTimes()
 	f.mr.EXPECT().GetHeadSHA().Return(gateCommitSHA).AnyTimes()
 	f.client.EXPECT().GetMergeRequest(gomock.Any(), gateMRIID, gateProject).Return(f.mr, nil)
-	// An MR that fits no class says so in TFC/class.
+	// An MR that fits no class says so in TFR/class.
 	f.client.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	f.client.EXPECT().GetProjectSettings(gomock.Any(), gateProject).Return(fakeProjectSettings{}, nil).AnyTimes()
 	target := f.targetConfig
@@ -231,7 +233,7 @@ func (f *autoModeFixture) expectGates(approved bool, buildStatus string) {
 	approvals.EXPECT().IsApproved().Return(approved).AnyTimes()
 	f.client.EXPECT().GetMergeRequestApprovals(gomock.Any(), gateMRIID, gateProject).Return(approvals, nil)
 	f.client.EXPECT().GetCommitJobStatuses(gomock.Any(), gateProject, gateCommitSHA).Return([]vcs.CommitJobStatus{
-		fakeJobStatus{name: "TFC/plan/svc-a", status: "success", pipelineID: 900},
+		fakeJobStatus{name: "TFR/plan/svc-a", status: "success", pipelineID: 900},
 		fakeJobStatus{name: vcs.ClassStatusName, status: "success", pipelineID: 900},
 		fakeJobStatus{name: "aa:code-review", status: buildStatus, pipelineID: 900},
 	}, nil).AnyTimes()
@@ -284,6 +286,21 @@ func TestAutoModeApproval_DoesNotApply(t *testing.T) {
 			autoModeEnabled: false,
 			action:          "approved",
 			setup:           func(f *autoModeFixture) {},
+		},
+		{
+			name:            "runner mode is off",
+			autoModeEnabled: true,
+			action:          "approved",
+			setup:           func(f *autoModeFixture) { f.worker.cfg.RunnerEnabled = false },
+		},
+		{
+			name:            "an MR whose workspace does not run in runner mode",
+			autoModeEnabled: true,
+			action:          "approved",
+			setup: func(f *autoModeFixture) {
+				f.worker.tfc.(*hookRunner).notRunner = true
+				f.expectMR("tags-bot")
+			},
 		},
 		{
 			name:            "a person's MR",
@@ -351,7 +368,7 @@ func TestAutoModeApproval_DoesNotApply(t *testing.T) {
 	}
 }
 
-// A green TFC/class is only what TFBuddy last wrote to GitLab: a failed write,
+// A green TFR/class is only what TFBuddy last wrote to GitLab: a failed write,
 // or a late one from plans begun again since, can leave it green. The gate
 // also needs the head's recorded class plans to have passed, with the class
 // the apply would use.
@@ -415,7 +432,7 @@ func TestAutoModeApproval_StaleEventDoesNotApply(t *testing.T) {
 	}
 }
 
-// Green TFC/* statuses that someone other than TFBuddy posted do not start an
+// Green TFR/* statuses that someone other than TFBuddy posted do not start an
 // apply.
 func TestAutoModeApproval_ForeignStatusesDoNotApply(t *testing.T) {
 	f := newAutoModeFixture(t, true)
@@ -425,7 +442,7 @@ func TestAutoModeApproval_ForeignStatusesDoNotApply(t *testing.T) {
 	f.client.EXPECT().GetMergeRequestApprovals(gomock.Any(), gateMRIID, gateProject).Return(approvals, nil)
 	f.client.EXPECT().GetAuthenticatedUsername(gomock.Any()).Return(tfbuddyUsername, nil)
 	f.client.EXPECT().GetCommitJobStatuses(gomock.Any(), gateProject, gateCommitSHA).Return([]vcs.CommitJobStatus{
-		fakeJobStatus{name: "TFC/plan/svc-a", status: "success", pipelineID: 900, author: "a-developer"},
+		fakeJobStatus{name: "TFR/plan/svc-a", status: "success", pipelineID: 900, author: "a-developer"},
 		fakeJobStatus{name: vcs.ClassStatusName, status: "success", pipelineID: 900, author: "a-developer"},
 		fakeJobStatus{name: "aa:code-review", status: "success", pipelineID: 900, author: "a-developer"},
 	}, nil)

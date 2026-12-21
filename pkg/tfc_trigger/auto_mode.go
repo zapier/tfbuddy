@@ -5,14 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/rs/zerolog/log"
-	"github.com/zapier/tfbuddy/internal/config"
-	"github.com/zapier/tfbuddy/pkg/runstream"
+	"github.com/zapier/tfbuddy/pkg/runner"
 	"github.com/zapier/tfbuddy/pkg/utils"
 	"github.com/zapier/tfbuddy/pkg/vcs"
 	"go.opentelemetry.io/otel"
@@ -24,9 +22,9 @@ import (
 // a person applies it with `tfc apply`.
 const ClassNone = ""
 
-// classNameRegex limits class names to what a Sentinel policy can read back
-// out of a run message without ambiguity.
-var classNameRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+// classNameRegex limits class names to what the runner passes to a policy as
+// TFR_CLASS, unquoted.
+var classNameRegex = runner.ClassPattern
 
 // AutoModeConfig is the `autoMode` section of .tfbuddy.yaml. TFBuddy only ever
 // reads it from the project's default branch, and only for a merge request
@@ -70,7 +68,7 @@ type AutoModeClass struct {
 	Name    string   `yaml:"name"`
 	Authors []string `yaml:"authors"`
 	Paths   []string `yaml:"paths"`
-	// Workspaces are doublestar globs over TFC workspace names, such as
+	// Workspaces are doublestar globs over workspace names, such as
 	// `services-*`. A class without any matches no merge request.
 	Workspaces []string `yaml:"workspaces"`
 	// AllowedChanges, when set, are the only Terraform changes the class
@@ -255,7 +253,7 @@ var autoModeDeniedDirs = []string{".gitlab"}
 // autoModeDeniedFiles are file names, at any depth, that no Auto Mode merge
 // request may change: `.gitlab-ci.yml` decides what CI runs, and
 // `.tfbuddy.yaml`, which TFBuddy reads from the MR's own branch, maps changed
-// files to workspaces and their TFC organizations.
+// files to workspaces and their organizations.
 var autoModeDeniedFiles = []string{".gitlab-ci.yml", ProjectConfigFilename}
 
 // AutoModeDeniedPath reports whether file is one that always puts a merge
@@ -366,39 +364,28 @@ func matchAll(patterns, names []string) bool {
 	return true
 }
 
-// ClassMarker is how a run message names its change class. Sentinel's class
-// policy reads it from the run message.
-func ClassMarker(class string) string {
-	return fmt.Sprintf("[tfbuddy-class=%s]", class)
-}
-
-// runMessage is the message of every run TFBuddy creates for the MR. An Auto Mode
-// run's message is built from fixed fields only and leaves the MR title out,
-// so nothing a person or a bot writes can add a second marker or push the
-// marker out of the message. It keeps the `MR [!<iid>]` prefix that other
-// tools find TFBuddy's runs by.
-func (t *TFCTrigger) runMessage(title string) (string, error) {
-	if !t.cfg.AutoMode {
-		return fmt.Sprintf("MR [!%d]: %s", t.GetMergeRequestIID(), title), nil
+// autoModeOn reports whether Auto Mode can decide anything for this trigger:
+// it is turned on, the trigger is for GitLab, and runner mode, the only place
+// Auto Mode runs, is on and wired in. With any of them off, an Auto Mode
+// author's MR takes the normal flow and is not marked as Manual Mode, so
+// turning Auto Mode or runner mode back on brings it back.
+func (t *TFCTrigger) autoModeOn() bool {
+	if !t.appCfg.AutoModeEnabled || !t.appCfg.RunnerEnabled || t.GetVcsProvider() != "gitlab" {
+		return false
 	}
-	// One TFC token serves both modes, so Sentinel tells an Auto Mode run apart
-	// only by its marker. Without one, the run would get only the global
-	// policies.
-	if !classNameRegex.MatchString(t.cfg.ChangeClass) {
-		return "", fmt.Errorf("refusing to create an Auto Mode run without a valid change class (got %q). %w", t.cfg.ChangeClass, utils.ErrPermanent)
-	}
-	return fmt.Sprintf("MR [!%d] %s sha=%s author=%s", t.GetMergeRequestIID(), ClassMarker(t.cfg.ChangeClass), t.GetCommitSHA(), t.cfg.AutoModeAuthor), nil
+	_, ok := t.runnerBackend()
+	return ok
 }
 
 // resolveAutoMode decides whether mr runs in Auto Mode and, when it does, records its
-// change class on the trigger, so that every run created for it, inline or
-// fanned out, carries the class. affected are the workspaces whose plans
-// decide TFC/class; they and triggered, the workspaces this trigger runs,
-// must all be in the class. Lock and unlock create no run, so they skip it:
-// `tfc unlock` must keep working when the Auto Mode config cannot be read.
+// change class on the trigger, so that every runner pipeline created for it
+// carries the class as TFR_CLASS. affected are the workspaces whose plans
+// decide TFR/class; they and triggered, the workspaces this trigger runs,
+// must all be in the class, and must all run in runner mode. Lock and unlock
+// create no run, so they skip it: `tfc unlock` must keep working when the
+// Auto Mode config cannot be read.
 func (t *TFCTrigger) resolveAutoMode(ctx context.Context, mr vcs.DetailedMR, triggered, affected []*TFCWorkspace) error {
-	if !t.appCfg.AutoModeEnabled || t.GetVcsProvider() != "gitlab" ||
-		(t.GetAction() != PlanAction && t.GetAction() != ApplyAction) {
+	if !t.autoModeOn() || (t.GetAction() != PlanAction && t.GetAction() != ApplyAction) {
 		return nil
 	}
 	ctx, span := otel.Tracer(t.tracerName()).Start(ctx, "resolveAutoMode")
@@ -414,15 +401,14 @@ func (t *TFCTrigger) resolveAutoMode(ctx context.Context, mr vcs.DetailedMR, tri
 	author := autoMode.Author(mr.GetAuthor().GetUsername())
 	if author == nil {
 		// The author may have been removed from the config after the MR
-		// fell back: its runs still use exactly their commit, and its apply
-		// still needs a person's approval. A plan is harmless, so a mark
-		// that cannot be read blocks only an apply.
+		// fell back: its apply still needs a person's approval. A plan is
+		// harmless, so a mark that cannot be read blocks only an apply.
 		if err := t.readFallbackOfUnlistedAuthor(ctx, autoMode); err != nil {
 			if t.GetAction() == ApplyAction {
 				return err
 			}
 			log.Warn().Err(err).Str("project", t.GetProjectNameWithNamespace()).Int("mergeRequestID", t.GetMergeRequestIID()).
-				Msg("could not read whether the MR fell back to Manual Mode; planning the source branch's tip")
+				Msg("could not read whether the MR fell back to Manual Mode; planning it without a class")
 		}
 		return nil
 	}
@@ -464,12 +450,23 @@ func (t *TFCTrigger) resolveAutoMode(ctx context.Context, mr vcs.DetailedMR, tri
 	}
 
 	var workspaces []string
+	var runWorkspaces []*TFCWorkspace
 	for _, ws := range slices.Concat(affected, triggered) {
 		if !slices.Contains(workspaces, ws.Name) {
 			workspaces = append(workspaces, ws.Name)
+			runWorkspaces = append(runWorkspaces, ws)
 		}
 	}
 	candidates, reason := autoMode.classCandidates(author, files, commits, workspaces)
+	if len(candidates) > 0 {
+		why, err := t.autoModeRunnerBlocker(ctx, files, runWorkspaces)
+		if err != nil {
+			return err
+		}
+		if why != "" {
+			candidates, reason = nil, why
+		}
+	}
 	class := ClassNone
 	content := &classContentCheck{t: t, affected: affected}
 	for _, c := range candidates {
@@ -491,7 +488,7 @@ func (t *TFCTrigger) resolveAutoMode(ctx context.Context, mr vcs.DetailedMR, tri
 		// The mark keeps it there: a later push that makes the MR fit again
 		// must not bring Auto Mode back. A plan decided here is already a
 		// Manual Mode plan; anything else asks for one, since the commit's
-		// plans so far carried the class marker.
+		// plans so far carried TFR_CLASS.
 		t.fellBack = true
 		return t.fallBackToManualMode(ctx, reason, t.GetAction() != PlanAction)
 	}
@@ -506,6 +503,34 @@ func (t *TFCTrigger) resolveAutoMode(ctx context.Context, mr vcs.DetailedMR, tri
 	log.Info().Str("project", t.GetProjectNameWithNamespace()).Int("mergeRequestID", t.GetMergeRequestIID()).
 		Str("author", author.Username).Str("class", t.cfg.ChangeClass).Msg("merge request runs in Auto Mode")
 	return nil
+}
+
+// autoModeRunnerBlocker returns why an MR that changes files and runs
+// workspaces cannot run in Auto Mode on the runner, or "" when it can. Auto
+// Mode runs only in runner mode: its class reaches the class policy as the
+// TFR_CLASS pipeline variable, and nothing passes it to Terraform Cloud. So
+// every workspace must run in runner mode, and no file may be one that
+// decides what a runner pipeline runs (TFBUDDY_RUNNER_GUARDED_PATHS): the
+// class check runs in the MR's own pipeline. It returns an error when a
+// workspace's backend cannot be read, which decides nothing.
+func (t *TFCTrigger) autoModeRunnerBlocker(ctx context.Context, files []string, workspaces []*TFCWorkspace) (string, error) {
+	b, ok := t.runnerBackend()
+	if !ok {
+		return "runner mode is not available, and Auto Mode runs only in runner mode", nil
+	}
+	if guarded := b.GuardedFiles(files); len(guarded) > 0 {
+		return fmt.Sprintf("it changes `%s`, which decides what runner pipelines run, and Auto Mode never applies a change to the runner", guarded[0]), nil
+	}
+	for _, ws := range workspaces {
+		_, runnerMode, err := t.runnerModeFor(ctx, b, ws)
+		if err != nil {
+			return "", fmt.Errorf("could not decide the MR's mode: %w", err)
+		}
+		if !runnerMode {
+			return fmt.Sprintf("workspace %s does not run in runner mode, and Auto Mode runs only in runner mode", ws.Name), nil
+		}
+	}
+	return "", nil
 }
 
 // readFallbackOfUnlistedAuthor marks the trigger as fallen back when the MR,
@@ -530,26 +555,16 @@ func (t *TFCTrigger) readFallbackOfUnlistedAuthor(ctx context.Context, autoMode 
 
 // AutoModeClassForMR returns the change class that a plan or apply of mr in
 // project would run with right now, or ClassNone when it would run in Manual
-// Mode, and the Auto Mode config it decided with. It decides through the same code as TriggerTFCEvents, so an approval
-// and the apply it starts reach the same answer. The apply decides again, and
-// refuses to run outside Auto Mode, so this is a filter, not the gate.
-func AutoModeClassForMR(ctx context.Context, appCfg config.Config, gl vcs.GitClient, rs runstream.StreamClient, replanner ManualModeReplanner, project string, mr vcs.DetailedMR) (string, *AutoModeConfig, error) {
+// Mode, and the Auto Mode config it decided with. It decides through the same
+// code as TriggerTFCEvents, so an approval and the apply it starts reach the
+// same answer. The apply decides again, and refuses to run outside Auto Mode,
+// so this is a filter, not the gate. d.TFC must be the runner router: Auto
+// Mode runs only in runner mode.
+func AutoModeClassForMR(ctx context.Context, d AutoModeDeps, project string, mr vcs.DetailedMR) (string, *AutoModeConfig, error) {
 	ctx, span := otel.Tracer("GitlabHandler").Start(ctx, "AutoModeClassForMR")
 	defer span.End()
 
-	if !appCfg.AutoModeEnabled {
-		return ClassNone, nil, nil
-	}
-	// Most MRs are people's: settle those without reading the MR's files.
-	autoMode, err := LoadAutoModeConfig(ctx, gl, project, mr.GetTargetBranch())
-	if err != nil {
-		return ClassNone, nil, err
-	}
-	if autoMode.Author(mr.GetAuthor().GetUsername()) == nil {
-		return ClassNone, autoMode, nil
-	}
-
-	t := &TFCTrigger{appCfg: appCfg, gl: gl, runstream: rs, replanner: replanner, cfg: &TFCTriggerOptions{
+	t := &TFCTrigger{appCfg: d.AppCfg, gl: d.GL, tfc: d.TFC, runstream: d.RS, replanner: d.Replanner, cfg: &TFCTriggerOptions{
 		Action:                   ApplyAction,
 		Branch:                   mr.GetSourceBranch(),
 		CommitSHA:                mr.GetHeadSHA(),
@@ -558,6 +573,17 @@ func AutoModeClassForMR(ctx context.Context, appCfg config.Config, gl vcs.GitCli
 		TriggerSource:            MergeRequestEventTrigger,
 		VcsProvider:              "gitlab",
 	}}
+	if !t.autoModeOn() {
+		return ClassNone, nil, nil
+	}
+	// Most MRs are people's: settle those without reading the MR's files.
+	autoMode, err := LoadAutoModeConfig(ctx, d.GL, project, mr.GetTargetBranch())
+	if err != nil {
+		return ClassNone, nil, err
+	}
+	if autoMode.Author(mr.GetAuthor().GetUsername()) == nil {
+		return ClassNone, autoMode, nil
+	}
 	triggered, affected, err := t.getTriggeredWorkspacesForRequest(ctx, mr, false)
 	if err != nil {
 		return ClassNone, autoMode, fmt.Errorf("could not read triggered workspaces. %w", err)
@@ -597,7 +623,7 @@ func (t *TFCTrigger) requirePersonApproval(ctx context.Context) error {
 		"Approvals from automatic approvers and Auto Mode authors do not count; a person must approve it"))
 }
 
-// postClassStatus publishes the MR's TFC/class status on this trigger's
+// postClassStatus publishes the MR's TFR/class status on this trigger's
 // commit.
 func (t *TFCTrigger) postClassStatus(ctx context.Context, state vcs.CommitState, description string) {
 	postClassStatus(ctx, t.gl, vcs.ClassStatus{

@@ -53,8 +53,8 @@ type GitClient interface {
 	// GetMergeRequestChanges returns the files a merge request changes and
 	// the commits its diff is between, all from one version of its diff.
 	GetMergeRequestChanges(ctx context.Context, mrIID int, project string) (*MRChanges, error)
-	// SetClassStatus publishes the TFC/class commit status of an Auto Mode merge
-	// request.
+	// SetClassStatus publishes the TFR/class commit status of an Auto Mode
+	// merge request.
 	SetClassStatus(ctx context.Context, status ClassStatus) error
 	// GetPipelineJobs returns the latest run of every CI job in a pipeline.
 	// Commit statuses posted through the API, TFBuddy's own included, are not
@@ -73,9 +73,6 @@ type GitRepo interface {
 	GetMergeBase(oldest, newest string) (string, error)
 	GetModifiedFileNamesBetweenCommits(oldest, newest string) ([]string, error)
 	GetLocalDirectory() string
-	// CheckoutCommit checks out sha, a full commit SHA, detached. It fails
-	// when the clone does not contain sha.
-	CheckoutCommit(sha string) error
 }
 type MRApproved interface {
 	IsApproved() bool

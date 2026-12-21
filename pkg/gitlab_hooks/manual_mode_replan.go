@@ -55,11 +55,11 @@ func (h *GitlabHooksHandler) RequestManualModeReplan(ctx context.Context, projec
 }
 
 // processManualModeReplan plans the head commit of an MR that fell back to
-// Manual Mode. The MR is already marked as Manual Mode, so its plans carry no
-// class marker. When the commit is no longer the MR's head, it plans the head
-// instead: the push that moved the head may have decided its mode before the
-// fallback, even if it is still planning, and then the head's plans carry the
-// class. A head that push already planned in Manual Mode is planned twice.
+// Manual Mode. The MR is already marked as Manual Mode, so its plan
+// pipelines get no TFR_CLASS. When the commit is no longer the MR's head, it
+// plans the head instead: the push that moved the head may have decided its
+// mode before the fallback, even if it is still planning, and then the head's
+// plans carry the class. A head that push already planned in Manual Mode is planned twice.
 func (w *GitlabEventWorker) processManualModeReplan(ctx context.Context, msg *MergeRequestEventMsg) error {
 	ctx, span := otel.Tracer("GitlabHandler").Start(ctx, "processManualModeReplan")
 	defer span.End()

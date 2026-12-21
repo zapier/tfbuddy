@@ -162,7 +162,7 @@ func configureAutoModeMRKVStore(js nats.JetStreamContext) (nats.KeyValue, error)
 
 const (
 	// AutoModeClassPlansKvBucket stores the outcome of every class plan of
-	// one Auto Mode commit, which decides its TFC/class status.
+	// one Auto Mode commit, which decides its TFR/class status.
 	AutoModeClassPlansKvBucket = "AUTO_MODE_CLASS_PLANS"
 	// autoModeClassPlansTTL bounds storage for commits nobody merges; a
 	// commit's class is decided within minutes of its plans.
@@ -206,13 +206,17 @@ type ClassPlanWorkspace struct {
 	// plan of the commit, does not change the outcome.
 	RunID   string           `json:"run_id,omitempty"`
 	Outcome ClassPlanOutcome `json:"outcome,omitempty"`
+	// HasChanges records that a plan that passed has changes to apply. A
+	// passed plan without changes gets no apply status, so an MR whose
+	// plans all pass without changes has nothing to apply.
+	HasChanges bool `json:"has_changes,omitempty"`
 	// Detail is the run's final status, or why the workspace did not plan.
 	Detail string `json:"detail,omitempty"`
 }
 
 // ClassPlanState is the class plans of one MR commit. Every update goes
 // through compare-and-swap, so of the plans that finish together exactly one
-// sees every outcome, and the TFC/class result never depends on reading
+// sees every outcome, and the TFR/class result never depends on reading
 // commit statuses back from GitLab.
 type ClassPlanState struct {
 	VcsProvider  string                         `json:"vcs_provider"`
@@ -224,7 +228,7 @@ type ClassPlanState struct {
 	// Finished is set by the one update that gave the last workspace its
 	// outcome.
 	Finished bool `json:"finished"`
-	// Reported is set once TFC/class has been written for the finished
+	// Reported is set once TFR/class has been written for the finished
 	// plans. A finished state that is not reported is reported again by the
 	// next event for its commit, such as the redelivery of the event whose
 	// report failed.
@@ -267,6 +271,20 @@ func (s *ClassPlanState) Passed() bool {
 	}
 	for _, ws := range s.Workspaces {
 		if ws.Outcome != ClassPlanPassed {
+			return false
+		}
+	}
+	return true
+}
+
+// NoChanges reports whether every workspace's class plan passed without
+// changes, so that the commit has nothing to apply.
+func (s *ClassPlanState) NoChanges() bool {
+	if !s.Passed() {
+		return false
+	}
+	for _, ws := range s.Workspaces {
+		if ws.HasChanges {
 			return false
 		}
 	}
@@ -398,13 +416,14 @@ func (s *Stream) RegisterClassPlanRun(ref ClassPlanRef, workspace, runID, trigge
 // RecordClassPlanResult records how workspace's class plan ended and returns
 // the commit's state after the update. runID is the run that ended; an empty
 // runID records a workspace that did not plan at all, which never passes.
+// hasChanges is whether a plan that passed has changes to apply.
 // trigger is the one whose plans the result belongs to. A result for plans
 // another trigger has begun again since, or for a run that does not count for
 // the workspace, changes nothing. A failed workspace stays failed.
 //
 // finished is true for exactly one call: the one that gave the last workspace
 // its outcome.
-func (s *Stream) RecordClassPlanResult(ref ClassPlanRef, workspace, runID, trigger string, passed bool, detail string) (*ClassPlanState, bool, error) {
+func (s *Stream) RecordClassPlanResult(ref ClassPlanRef, workspace, runID, trigger string, passed, hasChanges bool, detail string) (*ClassPlanState, bool, error) {
 	return s.updateClassPlans(ref, func(state *ClassPlanState) (bool, error) {
 		if state.Trigger != trigger {
 			return false, nil
@@ -421,12 +440,13 @@ func (s *Stream) RecordClassPlanResult(ref ClassPlanRef, workspace, runID, trigg
 			return false, nil
 		}
 		ws.Outcome = outcome
+		ws.HasChanges = outcome == ClassPlanPassed && hasChanges
 		ws.Detail = detail
 		return true, nil
 	})
 }
 
-// MarkClassPlansReported records that TFC/class has been written for ref's
+// MarkClassPlansReported records that TFR/class has been written for ref's
 // finished class plans, begun by trigger, so that later events for the commit
 // do not report them again. Plans another trigger has begun since are left
 // alone.

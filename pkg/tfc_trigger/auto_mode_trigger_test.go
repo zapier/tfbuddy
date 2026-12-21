@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/go-tfe"
 	"github.com/zapier/tfbuddy/internal/config"
 	"github.com/zapier/tfbuddy/pkg/mocks"
+	"github.com/zapier/tfbuddy/pkg/runner"
 	"github.com/zapier/tfbuddy/pkg/runstream"
 	"github.com/zapier/tfbuddy/pkg/tfc_api"
 	"github.com/zapier/tfbuddy/pkg/tfc_trigger"
@@ -37,11 +38,22 @@ autoMode:
       workspaces: ["service-*"]
 `
 
-const autoModeTagsFile = "services/api/prod/main-us-east-1/tags.auto.tfvars.json"
+const (
+	// amSHA is the MR's head commit, and amOldSHA a commit before it.
+	amSHA    = "abcd122330000000000000000000000000000000"
+	amOldSHA = "ef567890a0000000000000000000000000000000"
+	// amDir is the workspace's root, which declares backend "s3".
+	amDir = "services/api/prod/main-us-east-1"
+)
 
+const autoModeTagsFile = amDir + "/tags.auto.tfvars.json"
+
+// autoModeAppConfig turns on Auto Mode and runner mode, which Auto Mode runs
+// on.
 func autoModeAppConfig() config.Config {
 	cfg := config.C
 	cfg.AutoModeEnabled = true
+	cfg.RunnerEnabled = true
 	return cfg
 }
 
@@ -53,8 +65,44 @@ func autoModeWorkspaces() *tfc_trigger.ProjectConfig {
 		Organization: "zapier-test",
 		Mode:         "apply-before-merge",
 		AutoMerge:    true,
+		Dir:          amDir,
 		TriggerDirs:  []string{"**"},
 	}}}
+}
+
+// autoModeRunners holds the runner each test suite's triggers run on.
+var autoModeRunners sync.Map
+
+// runnerFor is the runner the suite's Auto Mode triggers run on: every
+// workspace is a runner workspace whose root declares backend "s3", unless a
+// test changes it.
+func runnerFor(ts *mocks.TestSuite) *fakeRunner {
+	f, _ := autoModeRunners.LoadOrStore(ts, &fakeRunner{
+		MockApiClient: ts.MockApiClient,
+		listed:        true,
+		detection:     runner.Detection{Backend: runner.BackendS3, File: "terraform.tf"},
+		locks:         newMemLocks(),
+	})
+	return f.(*fakeRunner)
+}
+
+// started returns the runner pipelines the suite's triggers asked for.
+func started(ts *mocks.TestSuite) []runner.PipelineRequest {
+	f := runnerFor(ts)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.started)
+}
+
+// classVariable returns the TFR_CLASS variable of req's pipeline, and whether
+// it has one.
+func classVariable(req runner.PipelineRequest) (string, bool) {
+	for _, v := range req.Variables() {
+		if v.Key == runner.ClassVariable {
+			return v.Value, true
+		}
+	}
+	return "", false
 }
 
 // defaultBranch makes branch the default branch of every project gl reads.
@@ -72,21 +120,17 @@ func expectMR(ctrl *gomock.Controller, ts *mocks.TestSuite, author, targetConfig
 	a := mocks.NewMockMRAuthor(ctrl)
 	a.EXPECT().GetUsername().Return(author).AnyTimes()
 	ts.MockGitMR.EXPECT().GetAuthor().Return(a).AnyTimes()
-	ts.MockGitMR.EXPECT().GetHeadSHA().Return("abcd12233").AnyTimes()
+	ts.MockGitMR.EXPECT().GetHeadSHA().Return(amSHA).AnyTimes()
 	defaultBranch(ctrl, ts.MockGitClient, ts.MetaData.TargetBranch)
 	// The MR has not fallen back to Manual Mode, and a fallback finds it
 	// already marked, unless a test registered other answers first.
 	ts.MockStreamClient.EXPECT().IsAutoModeManual(gomock.Any()).Return(false, "", nil).AnyTimes()
 	ts.MockStreamClient.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
-	// An Auto Mode run, and a run of an Auto Mode author's fallen-back MR,
-	// checks out the commit it is for and diverges from it.
-	ts.MockGitRepo.EXPECT().CheckoutCommit("abcd12233").Return(nil).AnyTimes()
-	ts.MockGitRepo.EXPECT().GetMergeBase("abcd12233", ts.MetaData.TargetBranch).Return(ts.MetaData.CommonSHA, nil).AnyTimes()
 	ts.MockStreamClient.EXPECT().BeginClassPlans(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
 	ts.MockStreamClient.EXPECT().MarkClassPlansReported(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	ts.MockStreamClient.EXPECT().RegisterClassPlanRun(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	ts.MockStreamClient.EXPECT().GetClassPlans(gomock.Any()).Return(nil, runstream.ErrClassPlansNotFound).AnyTimes()
-	ts.MockStreamClient.EXPECT().RecordClassPlanResult(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+	ts.MockStreamClient.EXPECT().RecordClassPlanResult(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(nil, false, nil).AnyTimes()
 	ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, ".tfbuddy.yaml", ts.MetaData.TargetBranch).
 		Return([]byte(targetConfig), nil).AnyTimes()
@@ -100,58 +144,116 @@ func expectMR(ctrl *gomock.Controller, ts *mocks.TestSuite, author, targetConfig
 
 var tagsBotCommits = []vcs.MRCommit{{SHA: "c1", AuthorEmail: "tags-bot@example.com", CommitterEmail: "tags-bot@example.com"}}
 
-// expectManualModeClass expects TFC/class to be skipped on the head commit,
+// expectManualModeClass expects TFR/class to be skipped on the head commit,
 // with a description that contains reason.
 func expectManualModeClass(t *testing.T, ts *mocks.TestSuite, reason string) {
 	t.Helper()
 	ts.MockGitClient.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.ClassStatus) error {
-		if s.State != vcs.CommitStateSkipped || s.CommitSHA != "abcd12233" || !strings.HasPrefix(s.Description, "Manual Mode: ") ||
+		if s.State != vcs.CommitStateSkipped || s.CommitSHA != amSHA || !strings.HasPrefix(s.Description, "Manual Mode: ") ||
 			!strings.Contains(s.Description, reason) {
-			t.Errorf("TFC/class = %+v, want skipped for Manual Mode because %s", s, reason)
+			t.Errorf("TFR/class = %+v, want skipped for Manual Mode because %s", s, reason)
 		}
 		return nil
 	})
 }
 
-// capturePlanRun expects one speculative plan run and returns where its
-// options and metadata land.
-func capturePlanRun(ctrl *gomock.Controller, ts *mocks.TestSuite) (*tfc_api.ApiRunOptions, *runstream.TFRunMetadata) {
-	opts := &tfc_api.ApiRunOptions{}
+// expectPolling expects the runner run to be polled, as every runner run is.
+func expectPolling(ctrl *gomock.Controller, ts *mocks.TestSuite) {
+	task := mocks.NewMockRunPollingTask(ctrl)
+	task.EXPECT().Schedule(gomock.Any()).Return(nil)
+	ts.MockStreamClient.EXPECT().NewTFRunPollingTask(gomock.Any(), time.Second).Return(task)
+}
+
+// captureRunnerRun expects one runner pipeline for action, and returns the
+// metadata the run gets. The pipeline request itself is in started(ts).
+func captureRunnerRun(ctrl *gomock.Controller, ts *mocks.TestSuite, action string) *runstream.TFRunMetadata {
 	rmd := &runstream.TFRunMetadata{}
 	ts.MockGitClient.EXPECT().CreateMergeRequestDiscussion(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS,
-		"Starting TFC plan for Workspace: `zapier-test/service-tfbuddy`.\n<!-- tfbuddy:ws=service-tfbuddy:action=plan -->").
+		"Starting runner "+action+" (GitLab CI) for Workspace: `zapier-test/service-tfbuddy`.\n<!-- tfbuddy:ws=service-tfbuddy:action="+action+" -->").
 		Return(ts.MockGitDisc, nil)
-	ts.MockApiClient.EXPECT().CreateRunFromSource(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(_ context.Context, o *tfc_api.ApiRunOptions) (*tfe.Run, error) {
-			*opts = *o
-			return &tfe.Run{
-				ID:                   "run-1",
-				Workspace:            &tfe.Workspace{Name: "service-tfbuddy", Organization: &tfe.Organization{Name: "zapier-test"}},
-				ConfigurationVersion: &tfe.ConfigurationVersion{Speculative: true},
-			}, nil
-		})
 	ts.MockStreamClient.EXPECT().AddRunMeta(gomock.Any()).DoAndReturn(func(r runstream.RunMetadata) error {
 		*rmd = *r.(*runstream.TFRunMetadata)
 		return nil
 	})
-	task := mocks.NewMockRunPollingTask(ctrl)
-	task.EXPECT().Schedule(gomock.Any())
-	ts.MockStreamClient.EXPECT().NewTFRunPollingTask(gomock.Any(), time.Second).Return(task)
-	return opts, rmd
+	expectPolling(ctrl, ts)
+	return rmd
 }
 
+// capturePlanRun expects one runner plan pipeline.
+func capturePlanRun(ctrl *gomock.Controller, ts *mocks.TestSuite) *runstream.TFRunMetadata {
+	return captureRunnerRun(ctrl, ts, runner.ActionPlan)
+}
+
+// onlyPipeline returns the one runner pipeline the suite's triggers asked
+// for.
+func onlyPipeline(t *testing.T, ts *mocks.TestSuite) runner.PipelineRequest {
+	t.Helper()
+	reqs := started(ts)
+	if len(reqs) != 1 {
+		t.Fatalf("expected one runner pipeline, got %+v", reqs)
+	}
+	return reqs[0]
+}
+
+// expectManualModePipeline fails unless the suite's one runner pipeline is a
+// Manual Mode one: no class, and no TFR_CLASS variable.
+func expectManualModePipeline(t *testing.T, ts *mocks.TestSuite, rmd *runstream.TFRunMetadata) {
+	t.Helper()
+	req := onlyPipeline(t, ts)
+	if class, ok := classVariable(req); ok || req.AutoMode || req.Class != "" {
+		t.Errorf("a Manual Mode pipeline gets no TFR_CLASS, got %q (%+v)", class, req)
+	}
+	if rmd != nil && rmd.ChangeClass != "" {
+		t.Errorf("a Manual Mode run has no class, got %q", rmd.ChangeClass)
+	}
+}
+
+// triggerOpts fills in the suite's MR and the head commit.
+func triggerOpts(ts *mocks.TestSuite, opts tfc_trigger.TFCTriggerOptions) *tfc_trigger.TFCTriggerOptions {
+	opts.Branch = ts.MetaData.SourceBranch
+	if opts.CommitSHA == "" {
+		opts.CommitSHA = amSHA
+	}
+	opts.ProjectNameWithNamespace = ts.MetaData.ProjectNameNS
+	opts.MergeRequestIID = ts.MetaData.MRIID
+	opts.VcsProvider = "gitlab"
+	cfg, _ := tfc_trigger.NewTFCTriggerConfig(&opts)
+	return cfg
+}
+
+// newRunnerTrigger builds a trigger on the suite's runner.
+func newRunnerTrigger(appCfg config.Config, ts *mocks.TestSuite, opts tfc_trigger.TFCTriggerOptions) tfc_trigger.Trigger {
+	return tfc_trigger.NewTFCTrigger(appCfg, ts.MockGitClient, runnerFor(ts), ts.MockStreamClient, triggerOpts(ts, opts))
+}
+
+// newAutoModeTrigger builds the trigger of an MR event for action.
 func newAutoModeTrigger(appCfg config.Config, ts *mocks.TestSuite, action tfc_trigger.TriggerAction) tfc_trigger.Trigger {
-	tCfg, _ := tfc_trigger.NewTFCTriggerConfig(&tfc_trigger.TFCTriggerOptions{
-		Action:                   action,
-		Branch:                   ts.MetaData.SourceBranch,
-		CommitSHA:                "abcd12233",
-		ProjectNameWithNamespace: ts.MetaData.ProjectNameNS,
-		MergeRequestIID:          ts.MetaData.MRIID,
-		TriggerSource:            tfc_trigger.MergeRequestEventTrigger,
-		VcsProvider:              "gitlab",
-		DeliveryID:               "delivery-1",
+	return newRunnerTrigger(appCfg, ts, tfc_trigger.TFCTriggerOptions{
+		Action:        action,
+		TriggerSource: tfc_trigger.MergeRequestEventTrigger,
+		DeliveryID:    "delivery-1",
 	})
-	return tfc_trigger.NewTFCTrigger(appCfg, ts.MockGitClient, ts.MockApiClient, ts.MockStreamClient, tCfg)
+}
+
+// newApprovalTrigger builds the apply trigger an Auto Mode approval starts.
+func newApprovalTrigger(appCfg config.Config, ts *mocks.TestSuite, sha string) tfc_trigger.Trigger {
+	return newRunnerTrigger(appCfg, ts, tfc_trigger.TFCTriggerOptions{
+		Action:           tfc_trigger.ApplyAction,
+		CommitSHA:        sha,
+		TriggerSource:    tfc_trigger.MergeRequestEventTrigger,
+		DeliveryID:       "delivery-1",
+		AutoModeApproval: true,
+	})
+}
+
+// newApplyCommentTrigger builds the trigger of a `tfc apply` comment.
+func newApplyCommentTrigger(appCfg config.Config, ts *mocks.TestSuite, sha string) tfc_trigger.Trigger {
+	return newRunnerTrigger(appCfg, ts, tfc_trigger.TFCTriggerOptions{
+		Action:            tfc_trigger.ApplyAction,
+		CommitSHA:         sha,
+		TriggerSource:     tfc_trigger.CommentTrigger,
+		AutoMergeSequence: 5,
+	})
 }
 
 func TestLoadAutoModeConfig_ReadsDefaultBranchOnly(t *testing.T) {
@@ -217,19 +319,20 @@ func TestLoadAutoModeConfig_TransientErrorFails(t *testing.T) {
 	}
 }
 
+// Every plan pipeline of an Auto Mode MR gets its class as TFR_CLASS, the
+// class plans begin before any pipeline, and each pipeline is registered.
 func TestTFCEvents_AutoModePlanCarriesClass(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
-	ref := runstream.ClassPlanRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101, CommitSHA: "abcd12233"}
-	// The class plans begin before any run, and each run is registered.
+	ref := runstream.ClassPlanRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101, CommitSHA: amSHA}
 	gomock.InOrder(
 		ts.MockStreamClient.EXPECT().BeginClassPlans(ref, "tags", []string{"service-tfbuddy"}, "delivery:delivery-1").Return(true, nil),
-		ts.MockStreamClient.EXPECT().RegisterClassPlanRun(ref, "service-tfbuddy", "run-1", "delivery:delivery-1").Return(nil),
+		ts.MockStreamClient.EXPECT().RegisterClassPlanRun(ref, "service-tfbuddy", runnerRunID, "delivery:delivery-1").Return(nil),
 	)
 	// Every workspace planned, so none is recorded as failed.
-	ts.MockStreamClient.EXPECT().RecordClassPlanResult(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	ts.MockStreamClient.EXPECT().RecordClassPlanResult(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
-	opts, rmd := capturePlanRun(ctrl, ts)
+	rmd := capturePlanRun(ctrl, ts)
 	var classStatuses []vcs.ClassStatus
 	ts.MockGitClient.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, s vcs.ClassStatus) error {
@@ -245,14 +348,15 @@ func TestTFCEvents_AutoModePlanCarriesClass(t *testing.T) {
 	if len(triggered.Errored) != 0 {
 		t.Fatalf("unexpected failed workspaces: %v", triggered.Errored)
 	}
-	if opts.Message != "MR [!101] [tfbuddy-class=tags] sha=abcd12233 author=tags-bot" {
-		t.Errorf("run message = %q, want the tags class marker and no title", opts.Message)
+	req := onlyPipeline(t, ts)
+	if class, ok := classVariable(req); !ok || class != "tags" || !req.AutoMode || req.Action != runner.ActionPlan || req.SHA != amSHA {
+		t.Errorf("plan pipeline = %+v with TFR_CLASS %q, want an Auto Mode plan of the head with TFR_CLASS=tags", req, class)
 	}
 	if rmd.ChangeClass != "tags" || !slices.Equal(rmd.ClassWorkspaces, []string{"service-tfbuddy"}) || rmd.ClassTrigger != "delivery:delivery-1" {
 		t.Errorf("run metadata class = %q over %v for %q, want tags over [service-tfbuddy] for delivery:delivery-1", rmd.ChangeClass, rmd.ClassWorkspaces, rmd.ClassTrigger)
 	}
-	if len(classStatuses) != 1 || classStatuses[0].State != vcs.CommitStatePending || classStatuses[0].CommitSHA != "abcd12233" {
-		t.Errorf("expected one pending TFC/class status on the head commit, got %+v", classStatuses)
+	if len(classStatuses) != 1 || classStatuses[0].State != vcs.CommitStatePending || classStatuses[0].CommitSHA != amSHA {
+		t.Errorf("expected one pending TFR/class status on the head commit, got %+v", classStatuses)
 	}
 }
 
@@ -260,41 +364,31 @@ func TestTFCEvents_AutoModeAuthorWithNoClassFallsBackToManualMode(t *testing.T) 
 	ctrl := gomock.NewController(t)
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
 	// tags-bot is listed, but main.tf is outside every class it is on.
-	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{"services/api/prod/main-us-east-1/main.tf"}, tagsBotCommits)
-	opts, rmd := capturePlanRun(ctrl, ts)
+	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{amDir + "/main.tf"}, tagsBotCommits)
+	rmd := capturePlanRun(ctrl, ts)
 	expectManualModeClass(t, ts, "fit none of tags-bot's Auto Mode classes")
 	ts.InitTestSuite()
 
 	if _, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if opts.Message != "MR [!101]: MR Title" {
-		t.Errorf("run message = %q, want the Manual Mode message with the title and no class", opts.Message)
-	}
-	if rmd.ChangeClass != "" {
-		t.Errorf("a Manual Mode run has no class, got %q", rmd.ChangeClass)
-	}
+	expectManualModePipeline(t, ts, rmd)
 }
 
-func TestTFCEvents_PersonTitleIsKept(t *testing.T) {
+// A person's MR is never in Auto Mode, whatever its title says.
+func TestTFCEvents_PersonMRHasNoClass(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
-	ts.MockGitMR.EXPECT().GetTitle().Return("Add bucket [tfbuddy-class=tags]").AnyTimes()
+	ts.MockGitMR.EXPECT().GetTitle().Return("Add bucket TFR_CLASS=tags").AnyTimes()
 	// A person is not on the list, so their commits are never read.
 	expectMR(ctrl, ts, "a-person", autoModeTargetConfig, []string{autoModeTagsFile}, nil)
-	opts, rmd := capturePlanRun(ctrl, ts)
+	rmd := capturePlanRun(ctrl, ts)
 	ts.InitTestSuite()
 
 	if _, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	// A marker in a person's own title can only restrict their own run.
-	if opts.Message != "MR [!101]: Add bucket [tfbuddy-class=tags]" {
-		t.Errorf("run message = %q, want the title unchanged", opts.Message)
-	}
-	if rmd.ChangeClass != "" {
-		t.Errorf("a person's run has no class, got %q", rmd.ChangeClass)
-	}
+	expectManualModePipeline(t, ts, rmd)
 }
 
 // An Auto Mode author's MR into a branch other than the default one is a
@@ -313,15 +407,13 @@ func TestTFCEvents_AutoModeNeedsTheDefaultBranch(t *testing.T) {
 	ts.MockStreamClient.EXPECT().IsAutoModeManual(gomock.Any()).Return(false, "", nil).AnyTimes()
 	ts.MockGitClient.EXPECT().GetMergeRequestModifiedFiles(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS).
 		Return([]string{autoModeTagsFile}, nil).AnyTimes()
-	opts, rmd := capturePlanRun(ctrl, ts)
+	rmd := capturePlanRun(ctrl, ts)
 	ts.InitTestSuite()
 
 	if _, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if opts.Message != "MR [!101]: MR Title" || rmd.ChangeClass != "" {
-		t.Errorf("run message = %q, class = %q, want a Manual Mode run", opts.Message, rmd.ChangeClass)
-	}
+	expectManualModePipeline(t, ts, rmd)
 }
 
 // The source branch is the MR's own: an Auto Mode section there must not put its
@@ -333,41 +425,106 @@ func TestTFCEvents_AutoModeConfigOnSourceBranchIsIgnored(t *testing.T) {
 workspaces:
   - name: service-tfbuddy
     organization: zapier-test
+    dir: ` + amDir + `
     triggerDirs: ["**"]
 autoMode:
   authors: [{username: a-person, commitEmails: [person@example.com]}]
-  classes: [{name: tags, authors: [a-person], paths: ["**"]}]
+  classes: [{name: tags, authors: [a-person], paths: ["**"], workspaces: ["**"]}]
 `
 	ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, ".tfbuddy.yaml", ts.MetaData.SourceBranch).
 		Return([]byte(sourceConfig), nil).AnyTimes()
 	expectMR(ctrl, ts, "a-person", "workspaces:\n  - name: service-tfbuddy\n", []string{autoModeTagsFile}, nil)
-	opts, _ := capturePlanRun(ctrl, ts)
+	rmd := capturePlanRun(ctrl, ts)
 	ts.InitTestSuite()
 
 	if _, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(opts.Message, "tfbuddy-class") {
-		t.Errorf("run message = %q, want no class from the source branch's config", opts.Message)
+	expectManualModePipeline(t, ts, rmd)
+}
+
+// With Auto Mode off, or runner mode off, TFBuddy does not even look at the
+// author: the MR takes the normal flow, and nothing marks it as Manual Mode,
+// so turning both on again brings Auto Mode back.
+func TestTFCEvents_AutoModeOrRunnerModeOffIsManualMode(t *testing.T) {
+	runnerOff := autoModeAppConfig()
+	runnerOff.RunnerEnabled = false
+	for name, appCfg := range map[string]config.Config{"Auto Mode off": config.C, "runner mode off": runnerOff} {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+			// No GetAuthor, target-branch or Manual Mode expectations: with
+			// either flag off, TFBuddy must not even look.
+			ts.MockGitClient.EXPECT().GetMergeRequestModifiedFiles(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS).
+				Return([]string{autoModeTagsFile}, nil).AnyTimes()
+			rmd := capturePlanRun(ctrl, ts)
+			ts.InitTestSuite()
+
+			if _, err := newAutoModeTrigger(appCfg, ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			expectManualModePipeline(t, ts, rmd)
+		})
 	}
 }
 
-func TestTFCEvents_AutoModeDisabledIsMode1(t *testing.T) {
+// Auto Mode runs only in runner mode. An MR that fits a class but affects a
+// workspace runner mode does not take over, or whose root has no S3 backend,
+// falls back to Manual Mode, and its plan runs where it always would.
+func TestTFCEvents_AutoModeNeedsRunnerWorkspaces(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
-	// No GetAuthor or target-branch expectations: with the flag off, TFBuddy
-	// must not even look.
-	ts.MockGitClient.EXPECT().GetMergeRequestModifiedFiles(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS).
-		Return([]string{autoModeTagsFile}, nil).AnyTimes()
-	opts, _ := capturePlanRun(ctrl, ts)
+	runnerFor(ts).listed = false
+	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
+	expectManualModeClass(t, ts, "workspace service-tfbuddy does not run in runner mode")
+	ts.MockStreamClient.EXPECT().BeginClassPlans(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	ts.MockGitClient.EXPECT().CreateMergeRequestDiscussion(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS,
+		"Starting TFC plan for Workspace: `zapier-test/service-tfbuddy`.\n<!-- tfbuddy:ws=service-tfbuddy:action=plan -->").
+		Return(ts.MockGitDisc, nil)
+	var message string
+	ts.MockApiClient.EXPECT().CreateRunFromSource(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, o *tfc_api.ApiRunOptions) (*tfe.Run, error) {
+			message = o.Message
+			return &tfe.Run{
+				ID:                   "run-1",
+				Workspace:            &tfe.Workspace{Name: "service-tfbuddy", Organization: &tfe.Organization{Name: "zapier-test"}},
+				ConfigurationVersion: &tfe.ConfigurationVersion{Speculative: true},
+			}, nil
+		})
+	rmd := &runstream.TFRunMetadata{}
+	ts.MockStreamClient.EXPECT().AddRunMeta(gomock.Any()).DoAndReturn(func(r runstream.RunMetadata) error {
+		*rmd = *r.(*runstream.TFRunMetadata)
+		return nil
+	})
+	expectPolling(ctrl, ts)
 	ts.InitTestSuite()
 
-	if _, err := newAutoModeTrigger(config.C, ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
+	if _, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if opts.Message != "MR [!101]: MR Title" {
-		t.Errorf("run message = %q, want today's message", opts.Message)
+	if message != "MR [!101]: MR Title" || rmd.ChangeClass != "" {
+		t.Errorf("run message = %q, class = %q, want a Manual Mode plan", message, rmd.ChangeClass)
 	}
+	if reqs := started(ts); len(reqs) != 0 {
+		t.Errorf("expected no runner pipeline, got %+v", reqs)
+	}
+}
+
+// No class takes a change to the runner's own files: the class check runs in
+// the MR's own pipeline.
+func TestTFCEvents_AutoModeNeverChangesTheRunner(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+	wide := strings.Replace(autoModeTargetConfig, `paths: ["**/tags.auto.tfvars.json"]`, `paths: ["**"]`, 1)
+	expectMR(ctrl, ts, "tags-bot", wide, []string{autoModeTagsFile, "scripts/tfr/plan.sh"}, tagsBotCommits)
+	rmd := capturePlanRun(ctrl, ts)
+	expectManualModeClass(t, ts, "it changes `scripts/tfr/plan.sh`, which decides what runner pipelines run")
+	ts.InitTestSuite()
+
+	if _, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	expectManualModePipeline(t, ts, rmd)
 }
 
 func TestTFCEvents_AutoModeDivergenceCheckFailsClosed(t *testing.T) {
@@ -382,15 +539,18 @@ func TestTFCEvents_AutoModeDivergenceCheckFailsClosed(t *testing.T) {
 			statuses = append(statuses, s)
 			return nil
 		}).AnyTimes()
-	// No CreateRunFromSource or AddTags expectation: nothing may run or lock.
 	ts.InitTestSuite()
 
 	_, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.ApplyAction).TriggerTFCEvents(context.Background())
 	if !errors.Is(err, utils.ErrPermanent) {
 		t.Fatalf("expected a permanent error, got %v", err)
 	}
-	if len(statuses) != 1 || statuses[0].State != vcs.CommitStateFailed || !strings.Contains(statuses[0].Description, "could not check the target branch") {
-		t.Errorf("expected the workspace to be blocked, got %+v", statuses)
+	if len(statuses) != 1 || statuses[0].State != vcs.CommitStateFailed || statuses[0].StatusPrefix != runner.StatusPrefix ||
+		!strings.Contains(statuses[0].Description, "could not check the target branch") {
+		t.Errorf("expected the workspace's TFR status to be blocked, got %+v", statuses)
+	}
+	if reqs := started(ts); len(reqs) != 0 {
+		t.Errorf("nothing may run, got %+v", reqs)
 	}
 }
 
@@ -413,26 +573,16 @@ func TestTFCEvents_AutoModeApplyRequiresAutoMerge(t *testing.T) {
 func TestTFCEvents_AutoModeApprovalRefusesManualModeMR(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
-	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{"services/api/prod/main-us-east-1/main.tf"}, tagsBotCommits)
-	// No CreateRunFromSource or AddTags expectation: nothing may run or lock.
+	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{amDir + "/main.tf"}, tagsBotCommits)
 	expectManualModeClass(t, ts, "fit none of tags-bot's Auto Mode classes")
 	ts.InitTestSuite()
 
-	tCfg, _ := tfc_trigger.NewTFCTriggerConfig(&tfc_trigger.TFCTriggerOptions{
-		Action:                   tfc_trigger.ApplyAction,
-		Branch:                   ts.MetaData.SourceBranch,
-		CommitSHA:                "abcd12233",
-		ProjectNameWithNamespace: ts.MetaData.ProjectNameNS,
-		MergeRequestIID:          ts.MetaData.MRIID,
-		TriggerSource:            tfc_trigger.MergeRequestEventTrigger,
-		VcsProvider:              "gitlab",
-		DeliveryID:               "delivery-1",
-		AutoModeApproval:         true,
-	})
-	trigger := tfc_trigger.NewTFCTrigger(autoModeAppConfig(), ts.MockGitClient, ts.MockApiClient, ts.MockStreamClient, tCfg)
-	_, err := trigger.TriggerTFCEvents(context.Background())
+	_, err := newApprovalTrigger(autoModeAppConfig(), ts, amSHA).TriggerTFCEvents(context.Background())
 	if !errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "does not run in Auto Mode") {
 		t.Fatalf("expected the approval's apply to be refused, got %v", err)
+	}
+	if reqs := started(ts); len(reqs) != 0 {
+		t.Errorf("nothing may run, got %+v", reqs)
 	}
 }
 
@@ -440,15 +590,30 @@ func TestAutoModeClassForMR(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
 	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
+	// The MR whose workspace is outside the runner falls back, and TFR/class
+	// says so.
+	ts.MockGitClient.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	ts.InitTestSuite()
 
-	class, _, err := tfc_trigger.AutoModeClassForMR(context.Background(), autoModeAppConfig(), ts.MockGitClient, ts.MockStreamClient, nil, ts.MetaData.ProjectNameNS, ts.MockGitMR)
+	deps := func(appCfg config.Config, tfc tfc_api.ApiClient) tfc_trigger.AutoModeDeps {
+		return tfc_trigger.AutoModeDeps{AppCfg: appCfg, GL: ts.MockGitClient, TFC: tfc, RS: ts.MockStreamClient}
+	}
+	class, _, err := tfc_trigger.AutoModeClassForMR(context.Background(), deps(autoModeAppConfig(), runnerFor(ts)), ts.MetaData.ProjectNameNS, ts.MockGitMR)
 	if err != nil || class != "tags" {
 		t.Fatalf("AutoModeClassForMR() = %q, %v, want tags", class, err)
 	}
-	class, _, err = tfc_trigger.AutoModeClassForMR(context.Background(), config.C, ts.MockGitClient, ts.MockStreamClient, nil, ts.MetaData.ProjectNameNS, ts.MockGitMR)
-	if err != nil || class != tfc_trigger.ClassNone {
-		t.Fatalf("with Auto Mode off, AutoModeClassForMR() = %q, %v, want no class", class, err)
+	runnerOff := autoModeAppConfig()
+	runnerOff.RunnerEnabled = false
+	for name, d := range map[string]tfc_trigger.AutoModeDeps{
+		"Auto Mode off":                  deps(config.C, runnerFor(ts)),
+		"runner mode off":                deps(runnerOff, runnerFor(ts)),
+		"no runner wired in":             deps(autoModeAppConfig(), ts.MockApiClient),
+		"a workspace outside the runner": deps(autoModeAppConfig(), &fakeRunner{MockApiClient: ts.MockApiClient, locks: newMemLocks()}),
+	} {
+		class, _, err := tfc_trigger.AutoModeClassForMR(context.Background(), d, ts.MetaData.ProjectNameNS, ts.MockGitMR)
+		if err != nil || class != tfc_trigger.ClassNone {
+			t.Errorf("%s: AutoModeClassForMR() = %q, %v, want no class", name, class, err)
+		}
 	}
 }
 
@@ -459,38 +624,41 @@ func TestTFCEvents_AutoModeWorkspaceOutsideClassFallsBackToManualMode(t *testing
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
 	narrow := strings.Replace(autoModeTargetConfig, `workspaces: ["service-*"]`, `workspaces: ["services-*"]`, 1)
 	expectMR(ctrl, ts, "tags-bot", narrow, []string{autoModeTagsFile}, tagsBotCommits)
-	opts, rmd := capturePlanRun(ctrl, ts)
+	rmd := capturePlanRun(ctrl, ts)
 	expectManualModeClass(t, ts, "fit none of tags-bot's Auto Mode classes")
 	ts.InitTestSuite()
 
 	if _, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if opts.Message != "MR [!101]: MR Title" || rmd.ChangeClass != "" {
-		t.Errorf("run message = %q, class = %q, want a Manual Mode run", opts.Message, rmd.ChangeClass)
-	}
+	expectManualModePipeline(t, ts, rmd)
 }
 
 // Once an MR has fallen back to Manual Mode, it stays there: a plan that would
-// fit a class carries none.
+// fit a class gets no TFR_CLASS. This is also the plan the Manual Mode re-plan
+// event runs after a fallback.
 func TestTFCEvents_ManualModeIsSticky(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
 	ts.MockStreamClient.EXPECT().IsAutoModeManual(runstream.AutoModeMRRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101}).
 		Return(true, "a plan failed", nil)
 	ts.MockStreamClient.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).Times(0)
+	ts.MockStreamClient.EXPECT().BeginClassPlans(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
-	opts, rmd := capturePlanRun(ctrl, ts)
+	rmd := capturePlanRun(ctrl, ts)
 	// A later commit of a fallen-back MR is skipped too, with the first reason.
 	expectManualModeClass(t, ts, "a plan failed")
 	ts.InitTestSuite()
 
-	if _, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
+	trigger := newRunnerTrigger(autoModeAppConfig(), ts, tfc_trigger.TFCTriggerOptions{
+		Action:        tfc_trigger.PlanAction,
+		TriggerSource: tfc_trigger.MergeRequestEventTrigger,
+		DeliveryID:    "tfbuddy-manual-mode-replan/" + amSHA,
+	})
+	if _, err := trigger.TriggerTFCEvents(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if opts.Message != "MR [!101]: MR Title" || rmd.ChangeClass != "" {
-		t.Errorf("run message = %q, class = %q, want a Manual Mode run", opts.Message, rmd.ChangeClass)
-	}
+	expectManualModePipeline(t, ts, rmd)
 }
 
 // An Auto Mode author's MR that fits no class, here because of a commit by
@@ -515,8 +683,8 @@ func TestTFCEvents_FallbackMarksTheMRManual(t *testing.T) {
 		})
 	commits := append(slices.Clone(tagsBotCommits), vcs.MRCommit{SHA: "c2", AuthorEmail: "someone@example.com", CommitterEmail: "someone@example.com"})
 	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, commits)
-	opts, _ := capturePlanRun(ctrl, ts)
-	// This plan already has no class, so nothing is planned again; TFC/class
+	rmd := capturePlanRun(ctrl, ts)
+	// This plan already has no class, so nothing is planned again; TFR/class
 	// says why, without blocking the merge.
 	expectManualModeClass(t, ts, "commit c2 was not authored")
 	ts.InitTestSuite()
@@ -524,9 +692,7 @@ func TestTFCEvents_FallbackMarksTheMRManual(t *testing.T) {
 	if _, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if opts.Message != "MR [!101]: MR Title" {
-		t.Errorf("run message = %q, want a Manual Mode run", opts.Message)
-	}
+	expectManualModePipeline(t, ts, rmd)
 }
 
 // fakeReplanner records the Manual Mode re-plans it is asked for.
@@ -543,20 +709,21 @@ func (f *fakeReplanner) RequestManualModeReplan(_ context.Context, project strin
 	return f.err
 }
 
-// A class plan that fails puts the MR in Manual Mode, fails TFC/class, and
-// asks for a plan of the head commit without the class. The re-plan is only
-// requested here; it never runs inside this trigger.
+// A class plan pipeline that cannot be started puts the MR in Manual Mode,
+// skips TFR/class, and asks for a plan of the head commit without the class.
+// The re-plan is only requested here; it never runs inside this trigger.
 func TestTFCEvents_ClassFailureAsksForAReplan(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+	runnerFor(ts).startErr = errors.New("GitLab is down")
 	ref := runstream.AutoModeMRRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101}
 	ts.MockStreamClient.EXPECT().MarkAutoModeManual(ref, "service-tfbuddy did not plan").Return(true, nil)
 	// The workspace that did not plan fails its class plan.
 	ts.MockStreamClient.EXPECT().RecordClassPlanResult(
-		runstream.ClassPlanRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101, CommitSHA: "abcd12233"},
-		"service-tfbuddy", "", "delivery:delivery-1", false, gomock.Any()).
-		DoAndReturn(func(_ runstream.ClassPlanRef, _, _, _ string, _ bool, detail string) (*runstream.ClassPlanState, bool, error) {
-			if !strings.Contains(detail, "did not plan") || !strings.Contains(detail, "TFC is down") {
+		runstream.ClassPlanRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101, CommitSHA: amSHA},
+		"service-tfbuddy", "", "delivery:delivery-1", false, false, gomock.Any()).
+		DoAndReturn(func(_ runstream.ClassPlanRef, _, _, _ string, _, _ bool, detail string) (*runstream.ClassPlanState, bool, error) {
+			if !strings.Contains(detail, "did not plan") || !strings.Contains(detail, "GitLab is down") {
 				t.Errorf("unexpected detail %q", detail)
 			}
 			return nil, false, nil
@@ -564,7 +731,7 @@ func TestTFCEvents_ClassFailureAsksForAReplan(t *testing.T) {
 	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
 	ts.MockGitClient.EXPECT().CreateMergeRequestDiscussion(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS, gomock.Any()).
 		Return(ts.MockGitDisc, nil)
-	ts.MockApiClient.EXPECT().CreateRunFromSource(gomock.Any(), gomock.Any()).Return(nil, errors.New("TFC is down"))
+	ts.MockGitClient.EXPECT().AddMergeRequestDiscussionReply(gomock.Any(), 101, ts.MetaData.ProjectNameNS, "201", gomock.Any()).Return(nil, nil)
 	var classStatuses []vcs.ClassStatus
 	ts.MockGitClient.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, s vcs.ClassStatus) error {
@@ -589,12 +756,15 @@ func TestTFCEvents_ClassFailureAsksForAReplan(t *testing.T) {
 	if len(triggered.Errored) != 1 {
 		t.Fatalf("expected the Auto Mode plan to fail, got %+v", triggered)
 	}
-	if !slices.Equal(replanner.requests, []string{"zapier/tfbuddy!101@abcd12233"}) {
+	if class, ok := classVariable(onlyPipeline(t, ts)); !ok || class != "tags" {
+		t.Errorf("the failed plan was an Auto Mode plan with TFR_CLASS=tags, got %q", class)
+	}
+	if !slices.Equal(replanner.requests, []string{"zapier/tfbuddy!101@" + amSHA}) {
 		t.Errorf("re-plan requests = %q, want one for the head commit", replanner.requests)
 	}
 	last := classStatuses[len(classStatuses)-1]
 	if last.State != vcs.CommitStateSkipped || last.Description != "Manual Mode: service-tfbuddy did not plan" {
-		t.Errorf("TFC/class = %+v, want skipped with the Manual Mode reason", last)
+		t.Errorf("TFR/class = %+v, want skipped with the Manual Mode reason", last)
 	}
 	if len(comments) != 1 || !strings.Contains(comments[0], "planning it again without a change class") {
 		t.Errorf("expected one Manual Mode comment, got %q", comments)
@@ -632,12 +802,15 @@ func TestTriggerCleanupEvent_ForgetsAutoModeStateOnMerge(t *testing.T) {
 	for _, state := range []string{"merged", "closed"} {
 		t.Run(state, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{}, t)
+			ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
 			ts.MockGitMR.EXPECT().GetState().Return(state).AnyTimes()
 			if state == "merged" {
 				ts.MockStreamClient.EXPECT().DeleteAutoModeMRState(runstream.AutoModeMRRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101})
 			}
-			ts.MockApiClient.EXPECT().GetTagsByQuery(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+			ts.MockGitClient.EXPECT().GetMergeRequestModifiedFiles(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS).
+				Return([]string{autoModeTagsFile}, nil).AnyTimes()
+			ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, ".tfbuddy.yaml", gomock.Any()).
+				Return(ts.MetaData.TFBuddyConfig, nil).AnyTimes()
 			ts.InitTestSuite()
 
 			if err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerCleanupEvent(context.Background()); err != nil {
@@ -648,18 +821,18 @@ func TestTriggerCleanupEvent_ForgetsAutoModeStateOnMerge(t *testing.T) {
 }
 
 // A class plan whose only workspace never starts finishes the class at once:
-// TFC/class fails, and the summary comment names the workspace.
+// TFR/class fails, and the summary comment names the workspace.
 func TestTFCEvents_UnplannedWorkspaceFailsTheClass(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	cfg := autoModeWorkspaces()
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: cfg}, t)
-	ref := runstream.ClassPlanRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101, CommitSHA: "abcd12233"}
+	ref := runstream.ClassPlanRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101, CommitSHA: amSHA}
 	mrRef := ref.MR()
 	finished := &runstream.ClassPlanState{
-		VcsProvider: "gitlab", Project: ref.Project, MergeRequest: 101, CommitSHA: "abcd12233", Class: "tags", Finished: true,
+		VcsProvider: "gitlab", Project: ref.Project, MergeRequest: 101, CommitSHA: amSHA, Class: "tags", Finished: true,
 		Workspaces: map[string]*runstream.ClassPlanWorkspace{"service-tfbuddy": {Outcome: runstream.ClassPlanFailed, Detail: "did not plan: blocked"}},
 	}
-	ts.MockStreamClient.EXPECT().RecordClassPlanResult(ref, "service-tfbuddy", "", "delivery:delivery-1", false, gomock.Any()).Return(finished, true, nil)
+	ts.MockStreamClient.EXPECT().RecordClassPlanResult(ref, "service-tfbuddy", "", "delivery:delivery-1", false, false, gomock.Any()).Return(finished, true, nil)
 	// Already marked, so no comment and no re-plan: just the report.
 	ts.MockStreamClient.EXPECT().IsAutoModeManual(mrRef).Return(false, "", nil).Times(1)
 	ts.MockStreamClient.EXPECT().IsAutoModeManual(mrRef).Return(true, "a plan failed", nil).AnyTimes()
@@ -675,7 +848,7 @@ func TestTFCEvents_UnplannedWorkspaceFailsTheClass(t *testing.T) {
 	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
 	// The target branch changed the workspace's paths, so it is blocked.
 	ts.MockGitRepo.EXPECT().GetModifiedFileNamesBetweenCommits(ts.MetaData.CommonSHA, ts.MetaData.TargetBranch).
-		Return([]string{"services/api/prod/main-us-east-1/main.tf"}, nil)
+		Return([]string{amDir + "/main.tf"}, nil)
 	var classStatuses []vcs.ClassStatus
 	ts.MockGitClient.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, s vcs.ClassStatus) error {
@@ -693,95 +866,32 @@ func TestTFCEvents_UnplannedWorkspaceFailsTheClass(t *testing.T) {
 	}
 	last := classStatuses[len(classStatuses)-1]
 	if last.State != vcs.CommitStateSkipped || last.Description != "Manual Mode: a plan failed" {
-		t.Errorf("TFC/class = %+v, want skipped for the Manual Mode MR", last)
-	}
-}
-
-// An Auto Mode run is created from the commit its run message names, not from
-// whatever the source branch's tip is when TFBuddy clones it.
-func TestTFCEvents_AutoModeRunsTheExactCommit(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
-	checkedOut := false
-	ts.MockGitRepo.EXPECT().CheckoutCommit("abcd12233").DoAndReturn(func(string) error {
-		checkedOut = true
-		return nil
-	})
-	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
-	ts.MockGitClient.EXPECT().CreateMergeRequestDiscussion(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS, gomock.Any()).
-		Return(ts.MockGitDisc, nil)
-	ts.MockApiClient.EXPECT().CreateRunFromSource(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(_ context.Context, o *tfc_api.ApiRunOptions) (*tfe.Run, error) {
-			if !checkedOut {
-				t.Error("the run was created before the commit was checked out")
-			}
-			return &tfe.Run{
-				ID:                   "run-1",
-				Workspace:            &tfe.Workspace{Name: "service-tfbuddy", Organization: &tfe.Organization{Name: "zapier-test"}},
-				ConfigurationVersion: &tfe.ConfigurationVersion{Speculative: true},
-			}, nil
-		})
-	task := mocks.NewMockRunPollingTask(ctrl)
-	task.EXPECT().Schedule(gomock.Any())
-	ts.MockStreamClient.EXPECT().NewTFRunPollingTask(gomock.Any(), time.Second).Return(task)
-	ts.MockGitClient.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).AnyTimes()
-	ts.InitTestSuite()
-
-	if _, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// When the clone does not contain the commit, for example because the branch
-// was force-pushed past it, nothing runs and every workspace fails.
-func TestTFCEvents_AutoModeCommitMissingFailsClosed(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
-	ts.MockGitRepo.EXPECT().CheckoutCommit("abcd12233").Return(errors.New("object not found"))
-	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
-	var statuses []vcs.WorkspaceStatus
-	ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(_ context.Context, s vcs.WorkspaceStatus) error {
-			statuses = append(statuses, s)
-			return nil
-		}).AnyTimes()
-	// No CreateRunFromSource, AddTags or SetClassStatus expectation: nothing
-	// may run or lock, and the class is not decided for a commit never planned.
-	ts.InitTestSuite()
-
-	_, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.ApplyAction).TriggerTFCEvents(context.Background())
-	if !errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "could not check out commit abcd12233") {
-		t.Fatalf("expected a permanent refusal, got %v", err)
-	}
-	if len(statuses) != 1 || statuses[0].State != vcs.CommitStateFailed || statuses[0].Action != "apply" {
-		t.Errorf("expected a failed apply status, got %+v", statuses)
+		t.Errorf("TFR/class = %+v, want skipped for the Manual Mode MR", last)
 	}
 }
 
 // An MR that stops fitting a class while TFBuddy decides an apply asks for a
-// Manual Mode plan: the commit's plans so far carried the class marker.
+// Manual Mode plan: the commit's plans so far carried TFR_CLASS.
 func TestTFCEvents_FallbackDuringApplyAsksForAReplan(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
 	ts.MockStreamClient.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).Return(true, nil)
 	ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
-	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{"services/api/prod/main-us-east-1/main.tf"}, tagsBotCommits)
+	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{amDir + "/main.tf"}, tagsBotCommits)
 	expectManualModeClass(t, ts, "fit none of tags-bot's Auto Mode classes")
 	ts.InitTestSuite()
 
 	replanner := &fakeReplanner{}
-	tCfg, _ := tfc_trigger.NewTFCTriggerConfig(&tfc_trigger.TFCTriggerOptions{
-		Action: tfc_trigger.ApplyAction, Branch: ts.MetaData.SourceBranch, CommitSHA: "abcd12233",
-		ProjectNameWithNamespace: ts.MetaData.ProjectNameNS, MergeRequestIID: 101,
-		TriggerSource: tfc_trigger.MergeRequestEventTrigger, VcsProvider: "gitlab", AutoModeApproval: true,
-	})
-	trigger := tfc_trigger.NewTFCTrigger(autoModeAppConfig(), ts.MockGitClient, ts.MockApiClient, ts.MockStreamClient, tCfg)
+	trigger := newApprovalTrigger(autoModeAppConfig(), ts, amSHA)
 	trigger.SetManualModeReplanner(replanner)
 	if _, err := trigger.TriggerTFCEvents(context.Background()); err == nil {
 		t.Fatal("an approval's apply of a Manual Mode MR must be refused")
 	}
-	if !slices.Equal(replanner.requests, []string{"zapier/tfbuddy!101@abcd12233"}) {
+	if !slices.Equal(replanner.requests, []string{"zapier/tfbuddy!101@" + amSHA}) {
 		t.Errorf("re-plan requests = %q, want one for the commit", replanner.requests)
+	}
+	if reqs := started(ts); len(reqs) != 0 {
+		t.Errorf("nothing may run, got %+v", reqs)
 	}
 }
 
@@ -795,7 +905,8 @@ func approvedBy(ctrl *gomock.Controller, ts *mocks.TestSuite, usernames ...strin
 
 // An approval bot may have approved an MR before it fell back to Manual Mode, and
 // as a code owner of the class files its approval alone can satisfy GitLab.
-// A `tfc apply` of a fallen-back MR needs a person's approval.
+// A `tfc apply` of a fallen-back MR needs a person's approval, and then runs
+// as a Manual Mode runner apply, without TFR_CLASS.
 func TestTFCEvents_FallenBackApplyNeedsAPerson(t *testing.T) {
 	withApprovers := strings.Replace(autoModeTargetConfig, "  classes:", "  automaticApprovers: [approver-bot]\n  classes:", 1)
 	for _, tt := range []struct {
@@ -820,41 +931,31 @@ func TestTFCEvents_FallenBackApplyNeedsAPerson(t *testing.T) {
 					statuses = append(statuses, s)
 					return nil
 				}).AnyTimes()
-			var message string
+			var rmd *runstream.TFRunMetadata
 			if tt.wantRun {
-				ts.MockApiClient.EXPECT().CreateRunFromSource(gomock.Any(), gomock.Any()).
-					DoAndReturn(func(_ context.Context, o *tfc_api.ApiRunOptions) (*tfe.Run, error) {
-						message = o.Message
-						return &tfe.Run{
-							ID:                   "run-1",
-							Workspace:            &tfe.Workspace{Name: "service-tfbuddy", Organization: &tfe.Organization{Name: "zapier-test"}},
-							ConfigurationVersion: &tfe.ConfigurationVersion{},
-						}, nil
-					})
+				rmd = captureRunnerRun(ctrl, ts, runner.ActionApply)
 			}
 			ts.InitTestSuite()
 
-			tCfg, _ := tfc_trigger.NewTFCTriggerConfig(&tfc_trigger.TFCTriggerOptions{
-				Action: tfc_trigger.ApplyAction, Branch: ts.MetaData.SourceBranch, CommitSHA: "abcd12233",
-				ProjectNameWithNamespace: ts.MetaData.ProjectNameNS, MergeRequestIID: 101,
-				TriggerSource: tfc_trigger.CommentTrigger, VcsProvider: "gitlab", AutoMergeSequence: 5,
-			})
-			triggered, err := tfc_trigger.NewTFCTrigger(autoModeAppConfig(), ts.MockGitClient, ts.MockApiClient, ts.MockStreamClient, tCfg).
-				TriggerTFCEvents(context.Background())
+			triggered, err := newApplyCommentTrigger(autoModeAppConfig(), ts, amSHA).TriggerTFCEvents(context.Background())
 			if !tt.wantRun {
 				if !errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "none of its approvals is from a person") {
 					t.Fatalf("expected the apply to be refused, got %v", err)
 				}
-				if len(statuses) != 1 || statuses[0].State != vcs.CommitStateFailed {
-					t.Errorf("expected a failed apply status, got %+v", statuses)
+				if len(statuses) != 1 || statuses[0].State != vcs.CommitStateFailed || statuses[0].StatusPrefix != runner.StatusPrefix {
+					t.Errorf("expected a failed TFR apply status, got %+v", statuses)
+				}
+				if reqs := started(ts); len(reqs) != 0 {
+					t.Errorf("nothing may run, got %+v", reqs)
 				}
 				return
 			}
 			if err != nil || len(triggered.Errored) != 0 {
 				t.Fatalf("expected the apply to run, got %v, %+v", err, triggered)
 			}
-			if message != "MR [!101]: MR Title" {
-				t.Errorf("run message = %q, want a Manual Mode apply", message)
+			expectManualModePipeline(t, ts, rmd)
+			if req := onlyPipeline(t, ts); req.Action != runner.ActionApply {
+				t.Errorf("expected a runner apply, got %+v", req)
 			}
 		})
 	}
@@ -862,16 +963,16 @@ func TestTFCEvents_FallenBackApplyNeedsAPerson(t *testing.T) {
 
 // A redelivered MR event dispatches no run again: its workspace dispatch claims
 // are taken. It keeps the class plans its first delivery began, and leaves
-// TFC/class alone, so the runs that delivery started still decide the class.
+// TFR/class alone, so the runs that delivery started still decide the class.
 func TestTFCEvents_RedeliveredClassPlanKeepsThePlans(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
-	ref := runstream.ClassPlanRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101, CommitSHA: "abcd12233"}
+	ref := runstream.ClassPlanRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101, CommitSHA: amSHA}
 	ts.MockStreamClient.EXPECT().BeginClassPlans(ref, "tags", []string{"service-tfbuddy"}, "delivery:delivery-1").Return(false, nil)
 	ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(gomock.Any()).Return(false, nil)
 	// The workspace was dispatched by the first delivery, so nothing is
 	// recorded for it, and no status is posted.
-	ts.MockStreamClient.EXPECT().RecordClassPlanResult(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	ts.MockStreamClient.EXPECT().RecordClassPlanResult(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 	ts.MockGitClient.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).Times(0)
 	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
 	ts.InitTestSuite()
@@ -883,6 +984,9 @@ func TestTFCEvents_RedeliveredClassPlanKeepsThePlans(t *testing.T) {
 	if len(triggered.Errored) != 0 || !slices.Equal(triggered.Executed, []string{"service-tfbuddy"}) {
 		t.Fatalf("expected the workspace to count as dispatched, got %+v", triggered)
 	}
+	if reqs := started(ts); len(reqs) != 0 {
+		t.Errorf("a redelivery starts no pipeline again, got %+v", reqs)
+	}
 }
 
 // An approval checked for one commit never applies another: when the MR's head
@@ -890,22 +994,198 @@ func TestTFCEvents_RedeliveredClassPlanKeepsThePlans(t *testing.T) {
 func TestTFCEvents_AutoModeApprovalRefusesAStaleCommit(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
-	ts.MockGitMR.EXPECT().GetHeadSHA().Return("ef567890a").AnyTimes()
+	ts.MockGitMR.EXPECT().GetHeadSHA().Return(amOldSHA).AnyTimes()
 	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
-	// No CreateRunFromSource, AddTags or status expectation: nothing may run,
-	// lock or report.
+	// No status expectation: nothing may run, lock or report.
 	ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).Times(0)
 	ts.InitTestSuite()
 
-	tCfg, _ := tfc_trigger.NewTFCTriggerConfig(&tfc_trigger.TFCTriggerOptions{
-		Action: tfc_trigger.ApplyAction, Branch: ts.MetaData.SourceBranch, CommitSHA: "abcd12233",
-		ProjectNameWithNamespace: ts.MetaData.ProjectNameNS, MergeRequestIID: 101,
-		TriggerSource: tfc_trigger.MergeRequestEventTrigger, VcsProvider: "gitlab", DeliveryID: "delivery-1", AutoModeApproval: true,
-	})
-	_, err := tfc_trigger.NewTFCTrigger(autoModeAppConfig(), ts.MockGitClient, ts.MockApiClient, ts.MockStreamClient, tCfg).
-		TriggerTFCEvents(context.Background())
+	_, err := newApprovalTrigger(autoModeAppConfig(), ts, amSHA).TriggerTFCEvents(context.Background())
 	if !errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "the MR's head is now ef567890") {
 		t.Fatalf("expected the stale approval's apply to be refused, got %v", err)
+	}
+	if reqs := started(ts); len(reqs) != 0 {
+		t.Errorf("nothing may run, got %+v", reqs)
+	}
+}
+
+// classPlans is a finished record of the head commit's tags class plans, all
+// passed, with changes or without.
+func classPlans(ts *mocks.TestSuite, hasChanges bool) *runstream.ClassPlanState {
+	return &runstream.ClassPlanState{
+		VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101, CommitSHA: amSHA, Class: "tags",
+		Finished: true, Reported: true, Trigger: "delivery:push-1",
+		Workspaces: map[string]*runstream.ClassPlanWorkspace{
+			"service-tfbuddy": {RunID: "tfr-123-400", Outcome: runstream.ClassPlanPassed, HasChanges: hasChanges},
+		},
+	}
+}
+
+func headClassPlanRef(ts *mocks.TestSuite) runstream.ClassPlanRef {
+	return runstream.ClassPlanRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101, CommitSHA: amSHA}
+}
+
+// The approval of an Auto Mode MR whose plans have changes starts the
+// tfr:apply pipeline through the same runner apply path as `tfc apply`: the
+// apply identity is checked, the workspace is locked for the MR, and the
+// pipeline gets TFR_CLASS. Its run metadata carries the class, so a failed
+// apply falls back and a successful one auto-merges.
+func TestTFCEvents_AutoModeApprovalAppliesThroughTheRunner(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+	ts.MockStreamClient.EXPECT().GetClassPlans(headClassPlanRef(ts)).Return(classPlans(ts, true), nil)
+	ts.MockGitClient.EXPECT().MergeMRAtSHA(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
+	rmd := captureRunnerRun(ctrl, ts, runner.ActionApply)
+	ts.InitTestSuite()
+
+	triggered, err := newApprovalTrigger(autoModeAppConfig(), ts, amSHA).TriggerTFCEvents(context.Background())
+	if err != nil || len(triggered.Errored) != 0 {
+		t.Fatalf("expected the apply to start, got %v, %+v", err, triggered)
+	}
+	req := onlyPipeline(t, ts)
+	if class, ok := classVariable(req); !ok || class != "tags" || !req.AutoMode || req.Action != runner.ActionApply || req.SHA != amSHA {
+		t.Errorf("apply pipeline = %+v with TFR_CLASS %q, want an Auto Mode apply of the head with TFR_CLASS=tags", req, class)
+	}
+	if holder := runnerFor(ts).locks.holder("zapier-test", "service-tfbuddy"); holder != runner.MRHolder(ts.MetaData.ProjectNameNS, 101) {
+		t.Errorf("runner lock holder = %q, want the MR", holder)
+	}
+	if rmd.ChangeClass != "tags" || rmd.Action != runner.ActionApply || rmd.AutoMergeGeneration != "delivery-1" {
+		t.Errorf("run metadata = %+v, want an Auto Mode apply in the approval's auto-merge generation", rmd)
+	}
+}
+
+// Without a separate apply identity, an Auto Mode apply is refused like any
+// runner apply, and the MR falls back so a person takes it over.
+func TestTFCEvents_AutoModeApprovalWithoutApplyIdentity(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+	runnerFor(ts).applyErr = runner.ErrNoApplyIdentity
+	ts.MockStreamClient.EXPECT().GetClassPlans(headClassPlanRef(ts)).Return(classPlans(ts, true), nil)
+	ts.MockStreamClient.EXPECT().MarkAutoModeManual(gomock.Any(), "its apply of `service-tfbuddy` could not be started").Return(true, nil)
+	ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
+	expectManualModeClass(t, ts, "its apply of `service-tfbuddy` could not be started")
+	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
+	ts.InitTestSuite()
+
+	replanner := &fakeReplanner{}
+	trigger := newApprovalTrigger(autoModeAppConfig(), ts, amSHA)
+	trigger.SetManualModeReplanner(replanner)
+	triggered, err := trigger.TriggerTFCEvents(context.Background())
+	if err != nil || len(triggered.Errored) != 1 {
+		t.Fatalf("expected the apply to be refused for its workspace, got %v, %+v", err, triggered)
+	}
+	if reqs := started(ts); len(reqs) != 0 {
+		t.Errorf("nothing may run, got %+v", reqs)
+	}
+	if holder := runnerFor(ts).locks.holder("zapier-test", "service-tfbuddy"); holder != "" {
+		t.Errorf("a refused apply takes no lock, got %q", holder)
+	}
+	if !slices.Equal(replanner.requests, []string{"zapier/tfbuddy!101@" + amSHA}) {
+		t.Errorf("re-plan requests = %q, want one for the head", replanner.requests)
+	}
+}
+
+// An approved Auto Mode MR whose class plans all passed without changes has
+// no TFR/apply status and nothing to apply: TFBuddy merges it, at its head,
+// once the runner's apply check says it is approved there.
+func TestTFCEvents_AutoModeApprovalMergesAnMRWithoutChanges(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+	ts.MockStreamClient.EXPECT().GetClassPlans(headClassPlanRef(ts)).Return(classPlans(ts, false), nil)
+	ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(runstream.WorkspaceDispatchClaim{
+		VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101, CommitSHA: amSHA,
+		Action: "merge", Trigger: "delivery:delivery-1",
+	}).Return(true, nil)
+	var comments []string
+	ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ int, _, msg string) error {
+			comments = append(comments, msg)
+			return nil
+		})
+	ts.MockGitClient.EXPECT().MergeMRAtSHA(gomock.Any(), 101, ts.MetaData.ProjectNameNS, amSHA).Return(nil)
+	// Nothing is planned, locked or applied.
+	ts.MockStreamClient.EXPECT().BeginAutoMergeApply(gomock.Any(), gomock.Any()).Times(0)
+	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
+	ts.InitTestSuite()
+
+	triggered, err := newApprovalTrigger(autoModeAppConfig(), ts, amSHA).TriggerTFCEvents(context.Background())
+	if err != nil || len(triggered.Errored) != 0 || len(triggered.Executed) != 0 {
+		t.Fatalf("expected the MR to merge without an apply, got %v, %+v", err, triggered)
+	}
+	if reqs := started(ts); len(reqs) != 0 {
+		t.Errorf("nothing may run, got %+v", reqs)
+	}
+	if heads := runnerFor(ts).approvedHeads; !slices.Equal(heads, []string{"zapier/tfbuddy!101@" + amSHA}) {
+		t.Errorf("approved-head checks = %q, want one for the head", heads)
+	}
+	if holder := runnerFor(ts).locks.holder("zapier-test", "service-tfbuddy"); holder != "" {
+		t.Errorf("a merge without an apply takes no lock, got %q", holder)
+	}
+	if len(comments) != 1 || !strings.Contains(comments[0], "passed without changes, so there is nothing to apply") {
+		t.Errorf("expected one merge comment, got %q", comments)
+	}
+}
+
+// The merge of an MR without changes is refused, and nothing is applied,
+// when the runner's apply check does not pass, when a redelivery of the same
+// approval already merged it, or when the target branch changed the
+// workspace's paths since the MR's branch diverged.
+func TestTFCEvents_AutoModeMergeWithoutChangesIsRefused(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// setup registers what the case needs before InitTestSuite.
+		setup   func(t *testing.T, ts *mocks.TestSuite)
+		wantErr string
+	}{
+		{
+			name: "not approved at the head",
+			setup: func(_ *testing.T, ts *mocks.TestSuite) {
+				runnerFor(ts).approvedHeadErr = fmt.Errorf("merge request !101 is %w at abcd1223: %w", runner.ErrNotApproved, runner.ErrRefused)
+			},
+			wantErr: "is not approved at abcd1223",
+		},
+		{
+			name: "a redelivered approval",
+			setup: func(_ *testing.T, ts *mocks.TestSuite) {
+				ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(gomock.Any()).Return(false, nil)
+			},
+		},
+		{
+			name: "the target branch changed the workspace",
+			setup: func(t *testing.T, ts *mocks.TestSuite) {
+				ts.MockGitRepo.EXPECT().GetModifiedFileNamesBetweenCommits(ts.MetaData.CommonSHA, ts.MetaData.TargetBranch).
+					Return([]string{amDir + "/main.tf"}, nil)
+				ts.MockStreamClient.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).Return(true, nil)
+				ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
+				expectManualModeClass(t, ts, "the target branch changed the paths of `service-tfbuddy`")
+			},
+			wantErr: "the target branch changed the paths of `service-tfbuddy`",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+			ts.MockStreamClient.EXPECT().GetClassPlans(headClassPlanRef(ts)).Return(classPlans(ts, false), nil)
+			ts.MockGitClient.EXPECT().MergeMRAtSHA(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			tt.setup(t, ts)
+			expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
+			ts.InitTestSuite()
+
+			replanner := &fakeReplanner{}
+			trigger := newApprovalTrigger(autoModeAppConfig(), ts, amSHA)
+			trigger.SetManualModeReplanner(replanner)
+			_, err := trigger.TriggerTFCEvents(context.Background())
+			switch {
+			case tt.wantErr == "" && err != nil:
+				t.Fatalf("expected nothing to happen, got %v", err)
+			case tt.wantErr != "" && (!errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), tt.wantErr)):
+				t.Fatalf("expected the merge to be refused with %q, got %v", tt.wantErr, err)
+			}
+			if reqs := started(ts); len(reqs) != 0 {
+				t.Errorf("nothing may run, got %+v", reqs)
+			}
+		})
 	}
 }
 
@@ -915,12 +1195,13 @@ func TestTFCEvents_AutoModeApprovalRefusesAStaleCommit(t *testing.T) {
 func TestTFCEvents_AutoModeApplyThatCannotStartFallsBack(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+	runnerFor(ts).startErr = errors.New("GitLab is down")
 	mrRef := runstream.AutoModeMRRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101}
 	ts.MockStreamClient.EXPECT().MarkAutoModeManual(mrRef, "its apply of `service-tfbuddy` could not be started").Return(true, nil)
 	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
 	ts.MockGitClient.EXPECT().CreateMergeRequestDiscussion(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS, gomock.Any()).
 		Return(ts.MockGitDisc, nil)
-	ts.MockApiClient.EXPECT().CreateRunFromSource(gomock.Any(), gomock.Any()).Return(nil, errors.New("TFC is down"))
+	ts.MockGitClient.EXPECT().AddMergeRequestDiscussionReply(gomock.Any(), 101, ts.MetaData.ProjectNameNS, "201", gomock.Any()).Return(nil, nil)
 	expectManualModeClass(t, ts, "its apply of `service-tfbuddy` could not be started")
 	var comments []string
 	ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).
@@ -940,7 +1221,7 @@ func TestTFCEvents_AutoModeApplyThatCannotStartFallsBack(t *testing.T) {
 	if len(triggered.Errored) != 1 {
 		t.Fatalf("expected the apply to fail to start, got %+v", triggered)
 	}
-	if !slices.Equal(replanner.requests, []string{"zapier/tfbuddy!101@abcd12233"}) {
+	if !slices.Equal(replanner.requests, []string{"zapier/tfbuddy!101@" + amSHA}) {
 		t.Errorf("re-plan requests = %q, want one for the commit", replanner.requests)
 	}
 	if len(comments) != 1 || !strings.Contains(comments[0], "now runs in Manual Mode because its apply of `service-tfbuddy` could not be started") {
@@ -956,25 +1237,21 @@ func TestTFCEvents_RetargetedFallenBackMRNeedsAPerson(t *testing.T) {
 	a := mocks.NewMockMRAuthor(ctrl)
 	a.EXPECT().GetUsername().Return("tags-bot").AnyTimes()
 	ts.MockGitMR.EXPECT().GetAuthor().Return(a).AnyTimes()
-	ts.MockGitMR.EXPECT().GetHeadSHA().Return("abcd12233").AnyTimes()
+	ts.MockGitMR.EXPECT().GetHeadSHA().Return(amSHA).AnyTimes()
 	defaultBranch(ctrl, ts.MockGitClient, "trunk")
 	withApprovers := strings.Replace(autoModeTargetConfig, "  classes:", "  automaticApprovers: [approver-bot]\n  classes:", 1)
 	ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, ".tfbuddy.yaml", "trunk").Return([]byte(withApprovers), nil).AnyTimes()
 	ts.MockStreamClient.EXPECT().IsAutoModeManual(gomock.Any()).Return(true, "a plan failed", nil)
 	approvedBy(ctrl, ts, "approver-bot")
 	ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-	// No CreateRunFromSource expectation: nothing may run.
 	ts.InitTestSuite()
 
-	tCfg, _ := tfc_trigger.NewTFCTriggerConfig(&tfc_trigger.TFCTriggerOptions{
-		Action: tfc_trigger.ApplyAction, Branch: ts.MetaData.SourceBranch, CommitSHA: "abcd12233",
-		ProjectNameWithNamespace: ts.MetaData.ProjectNameNS, MergeRequestIID: 101,
-		TriggerSource: tfc_trigger.CommentTrigger, VcsProvider: "gitlab", AutoMergeSequence: 5,
-	})
-	_, err := tfc_trigger.NewTFCTrigger(autoModeAppConfig(), ts.MockGitClient, ts.MockApiClient, ts.MockStreamClient, tCfg).
-		TriggerTFCEvents(context.Background())
+	_, err := newApplyCommentTrigger(autoModeAppConfig(), ts, amSHA).TriggerTFCEvents(context.Background())
 	if !errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "none of its approvals is from a person") {
 		t.Fatalf("expected the retargeted MR's apply to be refused, got %v", err)
+	}
+	if reqs := started(ts); len(reqs) != 0 {
+		t.Errorf("nothing may run, got %+v", reqs)
 	}
 }
 
@@ -986,17 +1263,18 @@ func TestTFCEvents_AutoModeRefusesAnOldCommit(t *testing.T) {
 		t.Run(action.String(), func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
-			ts.MockGitMR.EXPECT().GetHeadSHA().Return("ef567890a").AnyTimes()
+			ts.MockGitMR.EXPECT().GetHeadSHA().Return(amOldSHA).AnyTimes()
 			expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
 			ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-			// No CreateRunFromSource, AddTags or class expectation: nothing may
-			// run, lock or begin class plans.
 			ts.MockStreamClient.EXPECT().BeginClassPlans(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 			ts.InitTestSuite()
 
 			_, err := newAutoModeTrigger(autoModeAppConfig(), ts, action).TriggerTFCEvents(context.Background())
 			if !errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "the MR's head is now ef567890") {
 				t.Fatalf("expected the old commit to be refused, got %v", err)
+			}
+			if reqs := started(ts); len(reqs) != 0 {
+				t.Errorf("nothing may run, got %+v", reqs)
 			}
 		})
 	}
@@ -1005,18 +1283,18 @@ func TestTFCEvents_AutoModeRefusesAnOldCommit(t *testing.T) {
 // A redelivered MR event whose first delivery finished the class without
 // reporting it, because no workspace started, reports it: no run event will.
 // A report that fails again is retried. (Had the first delivery recorded its
-// fallback, the redelivery would plan in Manual Mode, which sets TFC/class
+// fallback, the redelivery would plan in Manual Mode, which sets TFR/class
 // to skipped by itself.)
 func TestTFCEvents_RedeliveryReportsAnUnreportedClass(t *testing.T) {
 	for _, statusFails := range []bool{false, true} {
 		t.Run(fmt.Sprintf("status write fails %v", statusFails), func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
-			ref := runstream.ClassPlanRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101, CommitSHA: "abcd12233"}
+			ref := headClassPlanRef(ts)
 			finished := &runstream.ClassPlanState{
-				VcsProvider: "gitlab", Project: ref.Project, MergeRequest: 101, CommitSHA: "abcd12233", Class: "tags",
+				VcsProvider: "gitlab", Project: ref.Project, MergeRequest: 101, CommitSHA: amSHA, Class: "tags",
 				Finished: true, Trigger: "delivery:delivery-1",
-				Workspaces: map[string]*runstream.ClassPlanWorkspace{"service-tfbuddy": {Outcome: runstream.ClassPlanFailed, Detail: "did not plan: TFC is down"}},
+				Workspaces: map[string]*runstream.ClassPlanWorkspace{"service-tfbuddy": {Outcome: runstream.ClassPlanFailed, Detail: "did not plan: GitLab is down"}},
 			}
 			ts.MockStreamClient.EXPECT().BeginClassPlans(ref, "tags", []string{"service-tfbuddy"}, "delivery:delivery-1").Return(false, nil)
 			ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(gomock.Any()).Return(false, nil)
@@ -1033,7 +1311,7 @@ func TestTFCEvents_RedeliveryReportsAnUnreportedClass(t *testing.T) {
 			}
 			ts.MockGitClient.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.ClassStatus) error {
 				if s.State != vcs.CommitStateFailed || !strings.Contains(s.Description, "service-tfbuddy did not pass") {
-					t.Errorf("TFC/class = %+v, want failed for the workspace that did not plan", s)
+					t.Errorf("TFR/class = %+v, want failed for the workspace that did not plan", s)
 				}
 				return statusErr
 			})
@@ -1066,7 +1344,7 @@ func TestFallBackToManualMode_RetriesTheMark(t *testing.T) {
 	)
 	gl.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.ClassStatus) error {
 		if s.State != vcs.CommitStateSkipped {
-			t.Errorf("TFC/class = %+v, want skipped", s)
+			t.Errorf("TFR/class = %+v, want skipped", s)
 		}
 		return nil
 	})
@@ -1101,94 +1379,51 @@ func TestTFCEvents_FallbackOfARemovedAuthorNeedsAPerson(t *testing.T) {
 			expectMR(ctrl, ts, "tags-bot", tt.config, []string{autoModeTagsFile}, nil)
 			approvedBy(ctrl, ts, "approver-bot")
 			ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-			// No CreateRunFromSource expectation: nothing may run.
 			ts.InitTestSuite()
 
-			tCfg, _ := tfc_trigger.NewTFCTriggerConfig(&tfc_trigger.TFCTriggerOptions{
-				Action: tfc_trigger.ApplyAction, Branch: ts.MetaData.SourceBranch, CommitSHA: "abcd12233",
-				ProjectNameWithNamespace: ts.MetaData.ProjectNameNS, MergeRequestIID: 101,
-				TriggerSource: tfc_trigger.CommentTrigger, VcsProvider: "gitlab", AutoMergeSequence: 5,
-			})
-			_, err := tfc_trigger.NewTFCTrigger(autoModeAppConfig(), ts.MockGitClient, ts.MockApiClient, ts.MockStreamClient, tCfg).
-				TriggerTFCEvents(context.Background())
+			_, err := newApplyCommentTrigger(autoModeAppConfig(), ts, amSHA).TriggerTFCEvents(context.Background())
 			if !errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("expected the apply to be refused with %q, got %v", tt.wantErr, err)
+			}
+			if reqs := started(ts); len(reqs) != 0 {
+				t.Errorf("nothing may run, got %+v", reqs)
 			}
 		})
 	}
 }
 
 // An Auto Mode author's fallen-back MR is still pushed to by automation, so
-// its Manual Mode apply runs exactly the commit a person approved, not the
-// source branch's tip, and refuses a commit that is no longer the head.
-func TestTFCEvents_FallenBackApplyRunsTheExactCommit(t *testing.T) {
-	for _, tt := range []struct {
-		name, head string
-		wantRun    bool
-	}{
-		{name: "the head commit", head: "abcd12233", wantRun: true},
-		{name: "an older commit", head: "ef567890a"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
-			ts.MockGitMR.EXPECT().GetHeadSHA().Return(tt.head).AnyTimes()
-			ts.MockStreamClient.EXPECT().IsAutoModeManual(gomock.Any()).Return(true, "a plan failed", nil)
-			checkedOut := false
-			if tt.wantRun {
-				ts.MockGitRepo.EXPECT().CheckoutCommit("abcd12233").DoAndReturn(func(string) error {
-					checkedOut = true
-					return nil
-				})
-				ts.MockApiClient.EXPECT().CreateRunFromSource(gomock.Any(), gomock.Any()).
-					DoAndReturn(func(_ context.Context, o *tfc_api.ApiRunOptions) (*tfe.Run, error) {
-						if !checkedOut {
-							t.Error("the apply was created before the approved commit was checked out")
-						}
-						return &tfe.Run{
-							ID:                   "run-1",
-							Workspace:            &tfe.Workspace{Name: "service-tfbuddy", Organization: &tfe.Organization{Name: "zapier-test"}},
-							ConfigurationVersion: &tfe.ConfigurationVersion{},
-						}, nil
-					})
-			}
-			expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
-			approvedBy(ctrl, ts, "alice")
-			ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-			ts.InitTestSuite()
+// its Manual Mode apply refuses a commit that is no longer the head: the
+// approvals are the head's.
+func TestTFCEvents_FallenBackApplyRefusesAnOlderCommit(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+	ts.MockGitMR.EXPECT().GetHeadSHA().Return(amSHA).AnyTimes()
+	ts.MockStreamClient.EXPECT().IsAutoModeManual(gomock.Any()).Return(true, "a plan failed", nil)
+	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
+	approvedBy(ctrl, ts, "alice")
+	ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	ts.InitTestSuite()
 
-			tCfg, _ := tfc_trigger.NewTFCTriggerConfig(&tfc_trigger.TFCTriggerOptions{
-				Action: tfc_trigger.ApplyAction, Branch: ts.MetaData.SourceBranch, CommitSHA: "abcd12233",
-				ProjectNameWithNamespace: ts.MetaData.ProjectNameNS, MergeRequestIID: 101,
-				TriggerSource: tfc_trigger.CommentTrigger, VcsProvider: "gitlab", AutoMergeSequence: 5,
-			})
-			triggered, err := tfc_trigger.NewTFCTrigger(autoModeAppConfig(), ts.MockGitClient, ts.MockApiClient, ts.MockStreamClient, tCfg).
-				TriggerTFCEvents(context.Background())
-			if !tt.wantRun {
-				if !errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "the MR's head is now ef567890") {
-					t.Fatalf("expected the older commit to be refused, got %v", err)
-				}
-				return
-			}
-			if err != nil || len(triggered.Errored) != 0 {
-				t.Fatalf("expected the apply to run, got %v, %+v", err, triggered)
-			}
-		})
+	_, err := newApplyCommentTrigger(autoModeAppConfig(), ts, amOldSHA).TriggerTFCEvents(context.Background())
+	if !errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "the MR's head is now abcd1223") {
+		t.Fatalf("expected the older commit to be refused, got %v", err)
+	}
+	if reqs := started(ts); len(reqs) != 0 {
+		t.Errorf("nothing may run, got %+v", reqs)
 	}
 }
 
 // The plans of an MR that fell back while its author was an Auto Mode author
-// keep the exact-commit guarantee after the author is removed from the
-// config: a delayed plan of an older commit plans that commit, not the source
-// branch's tip. A mark that cannot be read does not block a plan.
-func TestTFCEvents_FallbackOfARemovedAuthorPlansTheExactCommit(t *testing.T) {
+// stay Manual Mode plans after the author is removed from the config, and
+// TFR/class says why. A mark that cannot be read does not block a plan.
+func TestTFCEvents_FallbackOfARemovedAuthorPlansWithoutAClass(t *testing.T) {
 	withoutAuthor := strings.Replace(autoModeTargetConfig, "username: tags-bot", "username: other-bot", 1)
 	for _, tt := range []struct {
-		name         string
-		readErr      error
-		wantCheckout bool
+		name    string
+		readErr error
 	}{
-		{name: "fallback recorded", wantCheckout: true},
+		{name: "fallback recorded"},
 		{name: "fallback unreadable", readErr: errors.New("nats: timeout")},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1196,27 +1431,17 @@ func TestTFCEvents_FallbackOfARemovedAuthorPlansTheExactCommit(t *testing.T) {
 			ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
 			ts.MockStreamClient.EXPECT().IsAutoModeManual(runstream.AutoModeMRRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101}).
 				Return(tt.readErr == nil, "a plan failed", tt.readErr)
-			checkedOut := false
-			ts.MockGitRepo.EXPECT().CheckoutCommit("abcd12233").DoAndReturn(func(string) error {
-				checkedOut = true
-				return nil
-			}).MaxTimes(1)
-			if tt.wantCheckout {
+			if tt.readErr == nil {
 				expectManualModeClass(t, ts, "a plan failed")
 			}
 			expectMR(ctrl, ts, "tags-bot", withoutAuthor, []string{autoModeTagsFile}, nil)
-			opts, _ := capturePlanRun(ctrl, ts)
+			rmd := capturePlanRun(ctrl, ts)
 			ts.InitTestSuite()
 
 			if _, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			if checkedOut != tt.wantCheckout {
-				t.Errorf("checked out the commit = %v, want %v", checkedOut, tt.wantCheckout)
-			}
-			if opts.Message != "MR [!101]: MR Title" {
-				t.Errorf("run message = %q, want a Manual Mode plan", opts.Message)
-			}
+			expectManualModePipeline(t, ts, rmd)
 		})
 	}
 }
@@ -1274,8 +1499,8 @@ func TestTFCEvents_AllowedChangesAndRequiredFiles(t *testing.T) {
 	withoutChecks := strings.Replace(strings.Replace(renovateTargetConfig,
 		"      allowedChanges: [\"module.*.source\", \"module.*.version\", \"terraform.required_providers.*.version\"]\n", "", 1),
 		"      requiredFiles: [\".terraform.lock.hcl\"]\n", "", 1)
-	mainTF := vcs.ChangedFile{OldPath: "main.tf", NewPath: "main.tf"}
-	lockFile := vcs.ChangedFile{OldPath: ".terraform.lock.hcl", NewPath: ".terraform.lock.hcl"}
+	mainTF := vcs.ChangedFile{OldPath: amDir + "/main.tf", NewPath: amDir + "/main.tf"}
+	lockFile := vcs.ChangedFile{OldPath: amDir + "/.terraform.lock.hcl", NewPath: amDir + "/.terraform.lock.hcl"}
 	for _, tt := range []struct {
 		name   string
 		config string
@@ -1290,18 +1515,18 @@ func TestTFCEvents_AllowedChangesAndRequiredFiles(t *testing.T) {
 			files: []vcs.ChangedFile{mainTF, lockFile}},
 		{name: "a comment", head: strings.Replace(renovateBaseTF, `bucket = "logs"`, "bucket = \"logs\" # access logs", 1)},
 		{name: "ignore_changes = all", head: strings.Replace(renovateBaseTF, "prevent_destroy = true", "prevent_destroy = true\n    ignore_changes = all", 1),
-			wantReason: "but it adds `resource.aws_s3_bucket.logs.lifecycle.ignore_changes` in `main.tf`, which the class does not allow"},
+			wantReason: "but it adds `resource.aws_s3_bucket.logs.lifecycle.ignore_changes` in `" + amDir + "/main.tf`, which the class does not allow"},
 		{name: "removing prevent_destroy", head: strings.Replace(renovateBaseTF, "prevent_destroy = true", "", 1),
-			wantReason: "but it removes `resource.aws_s3_bucket.logs.lifecycle.prevent_destroy` in `main.tf`"},
+			wantReason: "but it removes `resource.aws_s3_bucket.logs.lifecycle.prevent_destroy` in `" + amDir + "/main.tf`"},
 		{name: `adding data "external"`, head: renovateBaseTF + "\ndata \"external\" \"x\" {\n  program = [\"sh\"]\n}\n",
-			wantReason: "but it adds the block `data.external.x` in `main.tf`"},
+			wantReason: "but it adds the block `data.external.x` in `" + amDir + "/main.tf`"},
 		{name: "a new file", head: renovateBaseTF,
-			files:      []vcs.ChangedFile{{OldPath: "extra.tf", NewPath: "extra.tf", New: true}},
-			wantReason: "but it adds the file `extra.tf`"},
+			files:      []vcs.ChangedFile{{OldPath: amDir + "/extra.tf", NewPath: amDir + "/extra.tf", New: true}},
+			wantReason: "but it adds the file `" + amDir + "/extra.tf`"},
 		{name: "a missing lock file", head: strings.Replace(renovateBaseTF, `"1.2.3"`, `"1.3.0"`, 1), noLock: true,
-			wantReason: "but workspace service-tfbuddy has no `.terraform.lock.hcl` at commit abcd1223"},
+			wantReason: "but workspace service-tfbuddy has no `" + amDir + "/.terraform.lock.hcl` at commit abcd1223"},
 		{name: "a parse error", head: renovateBaseTF + "\nresource \"x\" {\n",
-			wantReason: "but it changes `main.tf`, which cannot be parsed"},
+			wantReason: "but it changes `" + amDir + "/main.tf`, which cannot be parsed"},
 		{name: "a class without either field is unchanged", config: withoutChecks,
 			head: strings.Replace(renovateBaseTF, "prevent_destroy = true", "prevent_destroy = true\n    ignore_changes = all", 1)},
 	} {
@@ -1325,15 +1550,15 @@ func TestTFCEvents_AllowedChangesAndRequiredFiles(t *testing.T) {
 				ts.MockGitClient.EXPECT().GetMergeRequestChanges(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 			} else {
 				ts.MockGitClient.EXPECT().GetMergeRequestChanges(gomock.Any(), 101, ts.MetaData.ProjectNameNS).
-					Return(&vcs.MRChanges{BaseSHA: "base1", HeadSHA: "abcd12233", Files: files}, nil).MaxTimes(1)
+					Return(&vcs.MRChanges{BaseSHA: "base1", HeadSHA: amSHA, Files: files}, nil).MaxTimes(1)
 				var lockErr error
 				if tt.noLock {
 					lockErr = utils.CreatePermanentError(errors.New("404 File Not Found"))
 				}
-				ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, ".terraform.lock.hcl", "abcd12233").
+				ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, amDir+"/.terraform.lock.hcl", amSHA).
 					Return([]byte("# lock"), lockErr).MaxTimes(1)
-				ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, "main.tf", "base1").Return([]byte(renovateBaseTF), nil).AnyTimes()
-				ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, "main.tf", "abcd12233").Return([]byte(tt.head), nil).AnyTimes()
+				ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, amDir+"/main.tf", "base1").Return([]byte(renovateBaseTF), nil).AnyTimes()
+				ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, amDir+"/main.tf", amSHA).Return([]byte(tt.head), nil).AnyTimes()
 			}
 			if tt.wantReason != "" {
 				expectManualModeClass(t, ts, tt.wantReason)
@@ -1341,15 +1566,16 @@ func TestTFCEvents_AllowedChangesAndRequiredFiles(t *testing.T) {
 				ts.MockGitClient.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 			}
 			expectMR(ctrl, ts, "renovate-bot", config, paths, renovateCommits)
-			opts, _ := capturePlanRun(ctrl, ts)
+			capturePlanRun(ctrl, ts)
 			ts.InitTestSuite()
 
 			if _, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 			wantClass := tt.wantReason == ""
-			if gotClass := strings.Contains(opts.Message, "[tfbuddy-class=renovate-safe-plan]"); gotClass != wantClass {
-				t.Errorf("run message = %q, want the class marker %v", opts.Message, wantClass)
+			class, gotClass := classVariable(onlyPipeline(t, ts))
+			if gotClass != wantClass || (wantClass && class != "renovate-safe-plan") {
+				t.Errorf("TFR_CLASS = %q (%v), want renovate-safe-plan %v", class, gotClass, wantClass)
 			}
 		})
 	}
@@ -1360,16 +1586,16 @@ func TestTFCEvents_AllowedChangesAndRequiredFiles(t *testing.T) {
 func TestTFCEvents_AllowedChangesWaitForTheDiff(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
-	ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, ".terraform.lock.hcl", "abcd12233").Return([]byte("# lock"), nil)
+	ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, amDir+"/.terraform.lock.hcl", amSHA).Return([]byte("# lock"), nil)
 	ts.MockGitClient.EXPECT().GetMergeRequestChanges(gomock.Any(), 101, ts.MetaData.ProjectNameNS).
-		Return(&vcs.MRChanges{BaseSHA: "base1", HeadSHA: "0ld0ld0ld", Files: []vcs.ChangedFile{{OldPath: "main.tf", NewPath: "main.tf"}}}, nil)
+		Return(&vcs.MRChanges{BaseSHA: "base1", HeadSHA: amOldSHA, Files: []vcs.ChangedFile{{OldPath: amDir + "/main.tf", NewPath: amDir + "/main.tf"}}}, nil)
 	ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	ts.MockStreamClient.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).Times(0)
-	expectMR(ctrl, ts, "renovate-bot", renovateTargetConfig, []string{"main.tf"}, renovateCommits)
+	expectMR(ctrl, ts, "renovate-bot", renovateTargetConfig, []string{amDir + "/main.tf"}, renovateCommits)
 	ts.InitTestSuite()
 
 	_, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background())
-	if err == nil || errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "the MR's diff is for commit 0ld0ld0l") {
+	if err == nil || errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "the MR's diff is for commit ef567890") {
 		t.Fatalf("expected a retryable error until the diff is updated, got %v", err)
 	}
 }

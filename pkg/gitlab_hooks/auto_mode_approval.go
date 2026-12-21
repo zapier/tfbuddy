@@ -25,9 +25,13 @@ const autoModeApprovalAction = "approved"
 // start an apply. Its argument is the reason.
 const autoModeApplyBlockedMessage = ":no_entry: Auto Mode did not apply this MR on approval: %s. Nothing was applied. Once that is resolved, approve the MR again or comment `tfc apply`."
 
-// processAutoModeApproval starts the `tfc apply` path for an Auto Mode merge request
-// once it is approved. Every other merge request, and every Auto Mode merge
-// request while Auto Mode is off, is left to the normal flow without a comment.
+// processAutoModeApproval starts the runner apply path that `tfc apply` uses
+// for an Auto Mode merge request once it is approved: the same lock, apply
+// branch, apply identity and statuses, then auto-merge once every workspace
+// applied. An MR whose class plans all passed without changes has nothing to
+// apply, and the trigger merges it instead. Every other merge request, and
+// every Auto Mode merge request while Auto Mode or runner mode is off, is
+// left to the normal flow without a comment.
 func (w *GitlabEventWorker) processAutoModeApproval(ctx context.Context, msg *MergeRequestEventMsg) error {
 	ctx, span := otel.Tracer("GitlabHandler").Start(ctx, "processAutoModeApproval")
 	defer span.End()
@@ -36,8 +40,8 @@ func (w *GitlabEventWorker) processAutoModeApproval(ctx context.Context, msg *Me
 	proj := event.Project.PathWithNamespace
 	mrIID := event.ObjectAttributes.IID
 	headSHA := event.ObjectAttributes.LastCommit.ID
-	if !w.cfg.AutoModeEnabled {
-		log.Debug().Str("project", proj).Int("mergeRequestID", mrIID).Msg("Auto Mode is disabled, ignoring approval")
+	if !w.cfg.AutoModeEnabled || !w.cfg.RunnerEnabled {
+		log.Debug().Str("project", proj).Int("mergeRequestID", mrIID).Msg("Auto Mode or runner mode is disabled, ignoring approval")
 		return nil
 	}
 
@@ -54,7 +58,7 @@ func (w *GitlabEventWorker) processAutoModeApproval(ctx context.Context, msg *Me
 			Msg("ignoring an approval of a commit that is no longer the MR's head")
 		return nil
 	}
-	class, autoMode, err := tfc_trigger.AutoModeClassForMR(ctx, w.cfg, w.gl, w.runstream, w.replanner, proj, mr)
+	class, autoMode, err := tfc_trigger.AutoModeClassForMR(ctx, w.autoModeDeps(), proj, mr)
 	if err != nil {
 		return err
 	}
@@ -114,7 +118,7 @@ const autoModeTakeoverReason = "a person commented `tfc apply` while the Auto Mo
 // When the Auto Mode gate passes, the apply runs in Auto Mode, like one an
 // approval starts. When it does not, the person who commented takes the MR
 // over: it falls back to Manual Mode until it merges, so the apply that
-// follows is a Manual Mode apply, without the class marker, and like any
+// follows is a Manual Mode apply, without TFR_CLASS, and like any
 // fallen-back MR's it needs a person's approval. A person can always fix and
 // apply an MR that automation could not.
 //
@@ -122,7 +126,7 @@ const autoModeTakeoverReason = "a person commented `tfc apply` while the Auto Mo
 // cannot be recorded: the apply must then not run, since it would run in
 // Auto Mode past a gate that refused it.
 func (w *GitlabEventWorker) takeOverAutoModeMR(ctx context.Context, proj string, mrIID int) error {
-	if !w.cfg.AutoModeEnabled {
+	if !w.cfg.AutoModeEnabled || !w.cfg.RunnerEnabled {
 		return nil
 	}
 	ctx, span := otel.Tracer("GitlabHandler").Start(ctx, "takeOverAutoModeMR")
@@ -132,7 +136,7 @@ func (w *GitlabEventWorker) takeOverAutoModeMR(ctx context.Context, proj string,
 	if err != nil {
 		return fmt.Errorf("could not read MergeRequest data from VCS API: %w", err)
 	}
-	class, autoMode, err := tfc_trigger.AutoModeClassForMR(ctx, w.cfg, w.gl, w.runstream, w.replanner, proj, mr)
+	class, autoMode, err := tfc_trigger.AutoModeClassForMR(ctx, w.autoModeDeps(), proj, mr)
 	if err != nil {
 		return fmt.Errorf("could not decide whether this MR runs in Auto Mode: %w", err)
 	}
@@ -146,9 +150,7 @@ func (w *GitlabEventWorker) takeOverAutoModeMR(ctx context.Context, proj string,
 	}
 	log.Info().Str("project", proj).Int("mergeRequestID", mrIID).Str("class", class).Str("reason", reason).
 		Msg("a person took over an Auto Mode MR with `tfc apply`")
-	return tfc_trigger.FallBackToManualMode(ctx, tfc_trigger.AutoModeDeps{
-		AppCfg: w.cfg, GL: w.gl, TFC: w.tfc, RS: w.runstream, Replanner: w.replanner,
-	}, tfc_trigger.ManualModeFallback{
+	return tfc_trigger.FallBackToManualMode(ctx, w.autoModeDeps(), tfc_trigger.ManualModeFallback{
 		Project:         proj,
 		MergeRequestIID: mrIID,
 		CommitSHA:       mr.GetHeadSHA(),
@@ -285,7 +287,7 @@ func (w *GitlabEventWorker) requiredJobsBlocker(ctx context.Context, proj string
 }
 
 // classPlansBlocker returns why the recorded class plans of the head commit do
-// not allow an Auto Mode apply with class, or "". TFC/class on GitLab is only
+// not allow an Auto Mode apply with class, or "". TFR/class on GitLab is only
 // what TFBuddy last wrote there: a write that failed, or a late one from plans
 // that were begun again since, can leave it green. The recorded plans are the
 // result it reports, so the gate reads them too.
@@ -307,15 +309,16 @@ func (w *GitlabEventWorker) classPlansBlocker(proj string, mrIID int, headSHA, c
 }
 
 // planStatusBlocker returns why TFBuddy's statuses on the head commit do not
-// allow an Auto Mode apply, or "". Every TFC/plan/<workspace> status must be
-// green, and TFC/class must have passed. Only statuses that tfbuddy, TFBuddy's
-// own GitLab account, posted count: a TFC/* status anyone else posts is
-// ignored, and a name that only someone else posted blocks the apply.
+// allow an Auto Mode apply, or "". Auto Mode runs only in runner mode, so every
+// TFR/plan/<workspace> status must be green, and TFR/class must have passed.
+// Only statuses that tfbuddy, TFBuddy's own GitLab account, posted count: a
+// TFR/* status anyone else posts is ignored, and a name that only someone
+// else posted blocks the apply.
 func planStatusBlocker(statuses []vcs.CommitJobStatus, tfbuddy string) string {
 	if tfbuddy == "" {
 		return "TFBuddy's GitLab account is unknown, so its statuses cannot be told apart from anyone else's"
 	}
-	planPrefix := vcs.CommitStatusPrefix + "plan/"
+	planPrefix := vcs.RunnerCommitStatusPrefix + "plan/"
 	var plans int
 	var notGreen []string
 	class := ""
@@ -360,6 +363,12 @@ func planStatusBlocker(statuses []vcs.CommitJobStatus, tfbuddy string) string {
 		return fmt.Sprintf("%s is %s", vcs.ClassStatusName, class)
 	}
 	return ""
+}
+
+// autoModeDeps are what Auto Mode needs from the worker. Its TFC client is
+// the runner router, which is what Auto Mode runs on.
+func (w *GitlabEventWorker) autoModeDeps() tfc_trigger.AutoModeDeps {
+	return tfc_trigger.AutoModeDeps{AppCfg: w.cfg, GL: w.gl, TFC: w.tfc, RS: w.runstream, Replanner: w.replanner}
 }
 
 func (w *GitlabEventWorker) postAutoModeMessage(ctx context.Context, proj string, mrIID int, msg string) {

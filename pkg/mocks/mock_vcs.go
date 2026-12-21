@@ -586,20 +586,6 @@ func (m *MockGitRepo) EXPECT() *MockGitRepoMockRecorder {
 	return m.recorder
 }
 
-// CheckoutCommit mocks base method.
-func (m *MockGitRepo) CheckoutCommit(sha string) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CheckoutCommit", sha)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// CheckoutCommit indicates an expected call of CheckoutCommit.
-func (mr *MockGitRepoMockRecorder) CheckoutCommit(sha any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CheckoutCommit", reflect.TypeOf((*MockGitRepo)(nil).CheckoutCommit), sha)
-}
-
 // FetchUpstreamBranch mocks base method.
 func (m *MockGitRepo) FetchUpstreamBranch(arg0 string) error {
 	m.ctrl.T.Helper()

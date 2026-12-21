@@ -199,14 +199,14 @@ func TestTransportErrorsSurfaceAsErrors(t *testing.T) {
 	})
 }
 
-// The author of each status is what tells TFBuddy's own TFC/* statuses apart
+// The author of each status is what tells TFBuddy's own statuses apart
 // from ones anyone else posts with the same name.
 func TestGetCommitJobStatusesReadsAuthor(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode([]map[string]any{
-			{"id": 1, "name": "TFC/plan/a", "status": "success", "pipeline_id": 900, "author": map[string]any{"username": "tfbuddy"}},
-			{"id": 2, "name": "TFC/class", "status": "success", "pipeline_id": 900, "author": map[string]any{"username": "a-developer"}},
+			{"id": 1, "name": "TFR/plan/a", "status": "success", "pipeline_id": 900, "author": map[string]any{"username": "tfbuddy"}},
+			{"id": 2, "name": "TFR/class", "status": "success", "pipeline_id": 900, "author": map[string]any{"username": "a-developer"}},
 		})
 	}))
 	defer srv.Close()

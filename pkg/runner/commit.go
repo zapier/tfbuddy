@@ -120,6 +120,14 @@ func (c *Client) checkApprovedHead(ctx context.Context, req PipelineRequest) (st
 	return def, nil
 }
 
+// CheckApprovedHead refuses unless the merge request targets the default
+// branch, is approved and its head is sha, as an apply checks before it
+// creates its pipeline.
+func (c *Client) CheckApprovedHead(ctx context.Context, project string, iid int, sha string) error {
+	_, err := c.checkApprovedHead(ctx, PipelineRequest{Project: project, MergeRequestIID: iid, SHA: sha})
+	return err
+}
+
 func (c *Client) defaultBranch(ctx context.Context, project string) (string, error) {
 	def, err := c.api.GetDefaultBranch(ctx, project)
 	if err != nil {

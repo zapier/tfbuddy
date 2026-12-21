@@ -81,19 +81,19 @@ func (t *TFCTrigger) fallBackToManualMode(ctx context.Context, reason string, re
 
 // FallBackToManualMode puts an Auto Mode MR in Manual Mode until it merges. It
 // is the one fallback path for every trigger: an MR that fits no class, a
-// failed class check, and an Auto Mode apply that soft-fails a policy or
-// errors. The mark is what makes the fallback stick: resolveAutoMode reads it
-// before anything else, so no later push, force-push, plan or `tfc apply`
-// brings the class marker back, and the hard-mandatory class policy cannot
-// fail the MR again and again.
+// failed class plan pipeline, and an Auto Mode apply that errors or cannot be
+// started. The mark is what makes the fallback stick: resolveAutoMode reads
+// it before anything else, so no later push, force-push, plan or `tfc apply`
+// brings TFR_CLASS back, and the mandatory class policy cannot fail the MR
+// again and again.
 //
-// TFC/class becomes skipped on the commit, with the reason: skipped never
+// TFR/class becomes skipped on the commit, with the reason: skipped never
 // passes the Auto Mode gate (or an automatic approver's check), and unlike failed it
 // does not keep the pipeline red, so the Manual Mode MR can still merge. The
 // first caller to set the mark also comments on the MR and, with Replan,
 // asks for a plan of the head commit without a class. It retries the mark a
 // few times, since some callers have no later event that would retry it, and
-// returns an error only when the mark could not be recorded; TFC/class then
+// returns an error only when the mark could not be recorded; TFR/class then
 // fails.
 func FallBackToManualMode(ctx context.Context, d AutoModeDeps, fb ManualModeFallback) error {
 	ctx, span := otel.Tracer("TFC").Start(ctx, "FallBackToManualMode")
@@ -172,13 +172,13 @@ func fallbackMarkBackOff() *backoff.ExponentialBackOff {
 	return b
 }
 
-// ManualModeClassDescription is the TFC/class description on every commit of
+// ManualModeClassDescription is the TFR/class description on every commit of
 // an MR that fell back to Manual Mode for reason.
 func ManualModeClassDescription(reason string) string {
 	return "Manual Mode: " + reason
 }
 
-// postClassStatus publishes a TFC/class status. Like a workspace status, it is
+// postClassStatus publishes a TFR/class status. Like a workspace status, it is
 // a notification: a failure is logged and changes nothing else.
 func postClassStatus(ctx context.Context, gl vcs.GitClient, status vcs.ClassStatus) {
 	if err := setClassStatus(ctx, gl, status); err != nil {
@@ -187,7 +187,7 @@ func postClassStatus(ctx context.Context, gl vcs.GitClient, status vcs.ClassStat
 	}
 }
 
-// setClassStatus publishes a TFC/class status within statusWriteBudget, unless
+// setClassStatus publishes a TFR/class status within statusWriteBudget, unless
 // the caller set a deadline of its own.
 func setClassStatus(ctx context.Context, gl vcs.GitClient, status vcs.ClassStatus) error {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {

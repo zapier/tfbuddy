@@ -43,10 +43,29 @@ type fakeRunner struct {
 	filesErr  error
 	locks     *memLocks
 
-	mu          sync.Mutex
-	detected    []string
-	started     []runner.PipelineRequest
-	filesChecks []string
+	// approvedHeadErr is what CheckApprovedHead returns.
+	approvedHeadErr error
+
+	mu            sync.Mutex
+	detected      []string
+	started       []runner.PipelineRequest
+	filesChecks   []string
+	approvedHeads []string
+}
+
+func (f *fakeRunner) CheckApprovedHead(_ context.Context, project string, iid int, sha string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.approvedHeads = append(f.approvedHeads, fmt.Sprintf("%s!%d@%s", project, iid, sha))
+	return f.approvedHeadErr
+}
+
+func (f *fakeRunner) GuardedFiles(files []string) []string {
+	settings := runner.Settings{GuardedPaths: runner.DefaultGuardedPaths}
+	if f.settings != nil {
+		settings = *f.settings
+	}
+	return settings.Guarded(files)
 }
 
 func (f *fakeRunner) CheckRunnerFiles(_ context.Context, project string, iid int, sha string) error {
