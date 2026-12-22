@@ -1149,6 +1149,7 @@ func TestTFCEvents_AutoModeApprovalMergesAnMRWithoutChanges(t *testing.T) {
 			if tt.heldBefore {
 				_, _ = runnerFor(ts).locks.Create("zapier-test", "service-tfbuddy", runner.Lock{
 					Holder: runner.MRHolder(ts.MetaData.ProjectNameNS, 101), Project: ts.MetaData.ProjectNameNS, MergeRequestIID: 101, CommitSHA: amOldSHA,
+					Attempt: "an earlier apply",
 				})
 			}
 			ts.MockStreamClient.EXPECT().GetClassPlans(headClassPlanRef(ts)).Return(classPlans(ts, false), nil)
@@ -1186,6 +1187,11 @@ func TestTFCEvents_AutoModeApprovalMergesAnMRWithoutChanges(t *testing.T) {
 			}
 			if holder := runnerFor(ts).locks.holder("zapier-test", "service-tfbuddy"); holder != runner.MRHolder(ts.MetaData.ProjectNameNS, 101) {
 				t.Errorf("runner lock holder = %q, want the MR, as for an apply", holder)
+			}
+			// The merge marks a lock it relies on as its own attempt's, so
+			// the attempt that took it does not release it under the merge.
+			if l, _, _ := runnerFor(ts).locks.Get("zapier-test", "service-tfbuddy"); l == nil || l.Attempt == "" || l.Attempt == "an earlier apply" {
+				t.Errorf("runner lock = %+v, want it marked with the merge's attempt", l)
 			}
 			if len(comments) != 1 || !strings.Contains(comments[0], "passed without changes, so there is nothing to apply") {
 				t.Errorf("expected one merge comment, got %q", comments)
@@ -1368,6 +1374,35 @@ func TestTFCEvents_AutoModeMergeWithoutChangesIsRefused(t *testing.T) {
 					Return(errors.New("connection reset by peer"))
 			},
 			wantErr:  "could not merge this MR",
+			wantLock: runner.MRHolder("zapier/tfbuddy", 101),
+		},
+		{
+			// A concurrent `tfc apply` of the same MR relied on the lock
+			// after the merge took it, so the refused merge leaves it held.
+			name: "another attempt of the MR relied on the lock",
+			setup: func(t *testing.T, _ *gomock.Controller, ts *mocks.TestSuite) {
+				ts.MockGitRepo.EXPECT().GetModifiedFileNamesBetweenCommits(ts.MetaData.CommonSHA, ts.MetaData.TargetBranch).Return(nil, nil)
+				ts.MockGitRepo.EXPECT().GetModifiedFileNamesBetweenCommits(ts.MetaData.CommonSHA, ts.MetaData.TargetBranch).
+					DoAndReturn(func(string, string) ([]string, error) {
+						locks := runnerFor(ts).locks
+						held, rev, _ := locks.Get("zapier-test", "service-tfbuddy")
+						if held == nil {
+							t.Fatal("the merge did not take the lock")
+						}
+						relied := *held
+						relied.Attempt = "another attempt"
+						if ok, _ := locks.Update("zapier-test", "service-tfbuddy", relied, rev); !ok {
+							t.Fatal("could not mark the lock as relied on")
+						}
+						return []string{amDir + "/main.tf"}, nil
+					})
+				ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(gomock.Any()).Return(true, nil)
+				ts.MockStreamClient.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).Return(true, nil)
+				ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
+				expectManualModeClass(t, ts, "the target branch changed the paths of `service-tfbuddy`")
+				noApplyStatus(t, ts)
+			},
+			wantErr:  "the target branch changed the paths of `service-tfbuddy`",
 			wantLock: runner.MRHolder("zapier/tfbuddy", 101),
 		},
 		{

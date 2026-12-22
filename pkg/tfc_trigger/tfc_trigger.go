@@ -104,6 +104,9 @@ type TFCTrigger struct {
 	runstream runstream.StreamClient
 
 	runnerFiles runnerFilesCheck
+	// lockAttempt names this trigger in the runner locks it takes or relies
+	// on. It is set on first use.
+	lockAttempt string
 	// discovered is set once workspace discovery has read the project's
 	// .tfbuddy.yaml and finished without an error. Discovery also returns no
 	// workspaces, without an error, for an automatic event in a project with

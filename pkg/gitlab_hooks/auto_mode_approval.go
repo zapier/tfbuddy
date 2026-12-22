@@ -187,6 +187,10 @@ func (w *GitlabEventWorker) autoModeApplyBlocker(ctx context.Context, mr vcs.Det
 		return "the MR is not approved"
 	}
 
+	// The pipeline is chosen before the statuses are read, so that they
+	// include its jobs. Read the other way round, a pipeline GitLab created
+	// in between would have no statuses, and nothing in it would block.
+	pipeline, pipelineErr := w.autoModePipelineForCommit(ctx, proj, mr, headSHA)
 	statuses, err := w.gl.GetCommitJobStatuses(ctx, proj, headSHA)
 	if err != nil {
 		return fmt.Sprintf("could not read the head commit's statuses: %v", err)
@@ -206,17 +210,39 @@ func (w *GitlabEventWorker) autoModeApplyBlocker(ctx context.Context, mr vcs.Det
 
 	// Unlike `tfc apply`, Auto Mode always needs a green pipeline: the review
 	// jobs run in it, and no person is checking it instead.
-	pipeline, err := w.autoModePipelineForCommit(ctx, proj, mr, headSHA)
-	if err != nil {
-		return fmt.Sprintf("could not read the head commit's pipelines: %v", err)
+	if pipelineErr != nil {
+		return fmt.Sprintf("could not read the head commit's pipelines: %v", pipelineErr)
 	}
 	if pipeline == nil {
 		return "the head commit has no CI pipeline of this MR or its source branch"
 	}
+	if reason := w.autoModePipelineBlocker(pipeline, statuses); reason != "" {
+		return reason
+	}
+	return w.requiredJobsBlocker(ctx, proj, pipeline, requiredJobs)
+}
+
+// autoModePipelineBlocker returns why pipeline does not allow an Auto Mode
+// apply, or "". statuses are the head commit's, read after pipeline was
+// chosen. Every job of pipeline must have succeeded, apart from the ones
+// blockingJobs lets through. A failed or canceled pipeline never passes, even
+// when none of its job statuses blocks, for example one that failed before
+// it ran a job. Nor does a pipeline with no job statuses yet: missing jobs
+// are not jobs that succeeded. TFBuddy's own statuses are not its jobs.
+func (w *GitlabEventWorker) autoModePipelineBlocker(pipeline vcs.ProjectPipeline, statuses []vcs.CommitJobStatus) string {
 	if blocking := w.blockingJobs(statuses, pipeline.GetID()); len(blocking) > 0 {
 		return fmt.Sprintf("%s has not succeeded, still waiting on: %s", vcs.DescribePipeline(pipeline), strings.Join(blocking, ", "))
 	}
-	return w.requiredJobsBlocker(ctx, proj, pipeline, requiredJobs)
+	switch status := pipeline.GetStatus(); status {
+	case "failed", "canceled":
+		return fmt.Sprintf("%s is %s", vcs.DescribePipeline(pipeline), status)
+	}
+	for _, s := range statuses {
+		if s.GetPipelineID() == pipeline.GetID() && !vcs.IsTFBuddyCommitStatus(s) && !vcs.IsRunnerCommitStatus(s) {
+			return ""
+		}
+	}
+	return fmt.Sprintf("%s has no job statuses yet", vcs.DescribePipeline(pipeline))
 }
 
 // autoModePipelineForCommit returns the CI pipeline of headSHA that the Auto

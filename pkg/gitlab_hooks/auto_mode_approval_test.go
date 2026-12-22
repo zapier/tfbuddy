@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -475,6 +476,9 @@ func TestAutoModeApproval_ForeignStatusesDoNotApply(t *testing.T) {
 		fakeJobStatus{name: vcs.ClassStatusName, status: "success", pipelineID: 900, author: "a-developer"},
 		fakeJobStatus{name: "aa:code-review", status: "success", pipelineID: 900, author: "a-developer"},
 	}, nil)
+	f.client.EXPECT().GetPipelinesForCommit(gomock.Any(), gateProject, gateCommitSHA).Return([]vcs.ProjectPipeline{
+		fakePipeline{id: 900, source: vcs.PipelineSourceMergeRequestEvent, status: "success", ref: fmt.Sprintf("refs/merge-requests/%d/head", gateMRIID)},
+	}, nil)
 	f.client.EXPECT().CreateMergeRequestComment(gomock.Any(), gateMRIID, gateProject, gomock.Any()).
 		DoAndReturn(func(_ context.Context, _ int, _ string, msg string) error {
 			if !strings.Contains(msg, "was not posted by TFBuddy") {
@@ -590,6 +594,46 @@ func TestAutoModeApproval_RequiredJobs(t *testing.T) {
 			}
 			if applied := len(f.created) == 1; applied != (tt.wantComment == "") {
 				t.Fatalf("applied = %v, want %v", applied, tt.wantComment == "")
+			}
+		})
+	}
+}
+
+// A failed or canceled pipeline does not pass, even when none of its job
+// statuses blocks, and neither does a pipeline with no job statuses yet, such
+// as one GitLab created after the statuses were read.
+func TestAutoModePipelineBlocker(t *testing.T) {
+	w := &GitlabEventWorker{cfg: config.C}
+	w.cfg.RunnerEnabled = true
+	pipeline := func(status string) vcs.ProjectPipeline {
+		return fakePipeline{id: 900, source: vcs.PipelineSourceMergeRequestEvent, status: status}
+	}
+	ours := []vcs.CommitJobStatus{
+		fakeJobStatus{name: "TFR/plan/svc-a", status: "success", pipelineID: 900},
+		fakeJobStatus{name: "TFR/apply/svc-a", status: "pending", pipelineID: 900},
+		fakeJobStatus{name: vcs.ClassStatusName, status: "success", pipelineID: 900},
+	}
+	withJob := func(status string, allowFailure bool) []vcs.CommitJobStatus {
+		return append(slices.Clone(ours), fakeJobStatus{name: "build", status: status, pipelineID: 900, allowFailure: allowFailure})
+	}
+	for _, tt := range []struct {
+		name     string
+		pipeline vcs.ProjectPipeline
+		statuses []vcs.CommitJobStatus
+		want     string
+	}{
+		{name: "green jobs, pending apply status", pipeline: pipeline("running"), statuses: withJob("success", false)},
+		{name: "a failed job", pipeline: pipeline("failed"), statuses: withJob("failed", false), want: "still waiting on: build (failed)"},
+		{name: "a failed pipeline whose jobs do not block", pipeline: pipeline("failed"), statuses: withJob("failed", true), want: "pipeline 900 is failed"},
+		{name: "a canceled pipeline", pipeline: pipeline("canceled"), statuses: withJob("manual", false), want: "pipeline 900 is canceled"},
+		{name: "no job statuses yet", pipeline: pipeline("running"), statuses: ours, want: "pipeline 900 has no job statuses yet"},
+		{name: "job statuses of another pipeline only", pipeline: pipeline("running"),
+			statuses: append(slices.Clone(ours), fakeJobStatus{name: "build", status: "success", pipelineID: 899}), want: "has no job statuses yet"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := w.autoModePipelineBlocker(tt.pipeline, tt.statuses)
+			if (tt.want == "") != (got == "") || !strings.Contains(got, tt.want) {
+				t.Fatalf("blocker = %q, want %q", got, tt.want)
 			}
 		})
 	}

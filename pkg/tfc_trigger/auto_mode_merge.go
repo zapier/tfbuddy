@@ -34,7 +34,8 @@ const autoModeMergeAction = "merge"
 // check has already run. A lock someone else holds refuses the merge, and
 // the MR stays in Auto Mode: nothing was applied. A refused merge releases
 // the locks it took, so it never holds a workspace another MR waits for;
-// a lock the MR already held, from an apply, stays held. So does a merge
+// a lock the MR already held, from an apply, stays held, and so does one
+// another attempt of the MR relied on since the merge took it. So does a merge
 // GitLab refuses for good. A merge request that failed otherwise may still
 // have been scheduled, so it keeps its locks.
 //
@@ -109,9 +110,11 @@ func (t *TFCTrigger) mergeUnchangedAutoModeMR(ctx context.Context, workspaces []
 	}
 
 	var taken []*TFCWorkspace
+	// A lock another attempt of this MR, such as a concurrent `tfc apply`,
+	// relied on since this merge took it stays held: that attempt needs it.
 	release := func() {
 		for _, ws := range taken {
-			if _, err := t.releaseRunnerLock(b.Locks(), ws, t.GetMergeRequestIID()); err != nil {
+			if _, err := t.releaseOwnRunnerLock(b.Locks(), ws); err != nil {
 				logger.Error().Err(err).Str("workspace", ws.Name).Msg("could not release a runner lock the refused merge took")
 			}
 		}

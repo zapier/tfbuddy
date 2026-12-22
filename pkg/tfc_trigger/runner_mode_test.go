@@ -162,6 +162,21 @@ func (m *memLocks) Create(org, ws string, l runner.Lock) (bool, error) {
 	return true, nil
 }
 
+func (m *memLocks) Update(org, ws string, l runner.Lock, rev uint64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return false, m.err
+	}
+	if _, ok := m.locks[org+"/"+ws]; !ok || m.revs[org+"/"+ws] != rev {
+		return false, nil
+	}
+	m.next++
+	m.locks[org+"/"+ws] = l
+	m.revs[org+"/"+ws] = m.next
+	return true, nil
+}
+
 func (m *memLocks) Delete(org, ws string, rev uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

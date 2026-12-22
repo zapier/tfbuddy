@@ -789,7 +789,10 @@ all of these hold, and otherwise says why on the MR:
    and one started by hand, through the API, a trigger or a schedule, which
    can carry variables a person set. As for `tfc apply`, a `manual` or
    `skipped` job, a job allowed to fail, and TFBuddy's own `TFR/*` statuses
-   do not block.
+   do not block. TFBuddy picks the pipeline before it reads the commit's
+   statuses, so that they include its jobs. A failed or canceled pipeline
+   never passes, even when none of its jobs blocks, and neither does one with
+   no job statuses yet.
 5. Every job listed under `autoMode.requiredJobs` is in that pipeline, and its
    latest run has succeeded. Here a `manual`, `skipped` or allowed-to-fail job
    does not count: a review job that never ran does not pass. TFBuddy reads
@@ -858,7 +861,10 @@ pipelines that would change nothing:
    applied, so the MR stays in Auto Mode: approve it again or comment
    `tfc apply` once the lock is released. A refused merge releases the locks
    it took, so it never holds a workspace another MR waits for. A lock the MR
-   already held, from an apply, stays held.
+   already held, from an apply, stays held, and so does one that another
+   attempt of the MR, such as a `tfc apply` at the same time, relied on since
+   the merge took it: each lock names the attempt that took it or last
+   relied on it.
 5. With every lock held, TFBuddy runs the divergence check of step 2 again:
    an MR that held a lock may have merged since the first check, and no other
    MR can apply these workspaces now. A change it finds, or a check that
