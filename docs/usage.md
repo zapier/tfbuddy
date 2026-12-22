@@ -829,7 +829,10 @@ GitLab auto-merge, pinned to that commit. An Auto Mode apply pipeline that
 fails or is canceled, or that TFBuddy cannot start for a workspace, falls
 back to Manual Mode, so a retry is a Manual Mode `tfc apply`, which needs a
 person's approval. A canceled apply may have stopped part way through its
-changes, and whoever canceled it stopped automation on purpose.
+changes, and whoever canceled it stopped automation on purpose. Auto-merge
+counts the applies of the newest apply command for each workspace. An
+approval is one command, begun once: a redelivery of it begins nothing again,
+so it never replaces the applies of a newer `tfc apply`.
 
 An Auto Mode MR whose plans have changes in only some workspaces applies all
 of its affected workspaces, as `tfc apply` does: a runner apply without
@@ -876,7 +879,12 @@ pipelines that would change nothing:
    does not clear, and it would hold the merge. A workspace whose lock the MR
    already held keeps its status: an apply of the MR may still run there. A
    status that cannot be written refuses the merge and releases the locks
-   the merge took: approve it again.
+   the merge took: approve it again. Another attempt of the MR, such as a
+   `tfc apply` at the same time, marks a lock as its own before it starts
+   its pipeline, and its apply may then be running. So the merge checks that
+   every lock is still its own before it writes these statuses and again
+   before it requests the merge. When one is not, the merge is refused, and
+   that attempt merges the MR once it has applied.
 7. TFBuddy posts a comment and requests GitLab auto-merge pinned to that
    commit, so GitLab still enforces approvals, conflicts and required
    pipelines. A redelivery of the same approval merges nothing again. A merge

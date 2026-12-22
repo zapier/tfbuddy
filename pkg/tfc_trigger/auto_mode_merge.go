@@ -138,6 +138,29 @@ func (t *TFCTrigger) mergeUnchangedAutoModeMR(ctx context.Context, workspaces []
 		return true, t.refuseDivergedMerge(ctx, blocked, err)
 	}
 
+	// Every lock now names this merge's attempt. Another attempt of this MR,
+	// such as a concurrent `tfc apply`, that relies on one marks it as its
+	// own before it starts its pipeline, and its apply may then be running:
+	// this merge must neither set that apply's status to skipped nor merge
+	// under it. That attempt merges the MR once it has applied. The locks
+	// are checked before the statuses are written and again before the
+	// merge is requested.
+	ownLocks := func() error {
+		ws, err := t.runnerLocksNotOwn(b.Locks(), workspaces)
+		switch {
+		case err != nil:
+			return fmt.Errorf("could not read the runner locks, so this MR was not merged: %w", err)
+		case ws != "":
+			return fmt.Errorf("refusing to merge this MR without an apply: another attempt of the MR, such as a `tfc apply`, relied on the runner lock of %s since this merge took it, and it merges the MR when it finishes", ws)
+		}
+		return nil
+	}
+	if err := ownLocks(); err != nil {
+		release()
+		span.RecordError(err)
+		return true, utils.CreatePermanentError(err)
+	}
+
 	// An earlier plan of this commit with changes posted a pending
 	// TFR/apply/<workspace> status, and a later plan without changes does
 	// not clear it. Left pending, it would hold the merge GitLab schedules
@@ -152,6 +175,11 @@ func (t *TFCTrigger) mergeUnchangedAutoModeMR(ctx context.Context, workspaces []
 			span.RecordError(err)
 			return true, utils.CreatePermanentError(fmt.Errorf("could not set the TFR/apply status of %s to skipped, so this MR was not merged: %w. Approve it again", ws.Name, err))
 		}
+	}
+	if err := ownLocks(); err != nil {
+		release()
+		span.RecordError(err)
+		return true, utils.CreatePermanentError(err)
 	}
 
 	if err := t.gl.CreateMergeRequestComment(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace(), fmt.Sprintf(

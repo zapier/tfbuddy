@@ -263,6 +263,50 @@ func TestApplyGenerationInvalidatesWholeSelectedSetAtomically(t *testing.T) {
 	}
 }
 
+// A redelivered command without a sequence, such as an Auto Mode approval,
+// begins nothing again: a newer command that took over the workspaces since
+// keeps them, and its runs still claim the merge.
+func TestRedeliveredDeliveryGenerationKeepsNewerCommand(t *testing.T) {
+	stream := newTestAutoMergeStream(t)
+	const commitSHA = "redelivered-approval"
+	keys := []string{AutoMergeWorkspaceKey("zapier", "one")}
+	if err := stream.EnsureAutoMergeState(NewAutoMergeState("gitlab", "zapier/example", 42, commitSHA, true, keys)); err != nil {
+		t.Fatal(err)
+	}
+
+	approval := autoMergeTestRef("one", "run-approval", commitSHA)
+	approval.Generation = "delivery-a"
+	if err := stream.BeginAutoMergeApply(approval, keys); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.RegisterAutoMergeRun(approval); err != nil {
+		t.Fatal(err)
+	}
+
+	comment := autoMergeTestRef("one", "run-comment", commitSHA)
+	comment.Generation, comment.Sequence = "gitlab-note-5", 5
+	if err := stream.BeginAutoMergeApply(comment, keys); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.RegisterAutoMergeRun(comment); err != nil {
+		t.Fatal(err)
+	}
+
+	// The approval is delivered again.
+	if err := stream.BeginAutoMergeApply(approval, keys); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.RegisterAutoMergeRun(approval); err != nil {
+		t.Fatal(err)
+	}
+	if claim, err := stream.RecordAutoMergeSuccess(approval); err != nil || claim {
+		t.Fatalf("the replaced approval claimed the merge, claim=%v err=%v", claim, err)
+	}
+	if claim, err := stream.RecordAutoMergeSuccess(comment); err != nil || !claim {
+		t.Fatalf("the newer command did not claim the merge, claim=%v err=%v", claim, err)
+	}
+}
+
 func TestApplyGenerationUpdatesOnlyWorkspacesWithoutNewerCommands(t *testing.T) {
 	stream := newTestAutoMergeStream(t)
 	const commitSHA = "mixed-selection-order"

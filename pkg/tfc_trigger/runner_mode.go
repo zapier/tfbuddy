@@ -402,6 +402,22 @@ func (t *TFCTrigger) releaseOwnRunnerLock(locks runner.LockStore, ws *TFCWorkspa
 	return true, nil
 }
 
+// runnerLocksNotOwn returns the first of workspaces whose runner lock is not
+// held by this trigger's attempt, or "" when this attempt holds every one.
+func (t *TFCTrigger) runnerLocksNotOwn(locks runner.LockStore, workspaces []*TFCWorkspace) (string, error) {
+	me := runner.MRHolder(t.GetProjectNameWithNamespace(), t.GetMergeRequestIID())
+	for _, ws := range workspaces {
+		held, _, err := locks.Get(ws.Organization, ws.Name)
+		if err != nil {
+			return "", err
+		}
+		if held == nil || held.Holder != me || held.Attempt != t.runnerLockAttempt() {
+			return ws.Name, nil
+		}
+	}
+	return "", nil
+}
+
 func (t *TFCTrigger) releaseRunnerLock(locks runner.LockStore, ws *TFCWorkspace, mrIID int) (bool, error) {
 	held, revision, err := locks.Get(ws.Organization, ws.Name)
 	if err != nil {

@@ -1056,6 +1056,22 @@ func targetChanged(ts *mocks.TestSuite, first, second []string) {
 	ts.MockGitRepo.EXPECT().GetModifiedFileNamesBetweenCommits(ts.MetaData.CommonSHA, ts.MetaData.TargetBranch).Return(second, nil)
 }
 
+// relyOnLock marks the suite's workspace lock as relied on by another
+// attempt of the MR, as a concurrent `tfc apply` does.
+func relyOnLock(t *testing.T, ts *mocks.TestSuite) {
+	t.Helper()
+	locks := runnerFor(ts).locks
+	held, rev, _ := locks.Get("zapier-test", "service-tfbuddy")
+	if held == nil {
+		t.Fatal("the merge did not take the lock")
+	}
+	relied := *held
+	relied.Attempt = "another attempt"
+	if ok, _ := locks.Update("zapier-test", "service-tfbuddy", relied, rev); !ok {
+		t.Fatal("could not mark the lock as relied on")
+	}
+}
+
 // noApplyStatus fails the test if a TFR/apply status is posted.
 func noApplyStatus(t *testing.T, ts *mocks.TestSuite) {
 	ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.WorkspaceStatus) error {
@@ -1384,16 +1400,7 @@ func TestTFCEvents_AutoModeMergeWithoutChangesIsRefused(t *testing.T) {
 				ts.MockGitRepo.EXPECT().GetModifiedFileNamesBetweenCommits(ts.MetaData.CommonSHA, ts.MetaData.TargetBranch).Return(nil, nil)
 				ts.MockGitRepo.EXPECT().GetModifiedFileNamesBetweenCommits(ts.MetaData.CommonSHA, ts.MetaData.TargetBranch).
 					DoAndReturn(func(string, string) ([]string, error) {
-						locks := runnerFor(ts).locks
-						held, rev, _ := locks.Get("zapier-test", "service-tfbuddy")
-						if held == nil {
-							t.Fatal("the merge did not take the lock")
-						}
-						relied := *held
-						relied.Attempt = "another attempt"
-						if ok, _ := locks.Update("zapier-test", "service-tfbuddy", relied, rev); !ok {
-							t.Fatal("could not mark the lock as relied on")
-						}
+						relyOnLock(t, ts)
 						return []string{amDir + "/main.tf"}, nil
 					})
 				ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(gomock.Any()).Return(true, nil)
@@ -1403,6 +1410,40 @@ func TestTFCEvents_AutoModeMergeWithoutChangesIsRefused(t *testing.T) {
 				noApplyStatus(t, ts)
 			},
 			wantErr:  "the target branch changed the paths of `service-tfbuddy`",
+			wantLock: runner.MRHolder("zapier/tfbuddy", 101),
+		},
+		{
+			// A concurrent `tfc apply` of the same MR relied on the lock
+			// before the statuses were written: its apply may be running.
+			name: "another attempt relied on the lock before the statuses",
+			setup: func(t *testing.T, _ *gomock.Controller, ts *mocks.TestSuite) {
+				ts.MockGitRepo.EXPECT().GetModifiedFileNamesBetweenCommits(ts.MetaData.CommonSHA, ts.MetaData.TargetBranch).Return(nil, nil)
+				ts.MockGitRepo.EXPECT().GetModifiedFileNamesBetweenCommits(ts.MetaData.CommonSHA, ts.MetaData.TargetBranch).
+					DoAndReturn(func(string, string) ([]string, error) {
+						relyOnLock(t, ts)
+						return nil, nil
+					})
+				ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(gomock.Any()).Return(true, nil)
+				ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+				noApplyStatus(t, ts)
+			},
+			wantErr:  "relied on the runner lock of service-tfbuddy since this merge took it",
+			wantLock: runner.MRHolder("zapier/tfbuddy", 101),
+		},
+		{
+			// It relied on the lock while the statuses were written: the
+			// merge is not requested.
+			name: "another attempt relied on the lock before the merge",
+			setup: func(t *testing.T, _ *gomock.Controller, ts *mocks.TestSuite) {
+				ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(gomock.Any()).Return(true, nil)
+				ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).
+					DoAndReturn(func(context.Context, vcs.WorkspaceStatus) error {
+						relyOnLock(t, ts)
+						return nil
+					})
+				ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			},
+			wantErr:  "relied on the runner lock of service-tfbuddy since this merge took it",
 			wantLock: runner.MRHolder("zapier/tfbuddy", 101),
 		},
 		{
