@@ -697,8 +697,8 @@ Manual Mode until it merges. It falls back when:
 * a class check fails: a plan pipeline with `TFR_CLASS` does not pass, or a
   workspace does not plan;
 * an Auto Mode apply pipeline fails or is canceled, or TFBuddy cannot start
-  it for a workspace, for example because another MR holds its runner lock or
-  the divergence check cannot run. The apply
+  it, for example because another MR holds a workspace's runner lock, the
+  divergence check cannot run or the repository cannot be cloned. The apply
   job checks the class policy again before it applies anything, and TFBuddy
   does not tell a denied class from any other failure of the job. The runner
   has no policy override, so nobody applies past a failed class policy;
@@ -868,11 +868,15 @@ pipelines that would change nothing:
    `TFR/apply/<workspace>` status, "nothing to apply". An earlier plan of the
    same commit with changes left a pending one, which a plan without changes
    does not clear, and it would hold the merge. A workspace whose lock the MR
-   already held keeps its status: an apply of the MR may still run there.
+   already held keeps its status: an apply of the MR may still run there. A
+   status that cannot be written refuses the merge and releases the locks
+   the merge took: approve it again.
 7. TFBuddy posts a comment and requests GitLab auto-merge pinned to that
    commit, so GitLab still enforces approvals, conflicts and required
-   pipelines. A redelivery of the same approval merges nothing again, and a
-   merge GitLab refuses is reported on the MR: merge it by hand.
+   pipelines. A redelivery of the same approval merges nothing again. A merge
+   GitLab refuses is reported on the MR and releases the locks the merge
+   took: merge it by hand. A request that fails without an answer from
+   GitLab keeps them, since GitLab may have scheduled the merge.
 
 No pipeline runs. A `tfc apply` comment on such an MR is a person asking for
 an apply, so it applies as usual.

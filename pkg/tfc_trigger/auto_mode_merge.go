@@ -34,7 +34,9 @@ const autoModeMergeAction = "merge"
 // check has already run. A lock someone else holds refuses the merge, and
 // the MR stays in Auto Mode: nothing was applied. A refused merge releases
 // the locks it took, so it never holds a workspace another MR waits for;
-// a lock the MR already held, from an apply, stays held.
+// a lock the MR already held, from an apply, stays held. So does a merge
+// GitLab refuses for good. A merge request that failed otherwise may still
+// have been scheduled, so it keeps its locks.
 //
 // The divergence check runs again once the merge holds every lock: an MR
 // that held one may have merged since the first check, and no other MR can
@@ -139,8 +141,14 @@ func (t *TFCTrigger) mergeUnchangedAutoModeMR(ctx context.Context, workspaces []
 	// below. No apply of this MR runs in a workspace whose lock this merge
 	// took, so its apply status becomes skipped. One whose lock the MR
 	// already held keeps its status: an apply of the MR may still run there.
+	// A status that cannot be written refuses the merge and releases the
+	// locks, so that a new approval writes it again.
 	for _, ws := range taken {
-		t.postRunnerStatusForAction(ctx, ws, ApplyAction, vcs.CommitStateSkipped, "nothing to apply: every class plan passed without changes")
+		if err := t.setRunnerStatusForAction(ctx, ws, ApplyAction, vcs.CommitStateSkipped, "nothing to apply: every class plan passed without changes"); err != nil {
+			release()
+			span.RecordError(err)
+			return true, utils.CreatePermanentError(fmt.Errorf("could not set the TFR/apply status of %s to skipped, so this MR was not merged: %w. Approve it again", ws.Name, err))
+		}
 	}
 
 	if err := t.gl.CreateMergeRequestComment(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace(), fmt.Sprintf(
@@ -150,6 +158,11 @@ func (t *TFCTrigger) mergeUnchangedAutoModeMR(ctx context.Context, workspaces []
 	}
 	if err := t.gl.MergeMRAtSHA(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace(), sha); err != nil {
 		span.RecordError(err)
+		if errors.Is(err, utils.ErrPermanent) {
+			// GitLab refused the merge, so nothing will merge. Any other
+			// error may come after GitLab scheduled it, and the locks stay.
+			release()
+		}
 		return true, utils.CreatePermanentError(fmt.Errorf("could not merge this MR, whose class plans planned no changes: %w. Merge it by hand", err))
 	}
 	logger.Info().Msg("merged an Auto Mode MR whose class plans planned no changes")

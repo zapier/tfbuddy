@@ -751,6 +751,7 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 	if err != nil {
 		t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed,
 			fmt.Sprintf("could not clone the repository: %v", err))
+		t.fallBackOnUnstartedAutoModeApply(ctx, "TFBuddy could not clone the repository")
 		return nil, err
 	}
 	defer func() {
@@ -793,11 +794,13 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 	if err := t.ensureAutoMergeState(affectedWorkspaces); err != nil {
 		t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed,
 			fmt.Sprintf("could not initialize auto-merge state: %v", err))
+		t.fallBackOnUnstartedAutoModeApply(ctx, "TFBuddy could not initialize its auto-merge state")
 		return nil, fmt.Errorf("could not initialize auto-merge state: %w", err)
 	}
 	if err := t.beginAutoMergeApply(triggeredWorkspaces); err != nil {
 		t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed,
 			fmt.Sprintf("could not initialize apply generation: %v", err))
+		t.fallBackOnUnstartedAutoModeApply(ctx, "TFBuddy could not initialize its apply generation")
 		return nil, fmt.Errorf("could not initialize apply generation: %w", err)
 	}
 
@@ -866,6 +869,20 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 		}
 	}
 	return status, nil
+}
+
+// fallBackOnUnstartedAutoModeApply puts the MR in Manual Mode when an Auto
+// Mode apply stops before it starts any workspace's apply. No run event will
+// come to fall back on, so a retry would otherwise be another Auto Mode
+// apply without a person's approval.
+func (t *TFCTrigger) fallBackOnUnstartedAutoModeApply(ctx context.Context, reason string) {
+	if !t.cfg.AutoMode || t.GetAction() != ApplyAction {
+		return
+	}
+	if err := t.fallBackToManualMode(ctx, reason, true); err != nil {
+		log.Error().Err(err).Str("project", t.GetProjectNameWithNamespace()).Int("mergeRequestID", t.GetMergeRequestIID()).
+			Msg("could not fall back to Manual Mode")
+	}
 }
 
 // SkipTFCEvents discovers the same workspaces TriggerTFCEvents would trigger

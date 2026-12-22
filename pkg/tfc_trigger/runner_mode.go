@@ -283,12 +283,21 @@ func (t *TFCTrigger) postRunnerWorkspaceStatus(ctx context.Context, ws *TFCWorks
 }
 
 func (t *TFCTrigger) postRunnerStatusForAction(ctx context.Context, ws *TFCWorkspace, action TriggerAction, state vcs.CommitState, description string) {
+	if err := t.setRunnerStatusForAction(ctx, ws, action, state, description); err != nil {
+		log.Error().Err(err).Str("ws", ws.Name).Str("state", string(state)).
+			Msg("could not set runner workspace commit status")
+	}
+}
+
+// setRunnerStatusForAction is postRunnerStatusForAction for a caller that
+// must know whether the status was written.
+func (t *TFCTrigger) setRunnerStatusForAction(ctx context.Context, ws *TFCWorkspace, action TriggerAction, state vcs.CommitState, description string) error {
 	if action != PlanAction && action != ApplyAction {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, statusWriteBudget)
 	defer cancel()
-	if err := t.gl.SetWorkspaceStatus(ctx, vcs.WorkspaceStatus{
+	return t.gl.SetWorkspaceStatus(ctx, vcs.WorkspaceStatus{
 		Project:         t.GetProjectNameWithNamespace(),
 		CommitSHA:       t.GetCommitSHA(),
 		MergeRequestIID: t.GetMergeRequestIID(),
@@ -297,10 +306,7 @@ func (t *TFCTrigger) postRunnerStatusForAction(ctx context.Context, ws *TFCWorks
 		State:           state,
 		Description:     description,
 		StatusPrefix:    runner.StatusPrefix,
-	}); err != nil {
-		log.Error().Err(err).Str("ws", ws.Name).Str("state", string(state)).
-			Msg("could not set runner workspace commit status")
-	}
+	})
 }
 
 // A lock held by a merged or closed MR is stale. Anything unreadable refuses

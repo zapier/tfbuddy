@@ -1249,8 +1249,9 @@ func TestTFCEvents_AutoModeRefusedMergeReleasesItsLocks(t *testing.T) {
 // The merge of an MR without changes is refused, and nothing is applied,
 // when the runner's apply check does not pass, when another open MR holds a
 // workspace's runner lock, when a redelivery of the same approval already
-// merged it, or when the target branch changed the workspace's paths since
-// the MR's branch diverged.
+// merged it, when the target branch changed the workspace's paths since the
+// MR's branch diverged, when a TFR/apply status cannot be written, or when
+// GitLab does not merge it.
 func TestTFCEvents_AutoModeMergeWithoutChangesIsRefused(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -1335,6 +1336,41 @@ func TestTFCEvents_AutoModeMergeWithoutChangesIsRefused(t *testing.T) {
 			wantLock: runner.MRHolder("zapier/tfbuddy", 101),
 		},
 		{
+			// The status is written again by the next approval, which
+			// takes the lock again.
+			name: "the skipped TFR/apply status cannot be written",
+			setup: func(_ *testing.T, _ *gomock.Controller, ts *mocks.TestSuite) {
+				ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(gomock.Any()).Return(true, nil)
+				ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).Return(errors.New("GitLab is down"))
+				ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			},
+			wantErr: "could not set the TFR/apply status of service-tfbuddy to skipped",
+		},
+		{
+			// Nothing will merge, so nothing holds the workspace.
+			name: "GitLab refuses the merge",
+			setup: func(_ *testing.T, _ *gomock.Controller, ts *mocks.TestSuite) {
+				ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(gomock.Any()).Return(true, nil)
+				ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
+				ts.MockGitClient.EXPECT().MergeMRAtSHA(gomock.Any(), 101, ts.MetaData.ProjectNameNS, amSHA).
+					Return(fmt.Errorf("405 Method Not Allowed %w", utils.ErrPermanent))
+			},
+			wantErr: "could not merge this MR",
+		},
+		{
+			// GitLab may have scheduled the merge, so the lock stays held
+			// until the MR merges or closes.
+			name: "the merge request fails without an answer",
+			setup: func(_ *testing.T, _ *gomock.Controller, ts *mocks.TestSuite) {
+				ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(gomock.Any()).Return(true, nil)
+				ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
+				ts.MockGitClient.EXPECT().MergeMRAtSHA(gomock.Any(), 101, ts.MetaData.ProjectNameNS, amSHA).
+					Return(errors.New("connection reset by peer"))
+			},
+			wantErr:  "could not merge this MR",
+			wantLock: runner.MRHolder("zapier/tfbuddy", 101),
+		},
+		{
 			name: "the divergence check under the lock fails",
 			setup: func(t *testing.T, _ *gomock.Controller, ts *mocks.TestSuite) {
 				targetChanged(ts, nil, nil)
@@ -1413,6 +1449,67 @@ func TestTFCEvents_AutoModeApplyThatCannotStartFallsBack(t *testing.T) {
 	}
 	if len(comments) != 1 || !strings.Contains(comments[0], "now runs in Manual Mode because its apply of `service-tfbuddy` could not be started") {
 		t.Errorf("expected one Manual Mode comment, got %q", comments)
+	}
+}
+
+// An Auto Mode apply that stops before it starts any workspace's apply sends
+// no run event either, so the trigger falls back: a retry must be a Manual
+// Mode apply, which needs a person's approval.
+func TestTFCEvents_AutoModeApplyThatStopsBeforeDispatchFallsBack(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		reason string
+		// fail makes the step fail, before InitTestSuite.
+		fail func(ts *mocks.TestSuite)
+	}{
+		{
+			name:   "clone",
+			reason: "TFBuddy could not clone the repository",
+			fail: func(ts *mocks.TestSuite) {
+				ts.MockGitClient.EXPECT().CloneMergeRequest(gomock.Any(), ts.MetaData.ProjectNameNS, gomock.Any(), gomock.Any()).
+					Return(nil, errors.New("git: timeout"))
+			},
+		},
+		{
+			name:   "auto-merge state",
+			reason: "TFBuddy could not initialize its auto-merge state",
+			fail: func(ts *mocks.TestSuite) {
+				ts.MockStreamClient.EXPECT().EnsureAutoMergeState(gomock.Any()).Return(errors.New("nats: timeout"))
+			},
+		},
+		{
+			name:   "apply generation",
+			reason: "TFBuddy could not initialize its apply generation",
+			fail: func(ts *mocks.TestSuite) {
+				ts.MockStreamClient.EXPECT().BeginAutoMergeApply(gomock.Any(), gomock.Any()).Return(errors.New("nats: timeout"))
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+			ts.MockStreamClient.EXPECT().GetClassPlans(headClassPlanRef(ts)).Return(classPlans(ts, true), nil).AnyTimes()
+			ts.MockStreamClient.EXPECT().MarkAutoModeManual(
+				runstream.AutoModeMRRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101}, tt.reason).Return(true, nil)
+			ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
+			expectManualModeClass(t, ts, tt.reason)
+			tt.fail(ts)
+			expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
+			ts.InitTestSuite()
+
+			replanner := &fakeReplanner{}
+			trigger := newApprovalTrigger(autoModeAppConfig(), ts, amSHA)
+			trigger.SetManualModeReplanner(replanner)
+			if _, err := trigger.TriggerTFCEvents(context.Background()); err == nil {
+				t.Fatal("expected the apply to stop")
+			}
+			if reqs := started(ts); len(reqs) != 0 {
+				t.Errorf("nothing may run, got %+v", reqs)
+			}
+			if !slices.Equal(replanner.requests, []string{"zapier/tfbuddy!101@" + amSHA}) {
+				t.Errorf("re-plan requests = %q, want one for the head", replanner.requests)
+			}
+		})
 	}
 }
 
