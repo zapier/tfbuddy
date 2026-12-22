@@ -72,7 +72,7 @@ func (w *GitlabEventWorker) processNoteEvent(ctx context.Context, event vcs.MRCo
 		return proj, err
 	}
 
-	trigger := w.triggerCreation(w.cfg, w.gl, w.tfc, w.runstream, cfg)
+	trigger := w.newTrigger(cfg)
 
 	if event.GetAttributes().GetType() == string(gitlab.DiscussionNote) {
 		trigger.SetMergeRequestDiscussionID(event.GetAttributes().GetDiscussionID())
@@ -115,6 +115,12 @@ func (w *GitlabEventWorker) processNoteEvent(ctx context.Context, event vcs.MRCo
 		// checkPipelineStatus posts its own reason, since it names the blocking job.
 		if !w.checkPipelineStatus(ctx, event, opts.TriggerOpts.CommitSHA) {
 			return proj, nil
+		}
+		// An Auto Mode MR applies in Auto Mode only through the Auto Mode
+		// gate; a person whose apply the gate refuses takes the MR over.
+		if err := w.takeOverAutoModeMR(ctx, proj, event.GetMR().GetInternalID()); err != nil {
+			w.postMessageToMergeRequest(ctx, event, fmt.Sprintf(":no_entry: Apply failed: %s", err.Error()))
+			return proj, err
 		}
 	case "lock":
 		log.Debug().Str("project", proj).Int("mergeRequestID", event.GetMR().GetInternalID()).Msg("Got TFC lock command")
@@ -269,32 +275,11 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 		return true
 	}
 
-	pipelines, err := w.gl.GetPipelinesForCommit(ctx, proj, commitSHA)
+	pipeline, err := w.ciPipelineForCommit(ctx, proj, commitSHA)
 	if err != nil {
 		w.postErrorToMergeRequest(ctx, event, fmt.Errorf("could not get pipelines for commit from GitlabAPI: %v", err))
 		return false
 	}
-
-	// Pipelines with source "external" are the ones GitLab creates implicitly for
-	// TFBuddy's own commit statuses, so they carry no CI of their own.
-	candidates := make([]vcs.ProjectPipeline, 0, len(pipelines))
-	for _, p := range pipelines {
-		if p.GetSource() != vcs.PipelineSourceExternal {
-			candidates = append(candidates, p)
-		}
-	}
-
-	if w.cfg.RunnerEnabled {
-		// A runner pipeline is TFBuddy's own run, not CI. All statuses are
-		// read so every runner pipeline of the commit is found.
-		all, err := w.gl.GetAllCommitJobStatuses(ctx, proj, commitSHA)
-		if err != nil {
-			w.postErrorToMergeRequest(ctx, event, fmt.Errorf("could not get commit statuses from GitlabAPI: %v", err))
-			return false
-		}
-		candidates = runner.WithoutRunnerPipelines(candidates, all)
-	}
-	pipeline := vcs.SelectPipelineForCommit(candidates)
 	if pipeline == nil {
 		log.Debug().Str("project", proj).Str("commitSHA", commitSHA).Msg("no CI pipeline for commit, not gating apply")
 		return true
@@ -306,12 +291,60 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 		return false
 	}
 
-	// Collect every outstanding job rather than returning on the first. Naming
-	// one blocker reads as though it is the only one, which invites a
-	// fix-one-rerun-repeat loop when several jobs are red.
+	blocking := w.blockingJobs(statuses, pipeline.GetID())
+	if len(blocking) == 0 {
+		return true
+	}
+
+	span.SetAttributes(
+		attribute.Int("pipeline_id", pipeline.GetID()),
+		attribute.String("pipeline_status", pipeline.GetStatus()),
+		attribute.String("pipeline_url", pipeline.GetWebURL()),
+		attribute.StringSlice("blocking_jobs", blocking),
+	)
+	w.postMessageToMergeRequest(ctx, event, fmt.Sprintf(
+		":no_entry: Apply failed. All jobs in %s (%s) must succeed before apply. Still waiting on: %s.",
+		vcs.DescribePipeline(pipeline), pipeline.GetStatus(), strings.Join(blocking, ", "),
+	))
+	return false
+}
+
+// ciPipelineForCommit returns the pipeline that runs CI for commitSHA, or nil
+// when the commit has none. Pipelines with source "external" are the ones
+// GitLab creates implicitly for TFBuddy's own commit statuses, so they carry no
+// CI of their own.
+func (w *GitlabEventWorker) ciPipelineForCommit(ctx context.Context, proj, commitSHA string) (vcs.ProjectPipeline, error) {
+	pipelines, err := w.gl.GetPipelinesForCommit(ctx, proj, commitSHA)
+	if err != nil {
+		return nil, err
+	}
+	candidates := make([]vcs.ProjectPipeline, 0, len(pipelines))
+	for _, p := range pipelines {
+		if p.GetSource() != vcs.PipelineSourceExternal {
+			candidates = append(candidates, p)
+		}
+	}
+	if w.cfg.RunnerEnabled {
+		// A runner pipeline is TFBuddy's own run, not CI. All statuses are
+		// read so every runner pipeline of the commit is found.
+		all, err := w.gl.GetAllCommitJobStatuses(ctx, proj, commitSHA)
+		if err != nil {
+			return nil, fmt.Errorf("could not get commit statuses: %w", err)
+		}
+		candidates = runner.WithoutRunnerPipelines(candidates, all)
+	}
+	return vcs.SelectPipelineForCommit(candidates), nil
+}
+
+// blockingJobs lists, sorted, every job in pipeline pipelineID that still
+// blocks an apply. It collects them all rather than stopping at the first:
+// naming one blocker reads as though it is the only one, which invites a
+// fix-one-rerun-repeat loop when several jobs are red. Sorting keeps the
+// message stable regardless of the order GitLab returns statuses in.
+func (w *GitlabEventWorker) blockingJobs(statuses []vcs.CommitJobStatus, pipelineID int) []string {
 	var blocking []string
 	for _, status := range statuses {
-		if status.GetPipelineID() != pipeline.GetID() {
+		if status.GetPipelineID() != pipelineID {
 			continue
 		}
 		if vcs.IsTFBuddyCommitStatus(status) || status.GetAllowFailure() {
@@ -327,23 +360,6 @@ func (w *GitlabEventWorker) checkPipelineStatus(ctx context.Context, event vcs.M
 		}
 		blocking = append(blocking, fmt.Sprintf("%s (%s)", status.GetName(), status.GetStatus()))
 	}
-	if len(blocking) == 0 {
-		return true
-	}
-
-	// Sort so the message is stable regardless of the order GitLab returns
-	// statuses in, which keeps repeated comments comparable.
 	sort.Strings(blocking)
-
-	span.SetAttributes(
-		attribute.Int("pipeline_id", pipeline.GetID()),
-		attribute.String("pipeline_status", pipeline.GetStatus()),
-		attribute.String("pipeline_url", pipeline.GetWebURL()),
-		attribute.StringSlice("blocking_jobs", blocking),
-	)
-	w.postMessageToMergeRequest(ctx, event, fmt.Sprintf(
-		":no_entry: Apply failed. All jobs in %s (%s) must succeed before apply. Still waiting on: %s.",
-		vcs.DescribePipeline(pipeline), pipeline.GetStatus(), strings.Join(blocking, ", "),
-	))
-	return false
+	return blocking
 }

@@ -67,6 +67,11 @@ func (gm *GithubPR) IsApproved() bool {
 	return *gm.MergeableState != "blocked"
 }
 
+// GetApprovers is not read for GitHub, which has no Auto Mode.
+func (gm *GithubPR) GetApprovers() []string {
+	return nil
+}
+
 // ----------------------------------------------------------------------------
 // ensure type complies with interface
 var _ vcs.MRAuthor = (*GithubPRAuthor)(nil)
@@ -108,4 +113,9 @@ type PRApproved struct {
 
 func (p *PRApproved) IsApproved() bool {
 	return p.approvalStatus
+}
+
+// GetApprovers is not read for GitHub, which has no Auto Mode.
+func (p *PRApproved) GetApprovers() []string {
+	return nil
 }

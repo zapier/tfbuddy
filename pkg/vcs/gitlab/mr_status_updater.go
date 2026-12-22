@@ -69,6 +69,7 @@ func (p *RunStatusUpdater) updateCommitStatusForRun(ctx context.Context, run *tf
 	case tfe.RunCanceled:
 		// The run has been discarded. This is a final state.
 		p.updateStatus(ctx, gogitlab.Failed, rmd.GetAction(), rmd)
+		return p.fallBackOnUnfinishedAutoModeApply(ctx, rmd, "was canceled")
 
 	case tfe.RunDiscarded:
 		// The run has been discarded. This is a final state.
@@ -78,6 +79,7 @@ func (p *RunStatusUpdater) updateCommitStatusForRun(ctx context.Context, run *tf
 	case tfe.RunErrored:
 		// The run has errored. This is a final state.
 		p.updateStatus(ctx, gogitlab.Failed, rmd.GetAction(), rmd)
+		return p.fallBackOnUnfinishedAutoModeApply(ctx, rmd, "failed")
 
 	case tfe.RunPlanning:
 		// The planning phase of a run is in progress.

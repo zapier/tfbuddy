@@ -135,9 +135,25 @@ type PipelineRequest struct {
 	// required_version, and empty when the job keeps its default image. The
 	// job picks its image from it; a range never reaches here.
 	TerraformVersion string
+	// AutoMode marks a pipeline of an Auto Mode merge request, and Class is
+	// its change class, which the job passes to its class policy as
+	// TFR_CLASS. An Auto Mode pipeline is refused without a class, and a
+	// class without AutoMode is refused too, so a Manual Mode pipeline never
+	// carries one.
+	AutoMode bool
+	Class    string
 }
 
 var workspacePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// ClassPattern is what a change class may look like: lowercase letters,
+// digits and dashes, starting with a letter or digit. A policy reads it from
+// TFR_CLASS without any quoting.
+var ClassPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+
+// ClassVariable is the pipeline variable that carries the change class of an
+// Auto Mode pipeline.
+const ClassVariable = "TFR_CLASS"
 
 // Validate refuses a request the CI job could misread.
 func (r PipelineRequest) Validate() error {
@@ -154,6 +170,12 @@ func (r PipelineRequest) Validate() error {
 		return errors.New("no merge request")
 	case !shaPattern.MatchString(strings.ToLower(r.SHA)):
 		return fmt.Errorf("commit %q is not a full SHA", r.SHA)
+	case r.AutoMode && r.Class == "":
+		return errors.New("an Auto Mode pipeline needs a change class")
+	case !r.AutoMode && r.Class != "":
+		return fmt.Errorf("change class %q is only for an Auto Mode pipeline", r.Class)
+	case r.Class != "" && !ClassPattern.MatchString(r.Class):
+		return fmt.Errorf("change class %q has characters other than lowercase letters, digits and -", r.Class)
 	}
 	clean := path.Clean(r.Dir)
 	if r.Dir == "" || clean == "." || clean != strings.TrimSuffix(r.Dir, "/") || path.IsAbs(clean) ||
@@ -174,6 +196,11 @@ func (r PipelineRequest) Variables() []Variable {
 		{Key: "TFR_WORKSPACE", Value: r.Workspace},
 		{Key: "TFR_MR_IID", Value: strconv.Itoa(r.MergeRequestIID)},
 		{Key: "TFR_SHA", Value: strings.ToLower(r.SHA)},
+	}
+	// Only for an Auto Mode pipeline: a job without it gets only the
+	// policies every job enforces.
+	if r.Class != "" {
+		vars = append(vars, Variable{Key: ClassVariable, Value: r.Class})
 	}
 	// Only when the root pins one: the job files select an image with
 	// `if: '$TFR_TERRAFORM_VERSION == "<version>"'`, and no variable means the

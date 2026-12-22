@@ -43,10 +43,29 @@ type fakeRunner struct {
 	filesErr  error
 	locks     *memLocks
 
-	mu          sync.Mutex
-	detected    []string
-	started     []runner.PipelineRequest
-	filesChecks []string
+	// approvedHeadErr is what CheckApprovedHead returns.
+	approvedHeadErr error
+
+	mu            sync.Mutex
+	detected      []string
+	started       []runner.PipelineRequest
+	filesChecks   []string
+	approvedHeads []string
+}
+
+func (f *fakeRunner) CheckApprovedHead(_ context.Context, project string, iid int, sha string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.approvedHeads = append(f.approvedHeads, fmt.Sprintf("%s!%d@%s", project, iid, sha))
+	return f.approvedHeadErr
+}
+
+func (f *fakeRunner) GuardedFiles(files []string) []string {
+	settings := runner.Settings{GuardedPaths: runner.DefaultGuardedPaths}
+	if f.settings != nil {
+		settings = *f.settings
+	}
+	return settings.Guarded(files)
 }
 
 func (f *fakeRunner) CheckRunnerFiles(_ context.Context, project string, iid int, sha string) error {
@@ -135,6 +154,21 @@ func (m *memLocks) Create(org, ws string, l runner.Lock) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.locks[org+"/"+ws]; ok {
+		return false, nil
+	}
+	m.next++
+	m.locks[org+"/"+ws] = l
+	m.revs[org+"/"+ws] = m.next
+	return true, nil
+}
+
+func (m *memLocks) Update(org, ws string, l runner.Lock, rev uint64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return false, m.err
+	}
+	if _, ok := m.locks[org+"/"+ws]; !ok || m.revs[org+"/"+ws] != rev {
 		return false, nil
 	}
 	m.next++

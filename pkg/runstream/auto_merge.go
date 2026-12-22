@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -61,6 +62,11 @@ type AutoMergeState struct {
 	MergeRequested bool `json:"merge_requested"`
 	// Finalized prevents duplicate terminal VCS webhooks from recording a result twice.
 	Finalized bool `json:"finalized"`
+	// BegunDeliveries lists the apply commands without a sequence, each one
+	// VCS webhook delivery, that BeginAutoMergeApply has begun. A
+	// redelivery of one begins nothing again, so it cannot reset the
+	// workspaces a newer command took over since.
+	BegunDeliveries []string `json:"begun_deliveries,omitempty"`
 }
 
 // AutoMergeRef identifies one workspace apply within an MR commit.
@@ -133,7 +139,9 @@ func (s *Stream) EnsureAutoMergeState(state *AutoMergeState) error {
 }
 
 // BeginAutoMergeApply atomically marks every workspace selected by one apply
-// command pending before any per-workspace run is dispatched.
+// command pending before any per-workspace run is dispatched. A command
+// without a sequence, such as an Auto Mode approval, is one webhook
+// delivery: it is begun once, and its redelivery changes nothing.
 func (s *Stream) BeginAutoMergeApply(ref AutoMergeRef, workspaces []string) error {
 	_, err := s.updateAutoMergeAggregate(ref, func(state *AutoMergeState) (bool, bool, error) {
 		if state.MergeClaimed {
@@ -144,7 +152,13 @@ func (s *Stream) BeginAutoMergeApply(ref AutoMergeRef, workspaces []string) erro
 				return false, false, fmt.Errorf("workspace %s is not part of auto-merge state", key)
 			}
 		}
-		changed := false
+		if ref.Sequence == 0 {
+			if slices.Contains(state.BegunDeliveries, ref.Generation) {
+				return false, false, nil
+			}
+			state.BegunDeliveries = append(state.BegunDeliveries, ref.Generation)
+		}
+		changed := ref.Sequence == 0
 		for _, key := range workspaces {
 			workspace := state.Workspaces[key]
 			if ref.Sequence > 0 && workspace.Sequence >= ref.Sequence {
