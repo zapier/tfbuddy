@@ -22,15 +22,22 @@ const autoModeMergeAction = "merge"
 // of the head commit all passed without changes. A runner plan without
 // changes posts no TFR/apply status, and there is nothing to apply, so TFBuddy
 // merges the MR instead of starting apply pipelines that would change
-// nothing. blocked are the workspaces whose paths the target branch changed
-// since the MR's branch diverged.
+// nothing. workspaces are the MR's affected workspaces, and blocked the ones
+// whose paths the target branch changed since the MR's branch diverged.
+//
+// Like an apply, the merge takes each workspace's runner lock for the MR
+// until it merges. Another MR that holds one has applied its own changes and
+// not merged them yet; merging this MR in between would change the target
+// branch of a workspace whose state is ahead of it, and that MR's divergence
+// check has already run. A lock someone else holds refuses the merge, and
+// the MR stays in Auto Mode: nothing was applied.
 //
 // It reports whether it handled the approval. It does not when the recorded
 // class plans are not all finished, passed and without changes for this
 // class and these workspaces: the approval then applies as usual, through the
 // runner apply path. Once it handles the approval, nothing is applied,
 // whatever the error.
-func (t *TFCTrigger) mergeUnchangedAutoModeMR(ctx context.Context, blocked map[string]struct{}) (bool, error) {
+func (t *TFCTrigger) mergeUnchangedAutoModeMR(ctx context.Context, workspaces []*TFCWorkspace, blocked map[string]struct{}) (bool, error) {
 	if !t.cfg.AutoMode || t.GetAction() != ApplyAction {
 		return false, nil
 	}
@@ -97,6 +104,14 @@ func (t *TFCTrigger) mergeUnchangedAutoModeMR(ctx context.Context, blocked map[s
 	if err := b.CheckApprovedHead(ctx, t.GetProjectNameWithNamespace(), t.GetMergeRequestIID(), sha); err != nil {
 		span.RecordError(err)
 		return true, utils.CreatePermanentError(fmt.Errorf("refusing to merge this MR without an apply: %w", err))
+	}
+	for _, ws := range workspaces {
+		if err := t.acquireRunnerLock(ctx, b.Locks(), ws); err != nil {
+			// The refusal is permanent. Nothing was applied, so the MR stays
+			// in Auto Mode: a new approval or `tfc apply` tries again.
+			span.RecordError(err)
+			return true, fmt.Errorf("refusing to merge this MR without an apply: %w", err)
+		}
 	}
 
 	if err := t.gl.CreateMergeRequestComment(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace(), fmt.Sprintf(

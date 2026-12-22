@@ -845,13 +845,20 @@ pipelines that would change nothing:
 3. The runner's apply check passes: the MR targets the default branch, GitLab
    says it is approved under all of its approval rules, and its head is the
    commit that was planned.
-4. TFBuddy posts a comment and requests GitLab auto-merge pinned to that
+4. TFBuddy takes each affected workspace's runner lock for the MR, as an
+   apply does, and holds it until the MR merges or closes. Another open MR
+   that holds a lock may have applied changes it has not merged yet, and its
+   divergence check has already run, so it would not see this merge. A lock
+   held by another open MR, or by automation, refuses the merge. Nothing was
+   applied, so the MR stays in Auto Mode: approve it again or comment
+   `tfc apply` once the lock is released.
+5. TFBuddy posts a comment and requests GitLab auto-merge pinned to that
    commit, so GitLab still enforces approvals, conflicts and required
    pipelines. A redelivery of the same approval merges nothing again, and a
    merge GitLab refuses is reported on the MR: merge it by hand.
 
-No lock is taken and no pipeline runs. A `tfc apply` comment on such an MR is
-a person asking for an apply, so it applies as usual.
+No pipeline runs. A `tfc apply` comment on such an MR is a person asking for
+an apply, so it applies as usual.
 
 #### `tfc apply` on an Auto Mode MR
 

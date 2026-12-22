@@ -781,7 +781,7 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 	if t.cfg.AutoModeApproval {
 		// An approved MR whose class plans all passed without changes has
 		// nothing to apply: it is merged instead.
-		if merged, err := t.mergeUnchangedAutoModeMR(ctx, blocked); merged || err != nil {
+		if merged, err := t.mergeUnchangedAutoModeMR(ctx, affectedWorkspaces, blocked); merged || err != nil {
 			return &TriggeredTFCWorkspaces{Errored: []*ErroredWorkspace{}, Executed: []string{}}, err
 		}
 	}
