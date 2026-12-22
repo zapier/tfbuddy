@@ -527,30 +527,48 @@ func TestTFCEvents_AutoModeNeverChangesTheRunner(t *testing.T) {
 	expectManualModePipeline(t, ts, rmd)
 }
 
+// A divergence check that cannot run blocks every workspace and puts the MR
+// in Manual Mode: for a plan that is a failed class check, and an apply that
+// never starts sends no run event to fall back on.
 func TestTFCEvents_AutoModeDivergenceCheckFailsClosed(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
-	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
-	ts.MockGitRepo.EXPECT().GetModifiedFileNamesBetweenCommits(ts.MetaData.CommonSHA, ts.MetaData.TargetBranch).
-		Return(nil, errors.New("could not diff"))
-	var statuses []vcs.WorkspaceStatus
-	ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(_ context.Context, s vcs.WorkspaceStatus) error {
-			statuses = append(statuses, s)
-			return nil
-		}).AnyTimes()
-	ts.InitTestSuite()
+	for _, action := range []tfc_trigger.TriggerAction{tfc_trigger.PlanAction, tfc_trigger.ApplyAction} {
+		t.Run(action.String(), func(t *testing.T) {
+			const reason = "TFBuddy could not check the target branch for changes to workspace paths"
+			ctrl := gomock.NewController(t)
+			ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+			ts.MockStreamClient.EXPECT().MarkAutoModeManual(
+				runstream.AutoModeMRRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101}, reason).Return(true, nil)
+			ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
+			expectManualModeClass(t, ts, reason)
+			expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
+			ts.MockGitRepo.EXPECT().GetModifiedFileNamesBetweenCommits(ts.MetaData.CommonSHA, ts.MetaData.TargetBranch).
+				Return(nil, errors.New("could not diff"))
+			var statuses []vcs.WorkspaceStatus
+			ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, s vcs.WorkspaceStatus) error {
+					statuses = append(statuses, s)
+					return nil
+				}).AnyTimes()
+			ts.InitTestSuite()
 
-	_, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.ApplyAction).TriggerTFCEvents(context.Background())
-	if !errors.Is(err, utils.ErrPermanent) {
-		t.Fatalf("expected a permanent error, got %v", err)
-	}
-	if len(statuses) != 1 || statuses[0].State != vcs.CommitStateFailed || statuses[0].StatusPrefix != runner.StatusPrefix ||
-		!strings.Contains(statuses[0].Description, "could not check the target branch") {
-		t.Errorf("expected the workspace's TFR status to be blocked, got %+v", statuses)
-	}
-	if reqs := started(ts); len(reqs) != 0 {
-		t.Errorf("nothing may run, got %+v", reqs)
+			replanner := &fakeReplanner{}
+			trigger := newAutoModeTrigger(autoModeAppConfig(), ts, action)
+			trigger.SetManualModeReplanner(replanner)
+			_, err := trigger.TriggerTFCEvents(context.Background())
+			if !errors.Is(err, utils.ErrPermanent) {
+				t.Fatalf("expected a permanent error, got %v", err)
+			}
+			if len(statuses) != 1 || statuses[0].State != vcs.CommitStateFailed || statuses[0].StatusPrefix != runner.StatusPrefix ||
+				!strings.Contains(statuses[0].Description, "could not check the target branch") {
+				t.Errorf("expected the workspace's TFR status to be blocked, got %+v", statuses)
+			}
+			if reqs := started(ts); len(reqs) != 0 {
+				t.Errorf("nothing may run, got %+v", reqs)
+			}
+			if len(replanner.requests) != 1 {
+				t.Errorf("re-plan requests = %+v, want one Manual Mode re-plan", replanner.requests)
+			}
+		})
 	}
 }
 
@@ -1025,6 +1043,29 @@ func headClassPlanRef(ts *mocks.TestSuite) runstream.ClassPlanRef {
 	return runstream.ClassPlanRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101, CommitSHA: amSHA}
 }
 
+// targetChanged makes the first divergence check find first changed on the
+// target branch and the second one find second; nil second makes the second
+// check fail.
+func targetChanged(ts *mocks.TestSuite, first, second []string) {
+	ts.MockGitRepo.EXPECT().GetModifiedFileNamesBetweenCommits(ts.MetaData.CommonSHA, ts.MetaData.TargetBranch).Return(first, nil)
+	if second == nil {
+		ts.MockGitRepo.EXPECT().GetModifiedFileNamesBetweenCommits(ts.MetaData.CommonSHA, ts.MetaData.TargetBranch).
+			Return(nil, errors.New("could not diff"))
+		return
+	}
+	ts.MockGitRepo.EXPECT().GetModifiedFileNamesBetweenCommits(ts.MetaData.CommonSHA, ts.MetaData.TargetBranch).Return(second, nil)
+}
+
+// noApplyStatus fails the test if a TFR/apply status is posted.
+func noApplyStatus(t *testing.T, ts *mocks.TestSuite) {
+	ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.WorkspaceStatus) error {
+		if s.Action == "apply" {
+			t.Errorf("a refused merge posts no TFR/apply status, got %+v", s)
+		}
+		return nil
+	}).AnyTimes()
+}
+
 // The approval of an Auto Mode MR whose plans have changes starts the
 // tfr:apply pipeline through the same runner apply path as `tfc apply`: the
 // apply identity is checked, the workspace is locked for the MR, and the
@@ -1089,42 +1130,119 @@ func TestTFCEvents_AutoModeApprovalWithoutApplyIdentity(t *testing.T) {
 // An approved Auto Mode MR whose class plans all passed without changes has
 // no TFR/apply status and nothing to apply: TFBuddy merges it, at its head,
 // once the runner's apply check says it is approved there. Like an apply, it
-// holds the workspace's runner lock until it merges.
+// holds the workspace's runner lock until it merges. A workspace whose lock
+// the merge takes gets a skipped TFR/apply status, which replaces a pending
+// one left by an earlier plan of the commit with changes; one whose lock the
+// MR already held, from an apply, keeps its status.
 func TestTFCEvents_AutoModeApprovalMergesAnMRWithoutChanges(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
-	ts.MockStreamClient.EXPECT().GetClassPlans(headClassPlanRef(ts)).Return(classPlans(ts, false), nil)
-	ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(runstream.WorkspaceDispatchClaim{
-		VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101, CommitSHA: amSHA,
-		Action: "merge", Trigger: "delivery:delivery-1",
-	}).Return(true, nil)
-	var comments []string
-	ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).
-		DoAndReturn(func(_ context.Context, _ int, _, msg string) error {
-			comments = append(comments, msg)
-			return nil
+	for _, tt := range []struct {
+		name        string
+		heldBefore  bool
+		wantSkipped int
+	}{
+		{name: "the merge takes the lock", wantSkipped: 1},
+		{name: "the MR already holds the lock", heldBefore: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+			if tt.heldBefore {
+				_, _ = runnerFor(ts).locks.Create("zapier-test", "service-tfbuddy", runner.Lock{
+					Holder: runner.MRHolder(ts.MetaData.ProjectNameNS, 101), Project: ts.MetaData.ProjectNameNS, MergeRequestIID: 101, CommitSHA: amOldSHA,
+				})
+			}
+			ts.MockStreamClient.EXPECT().GetClassPlans(headClassPlanRef(ts)).Return(classPlans(ts, false), nil)
+			ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(runstream.WorkspaceDispatchClaim{
+				VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101, CommitSHA: amSHA,
+				Action: "merge", Trigger: "delivery:delivery-1",
+			}).Return(true, nil)
+			var comments []string
+			ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).
+				DoAndReturn(func(_ context.Context, _ int, _, msg string) error {
+					comments = append(comments, msg)
+					return nil
+				})
+			var statuses []vcs.WorkspaceStatus
+			ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, s vcs.WorkspaceStatus) error {
+					statuses = append(statuses, s)
+					return nil
+				}).AnyTimes()
+			ts.MockGitClient.EXPECT().MergeMRAtSHA(gomock.Any(), 101, ts.MetaData.ProjectNameNS, amSHA).Return(nil)
+			// Nothing is planned or applied.
+			ts.MockStreamClient.EXPECT().BeginAutoMergeApply(gomock.Any(), gomock.Any()).Times(0)
+			expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
+			ts.InitTestSuite()
+
+			triggered, err := newApprovalTrigger(autoModeAppConfig(), ts, amSHA).TriggerTFCEvents(context.Background())
+			if err != nil || len(triggered.Errored) != 0 || len(triggered.Executed) != 0 {
+				t.Fatalf("expected the MR to merge without an apply, got %v, %+v", err, triggered)
+			}
+			if reqs := started(ts); len(reqs) != 0 {
+				t.Errorf("nothing may run, got %+v", reqs)
+			}
+			if heads := runnerFor(ts).approvedHeads; !slices.Equal(heads, []string{"zapier/tfbuddy!101@" + amSHA}) {
+				t.Errorf("approved-head checks = %q, want one for the head", heads)
+			}
+			if holder := runnerFor(ts).locks.holder("zapier-test", "service-tfbuddy"); holder != runner.MRHolder(ts.MetaData.ProjectNameNS, 101) {
+				t.Errorf("runner lock holder = %q, want the MR, as for an apply", holder)
+			}
+			if len(comments) != 1 || !strings.Contains(comments[0], "passed without changes, so there is nothing to apply") {
+				t.Errorf("expected one merge comment, got %q", comments)
+			}
+			var skipped int
+			for _, s := range statuses {
+				if s.Action != "apply" || s.State != vcs.CommitStateSkipped || s.StatusPrefix != runner.StatusPrefix ||
+					s.Workspace != "service-tfbuddy" || s.CommitSHA != amSHA || !strings.Contains(s.Description, "nothing to apply") {
+					t.Errorf("unexpected status %+v", s)
+					continue
+				}
+				skipped++
+			}
+			if skipped != tt.wantSkipped {
+				t.Errorf("skipped TFR/apply statuses = %d, want %d", skipped, tt.wantSkipped)
+			}
 		})
-	ts.MockGitClient.EXPECT().MergeMRAtSHA(gomock.Any(), 101, ts.MetaData.ProjectNameNS, amSHA).Return(nil)
-	// Nothing is planned or applied.
-	ts.MockStreamClient.EXPECT().BeginAutoMergeApply(gomock.Any(), gomock.Any()).Times(0)
-	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
+	}
+}
+
+// A refused merge releases the runner locks it took, so an MR that applies
+// nothing never holds a workspace another MR waits for.
+func TestTFCEvents_AutoModeRefusedMergeReleasesItsLocks(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	workspaces := autoModeWorkspaces()
+	second := *workspaces.Workspaces[0]
+	second.Name = "service-tfbuddy-b"
+	second.Dir = "services/api/prod/main-us-west-2"
+	workspaces.Workspaces = append(workspaces.Workspaces, &second)
+	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: workspaces}, t)
+	plans := classPlans(ts, false)
+	plans.Workspaces["service-tfbuddy-b"] = &runstream.ClassPlanWorkspace{RunID: "tfr-123-401", Outcome: runstream.ClassPlanPassed}
+	ts.MockStreamClient.EXPECT().GetClassPlans(headClassPlanRef(ts)).Return(plans, nil)
+	ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(gomock.Any()).Return(true, nil)
+	_, _ = runnerFor(ts).locks.Create("zapier-test", "service-tfbuddy-b", runner.Lock{
+		Holder: runner.MRHolder(ts.MetaData.ProjectNameNS, 99), Project: ts.MetaData.ProjectNameNS, MergeRequestIID: 99,
+	})
+	other := mocks.NewMockDetailedMR(ctrl)
+	other.EXPECT().GetState().Return("opened")
+	other.EXPECT().GetWebURL().Return("https://gitlab.com/zapier/tfbuddy/-/merge_requests/99")
+	ts.MockGitClient.EXPECT().GetMergeRequest(gomock.Any(), 99, ts.MetaData.ProjectNameNS).Return(other, nil)
+	ts.MockGitClient.EXPECT().MergeMRAtSHA(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	ts.MockGitClient.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).Times(0)
+	ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	twoTargetWorkspaces := strings.Replace(autoModeTargetConfig, "autoMode:", "  - name: service-tfbuddy-b\n    organization: zapier-test\nautoMode:", 1)
+	expectMR(ctrl, ts, "tags-bot", twoTargetWorkspaces, []string{autoModeTagsFile}, tagsBotCommits)
 	ts.InitTestSuite()
 
-	triggered, err := newApprovalTrigger(autoModeAppConfig(), ts, amSHA).TriggerTFCEvents(context.Background())
-	if err != nil || len(triggered.Errored) != 0 || len(triggered.Executed) != 0 {
-		t.Fatalf("expected the MR to merge without an apply, got %v, %+v", err, triggered)
+	_, err := newApprovalTrigger(autoModeAppConfig(), ts, amSHA).TriggerTFCEvents(context.Background())
+	if !errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "workspace is locked by another MR!") {
+		t.Fatalf("expected the merge to be refused for the held lock, got %v", err)
 	}
-	if reqs := started(ts); len(reqs) != 0 {
-		t.Errorf("nothing may run, got %+v", reqs)
+	if holder := runnerFor(ts).locks.holder("zapier-test", "service-tfbuddy"); holder != "" {
+		t.Errorf("runner lock holder of the first workspace = %q, want it released", holder)
 	}
-	if heads := runnerFor(ts).approvedHeads; !slices.Equal(heads, []string{"zapier/tfbuddy!101@" + amSHA}) {
-		t.Errorf("approved-head checks = %q, want one for the head", heads)
-	}
-	if holder := runnerFor(ts).locks.holder("zapier-test", "service-tfbuddy"); holder != runner.MRHolder(ts.MetaData.ProjectNameNS, 101) {
-		t.Errorf("runner lock holder = %q, want the MR, as for an apply", holder)
-	}
-	if len(comments) != 1 || !strings.Contains(comments[0], "passed without changes, so there is nothing to apply") {
-		t.Errorf("expected one merge comment, got %q", comments)
+	if holder := runnerFor(ts).locks.holder("zapier-test", "service-tfbuddy-b"); holder != runner.MRHolder(ts.MetaData.ProjectNameNS, 99) {
+		t.Errorf("runner lock holder of the second workspace = %q, want the other MR", holder)
 	}
 }
 
@@ -1183,6 +1301,50 @@ func TestTFCEvents_AutoModeMergeWithoutChangesIsRefused(t *testing.T) {
 				expectManualModeClass(t, ts, "the target branch changed the paths of `service-tfbuddy`")
 			},
 			wantErr: "the target branch changed the paths of `service-tfbuddy`",
+		},
+		{
+			// Another MR that held the lock merged after the first check.
+			// The check runs again under the lock and releases it.
+			name: "the target branch changed the workspace before the lock was taken",
+			setup: func(t *testing.T, _ *gomock.Controller, ts *mocks.TestSuite) {
+				targetChanged(ts, nil, []string{amDir + "/main.tf"})
+				ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(gomock.Any()).Return(true, nil)
+				ts.MockStreamClient.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).Return(true, nil)
+				ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
+				expectManualModeClass(t, ts, "the target branch changed the paths of `service-tfbuddy`")
+				noApplyStatus(t, ts)
+			},
+			wantErr: "the target branch changed the paths of `service-tfbuddy`",
+		},
+		{
+			// A lock the MR took for an apply stays held: the apply may have
+			// changed the workspace.
+			name: "the target branch changed a workspace the MR applied",
+			setup: func(t *testing.T, _ *gomock.Controller, ts *mocks.TestSuite) {
+				_, _ = runnerFor(ts).locks.Create("zapier-test", "service-tfbuddy", runner.Lock{
+					Holder: runner.MRHolder(ts.MetaData.ProjectNameNS, 101), Project: ts.MetaData.ProjectNameNS, MergeRequestIID: 101, CommitSHA: amOldSHA,
+				})
+				targetChanged(ts, nil, []string{amDir + "/main.tf"})
+				ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(gomock.Any()).Return(true, nil)
+				ts.MockStreamClient.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).Return(true, nil)
+				ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
+				expectManualModeClass(t, ts, "the target branch changed the paths of `service-tfbuddy`")
+				noApplyStatus(t, ts)
+			},
+			wantErr:  "the target branch changed the paths of `service-tfbuddy`",
+			wantLock: runner.MRHolder("zapier/tfbuddy", 101),
+		},
+		{
+			name: "the divergence check under the lock fails",
+			setup: func(t *testing.T, _ *gomock.Controller, ts *mocks.TestSuite) {
+				targetChanged(ts, nil, nil)
+				ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(gomock.Any()).Return(true, nil)
+				ts.MockStreamClient.EXPECT().MarkAutoModeManual(gomock.Any(), "TFBuddy could not check the target branch for changes to workspace paths").Return(true, nil)
+				ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
+				expectManualModeClass(t, ts, "could not check the target branch")
+				noApplyStatus(t, ts)
+			},
+			wantErr: "could not check the target branch",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

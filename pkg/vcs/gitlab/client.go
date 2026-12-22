@@ -912,6 +912,9 @@ type GitlabCommitJobStatus struct {
 	*gogitlab.CommitStatus
 }
 
+func (gS *GitlabCommitJobStatus) GetID() int {
+	return gS.ID
+}
 func (gS *GitlabCommitJobStatus) GetName() string {
 	return gS.Name
 }

@@ -210,7 +210,7 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 		return fail(t.runnerRefusal(cfgWS, err))
 	}
 	if t.GetAction() == ApplyAction {
-		if err := t.acquireRunnerLock(ctx, b.Locks(), cfgWS); err != nil {
+		if _, err := t.acquireRunnerLock(ctx, b.Locks(), cfgWS); err != nil {
 			return fail(err)
 		}
 	}
@@ -304,13 +304,14 @@ func (t *TFCTrigger) postRunnerStatusForAction(ctx context.Context, ws *TFCWorks
 }
 
 // A lock held by a merged or closed MR is stale. Anything unreadable refuses
-// the apply.
-func (t *TFCTrigger) acquireRunnerLock(ctx context.Context, locks runner.LockStore, ws *TFCWorkspace) error {
+// the apply. It reports whether this call took the lock: false when the MR
+// already held it.
+func (t *TFCTrigger) acquireRunnerLock(ctx context.Context, locks runner.LockStore, ws *TFCWorkspace) (bool, error) {
 	me := runner.MRHolder(t.GetProjectNameWithNamespace(), t.GetMergeRequestIID())
 	for attempt := 0; attempt < 3; attempt++ {
 		held, revision, err := locks.Get(ws.Organization, ws.Name)
 		if err != nil {
-			return fmt.Errorf("could not read the runner lock, so not applying. %v. %w", err, utils.ErrPermanent)
+			return false, fmt.Errorf("could not read the runner lock, so not applying. %v. %w", err, utils.ErrPermanent)
 		}
 		if held == nil {
 			created, err := locks.Create(ws.Organization, ws.Name, runner.Lock{
@@ -321,32 +322,32 @@ func (t *TFCTrigger) acquireRunnerLock(ctx context.Context, locks runner.LockSto
 				AcquiredAt:      time.Now().UTC(),
 			})
 			if err != nil {
-				return fmt.Errorf("could not take the runner lock, so not applying. %v. %w", err, utils.ErrPermanent)
+				return false, fmt.Errorf("could not take the runner lock, so not applying. %v. %w", err, utils.ErrPermanent)
 			}
 			if created {
-				return nil
+				return true, nil
 			}
 			continue // someone took it in between; read it again
 		}
 		if held.Holder == me {
-			return nil
+			return false, nil
 		}
 		if !held.IsMergeRequest() {
-			return fmt.Errorf("refusing to Apply changes: workspace %s is locked by %s. %w", ws.Name, held.Holder, utils.ErrPermanent)
+			return false, fmt.Errorf("refusing to Apply changes: workspace %s is locked by %s. %w", ws.Name, held.Holder, utils.ErrPermanent)
 		}
 		other, err := t.gl.GetMergeRequest(ctx, held.MergeRequestIID, held.Project)
 		if err != nil {
-			return fmt.Errorf("workspace is locked by another MR! %s!%d. %w", held.Project, held.MergeRequestIID, utils.ErrPermanent)
+			return false, fmt.Errorf("workspace is locked by another MR! %s!%d. %w", held.Project, held.MergeRequestIID, utils.ErrPermanent)
 		}
 		if state := other.GetState(); state != "merged" && state != "closed" {
-			return fmt.Errorf("workspace is locked by another MR! %s. %w", other.GetWebURL(), utils.ErrPermanent)
+			return false, fmt.Errorf("workspace is locked by another MR! %s. %w", other.GetWebURL(), utils.ErrPermanent)
 		}
 		log.Warn().Str("workspace", ws.Name).Str("holder", held.Holder).Msg("releasing stale runner lock of a merged/closed MR")
 		if err := locks.Delete(ws.Organization, ws.Name, revision); err != nil {
 			log.Warn().Err(err).Str("workspace", ws.Name).Msg("could not release stale runner lock; reading it again")
 		}
 	}
-	return fmt.Errorf("could not take the runner lock on %s: it kept changing. Retry the apply. %w", ws.Name, utils.ErrPermanent)
+	return false, fmt.Errorf("could not take the runner lock on %s: it kept changing. Retry the apply. %w", ws.Name, utils.ErrPermanent)
 }
 
 func (t *TFCTrigger) releaseRunnerLock(locks runner.LockStore, ws *TFCWorkspace, mrIID int) (bool, error) {

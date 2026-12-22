@@ -81,8 +81,8 @@ func (t *TFCTrigger) fallBackToManualMode(ctx context.Context, reason string, re
 
 // FallBackToManualMode puts an Auto Mode MR in Manual Mode until it merges. It
 // is the one fallback path for every trigger: an MR that fits no class, a
-// failed class plan pipeline, and an Auto Mode apply that errors or cannot be
-// started. The mark is what makes the fallback stick: resolveAutoMode reads
+// failed class plan pipeline, and an Auto Mode apply that errors, is canceled
+// or cannot be started. The mark is what makes the fallback stick: resolveAutoMode reads
 // it before anything else, so no later push, force-push, plan or `tfc apply`
 // brings TFR_CLASS back, and the mandatory class policy cannot fail the MR
 // again and again.

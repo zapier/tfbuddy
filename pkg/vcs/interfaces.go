@@ -154,6 +154,9 @@ type ProjectSettings interface {
 // job or an external status posted through the commit status API (which is how
 // TFBuddy publishes its own TFC/* statuses).
 type CommitJobStatus interface {
+	// GetID returns the status's ID. GitLab gives a newer status a higher
+	// ID, so it tells the latest of several statuses with one name apart.
+	GetID() int
 	GetName() string
 	GetStatus() string
 	GetPipelineID() int

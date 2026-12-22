@@ -38,6 +38,8 @@ func (f fakePipeline) GetWebURL() string { return f.webURL }
 func (f fakePipeline) GetRef() string    { return f.ref }
 
 type fakeJobStatus struct {
+	// id orders statuses that share a name: the higher one is newer.
+	id           int
 	name         string
 	status       string
 	pipelineID   int
@@ -46,6 +48,7 @@ type fakeJobStatus struct {
 	author string
 }
 
+func (f fakeJobStatus) GetID() int            { return f.id }
 func (f fakeJobStatus) GetName() string       { return f.name }
 func (f fakeJobStatus) GetStatus() string     { return f.status }
 func (f fakeJobStatus) GetPipelineID() int    { return f.pipelineID }

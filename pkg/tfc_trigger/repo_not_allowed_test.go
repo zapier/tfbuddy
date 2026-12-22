@@ -22,6 +22,7 @@ const (
 
 type declineJobStatus struct{ name, status string }
 
+func (s declineJobStatus) GetID() int            { return 1 }
 func (s declineJobStatus) GetName() string       { return s.name }
 func (s declineJobStatus) GetStatus() string     { return s.status }
 func (s declineJobStatus) GetPipelineID() int    { return 900 }

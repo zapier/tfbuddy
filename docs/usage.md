@@ -696,8 +696,9 @@ Manual Mode until it merges. It falls back when:
   workspace does not run in runner mode;
 * a class check fails: a plan pipeline with `TFR_CLASS` does not pass, or a
   workspace does not plan;
-* an Auto Mode apply pipeline fails, or TFBuddy cannot start it for a
-  workspace, for example because another MR holds its runner lock. The apply
+* an Auto Mode apply pipeline fails or is canceled, or TFBuddy cannot start
+  it for a workspace, for example because another MR holds its runner lock or
+  the divergence check cannot run. The apply
   job checks the class policy again before it applies anything, and TFBuddy
   does not tell a denied class from any other failure of the job. The runner
   has no policy override, so nobody applies past a failed class policy;
@@ -772,7 +773,10 @@ all of these hold, and otherwise says why on the MR:
    posted count. Anyone with Developer access can post a status with any
    name, so a `TFR/plan/*` or `TFR/class` status from anyone else is ignored,
    and one of those names that only someone else posted blocks the apply.
-   The head commit's class plans recorded in NATS must also have finished
+   GitLab lists a name once for each pipeline of the commit it was posted on,
+   for example a pending plan posted before the MR pipeline existed and its
+   result posted on that pipeline later, so only TFBuddy's newest status of
+   each name counts. The head commit's class plans recorded in NATS must also have finished
    and passed, with the class the apply would use: `TFR/class` is only what
    TFBuddy last wrote to GitLab, and a write that failed, or a late one from
    plans begun again since, can leave it green.
@@ -809,8 +813,8 @@ apply reads the head again, and runs nothing if it has moved on.
 The apply then decides the MR's mode again, through the same code as a plan,
 and runs nothing if the MR no longer runs in Auto Mode: an approval never
 starts a Manual Mode apply. For Auto Mode, a divergence check that cannot run
-blocks every workspace instead of posting a warning; for a plan, that is a
-failed class check. Then every affected workspace goes through the runner
+blocks every workspace instead of posting a warning, and the MR falls back to
+Manual Mode; for a plan, that is a failed class check. Then every affected workspace goes through the runner
 apply path, exactly as for `tfc apply`: TFBuddy refuses it without a separate
 apply identity, checks the code owners of guarded paths, takes the
 workspace's runner lock, reads from GitLab that the MR targets the default
@@ -819,9 +823,10 @@ the commit as its head, creates the `tfr/apply/` branch at that commit, and
 creates the `tfr:apply` pipeline with the apply identity and
 `TFR_CLASS=<class>`. Once every workspace has applied, the MR merges through
 GitLab auto-merge, pinned to that commit. An Auto Mode apply pipeline that
-fails, or that TFBuddy cannot start for a workspace, falls back to Manual
-Mode, so a retry is a Manual Mode `tfc apply`, which needs a person's
-approval.
+fails or is canceled, or that TFBuddy cannot start for a workspace, falls
+back to Manual Mode, so a retry is a Manual Mode `tfc apply`, which needs a
+person's approval. A canceled apply may have stopped part way through its
+changes, and whoever canceled it stopped automation on purpose.
 
 An Auto Mode MR whose plans have changes in only some workspaces applies all
 of its affected workspaces, as `tfc apply` does: a runner apply without
@@ -851,8 +856,20 @@ pipelines that would change nothing:
    divergence check has already run, so it would not see this merge. A lock
    held by another open MR, or by automation, refuses the merge. Nothing was
    applied, so the MR stays in Auto Mode: approve it again or comment
-   `tfc apply` once the lock is released.
-5. TFBuddy posts a comment and requests GitLab auto-merge pinned to that
+   `tfc apply` once the lock is released. A refused merge releases the locks
+   it took, so it never holds a workspace another MR waits for. A lock the MR
+   already held, from an apply, stays held.
+5. With every lock held, TFBuddy runs the divergence check of step 2 again:
+   an MR that held a lock may have merged since the first check, and no other
+   MR can apply these workspaces now. A change it finds, or a check that
+   cannot run, releases the locks the merge took, and the MR falls back to
+   Manual Mode.
+6. Each workspace whose lock the merge took gets a `skipped`
+   `TFR/apply/<workspace>` status, "nothing to apply". An earlier plan of the
+   same commit with changes left a pending one, which a plan without changes
+   does not clear, and it would hold the merge. A workspace whose lock the MR
+   already held keeps its status: an apply of the MR may still run there.
+7. TFBuddy posts a comment and requests GitLab auto-merge pinned to that
    commit, so GitLab still enforces approvals, conflicts and required
    pipelines. A redelivery of the same approval merges nothing again, and a
    merge GitLab refuses is reported on the MR: merge it by hand.

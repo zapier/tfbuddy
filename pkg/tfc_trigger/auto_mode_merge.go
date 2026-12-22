@@ -10,6 +10,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/zapier/tfbuddy/pkg/runstream"
 	"github.com/zapier/tfbuddy/pkg/utils"
+	"github.com/zapier/tfbuddy/pkg/vcs"
 	"go.opentelemetry.io/otel"
 )
 
@@ -24,20 +25,28 @@ const autoModeMergeAction = "merge"
 // merges the MR instead of starting apply pipelines that would change
 // nothing. workspaces are the MR's affected workspaces, and blocked the ones
 // whose paths the target branch changed since the MR's branch diverged.
+// recheck runs that divergence check again.
 //
 // Like an apply, the merge takes each workspace's runner lock for the MR
 // until it merges. Another MR that holds one has applied its own changes and
 // not merged them yet; merging this MR in between would change the target
 // branch of a workspace whose state is ahead of it, and that MR's divergence
 // check has already run. A lock someone else holds refuses the merge, and
-// the MR stays in Auto Mode: nothing was applied.
+// the MR stays in Auto Mode: nothing was applied. A refused merge releases
+// the locks it took, so it never holds a workspace another MR waits for;
+// a lock the MR already held, from an apply, stays held.
+//
+// The divergence check runs again once the merge holds every lock: an MR
+// that held one may have merged since the first check, and no other MR can
+// apply these workspaces now until this one merges.
 //
 // It reports whether it handled the approval. It does not when the recorded
 // class plans are not all finished, passed and without changes for this
 // class and these workspaces: the approval then applies as usual, through the
 // runner apply path. Once it handles the approval, nothing is applied,
 // whatever the error.
-func (t *TFCTrigger) mergeUnchangedAutoModeMR(ctx context.Context, workspaces []*TFCWorkspace, blocked map[string]struct{}) (bool, error) {
+func (t *TFCTrigger) mergeUnchangedAutoModeMR(ctx context.Context, workspaces []*TFCWorkspace, blocked map[string]struct{},
+	recheck func(context.Context) (map[string]struct{}, error)) (bool, error) {
 	if !t.cfg.AutoMode || t.GetAction() != ApplyAction {
 		return false, nil
 	}
@@ -61,16 +70,7 @@ func (t *TFCTrigger) mergeUnchangedAutoModeMR(ctx context.Context, workspaces []
 	}
 
 	if len(blocked) > 0 {
-		names := make([]string, 0, len(blocked))
-		for name := range blocked {
-			names = append(names, "`"+name+"`")
-		}
-		slices.Sort(names)
-		reason := fmt.Sprintf("the target branch changed the paths of %s since its branch diverged, so its plans without changes may be stale", strings.Join(names, ", "))
-		if err := t.fallBackToManualMode(ctx, reason, true); err != nil {
-			logger.Error().Err(err).Msg("could not fall back to Manual Mode")
-		}
-		return true, utils.CreatePermanentError(fmt.Errorf("refusing to merge this MR without an apply: %s. Rebase it", reason))
+		return true, t.refuseDivergedMerge(ctx, blocked, nil)
 	}
 
 	trigger := t.dispatchTrigger()
@@ -105,13 +105,42 @@ func (t *TFCTrigger) mergeUnchangedAutoModeMR(ctx context.Context, workspaces []
 		span.RecordError(err)
 		return true, utils.CreatePermanentError(fmt.Errorf("refusing to merge this MR without an apply: %w", err))
 	}
+
+	var taken []*TFCWorkspace
+	release := func() {
+		for _, ws := range taken {
+			if _, err := t.releaseRunnerLock(b.Locks(), ws, t.GetMergeRequestIID()); err != nil {
+				logger.Error().Err(err).Str("workspace", ws.Name).Msg("could not release a runner lock the refused merge took")
+			}
+		}
+	}
 	for _, ws := range workspaces {
-		if err := t.acquireRunnerLock(ctx, b.Locks(), ws); err != nil {
+		took, err := t.acquireRunnerLock(ctx, b.Locks(), ws)
+		if err != nil {
 			// The refusal is permanent. Nothing was applied, so the MR stays
 			// in Auto Mode: a new approval or `tfc apply` tries again.
+			release()
 			span.RecordError(err)
 			return true, fmt.Errorf("refusing to merge this MR without an apply: %w", err)
 		}
+		if took {
+			taken = append(taken, ws)
+		}
+	}
+	if blocked, err := recheck(ctx); err != nil || len(blocked) > 0 {
+		release()
+		span.RecordError(err)
+		return true, t.refuseDivergedMerge(ctx, blocked, err)
+	}
+
+	// An earlier plan of this commit with changes posted a pending
+	// TFR/apply/<workspace> status, and a later plan without changes does
+	// not clear it. Left pending, it would hold the merge GitLab schedules
+	// below. No apply of this MR runs in a workspace whose lock this merge
+	// took, so its apply status becomes skipped. One whose lock the MR
+	// already held keeps its status: an apply of the MR may still run there.
+	for _, ws := range taken {
+		t.postRunnerStatusForAction(ctx, ws, ApplyAction, vcs.CommitStateSkipped, "nothing to apply: every class plan passed without changes")
 	}
 
 	if err := t.gl.CreateMergeRequestComment(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace(), fmt.Sprintf(
@@ -125,6 +154,32 @@ func (t *TFCTrigger) mergeUnchangedAutoModeMR(ctx context.Context, workspaces []
 	}
 	logger.Info().Msg("merged an Auto Mode MR whose class plans planned no changes")
 	return true, nil
+}
+
+// refuseDivergedMerge puts the MR in Manual Mode and returns why its merge
+// without an apply was refused: the target branch changed the paths of the
+// blocked workspaces since the MR's branch diverged, so its plans without
+// changes may be stale, or checkErr says why that could not be checked.
+func (t *TFCTrigger) refuseDivergedMerge(ctx context.Context, blocked map[string]struct{}, checkErr error) error {
+	var reason string
+	if checkErr != nil {
+		reason = "TFBuddy could not check the target branch for changes to workspace paths"
+	} else {
+		names := make([]string, 0, len(blocked))
+		for name := range blocked {
+			names = append(names, "`"+name+"`")
+		}
+		slices.Sort(names)
+		reason = fmt.Sprintf("the target branch changed the paths of %s since its branch diverged, so its plans without changes may be stale", strings.Join(names, ", "))
+	}
+	if err := t.fallBackToManualMode(ctx, reason, true); err != nil {
+		log.Error().Err(err).Str("project", t.GetProjectNameWithNamespace()).Int("mergeRequestID", t.GetMergeRequestIID()).
+			Msg("could not fall back to Manual Mode")
+	}
+	if checkErr != nil {
+		return utils.CreatePermanentError(fmt.Errorf("refusing to merge this MR without an apply: %s: %w", reason, checkErr))
+	}
+	return utils.CreatePermanentError(fmt.Errorf("refusing to merge this MR without an apply: %s. Rebase it", reason))
 }
 
 // sameWorkspaceSet reports whether state's class plans are for exactly

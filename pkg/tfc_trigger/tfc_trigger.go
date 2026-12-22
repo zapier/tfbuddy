@@ -762,13 +762,14 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 	blocked, err := t.getModifiedWorkspacesOnTargetBranch(ctx, mr, repo, triggeredWorkspaces)
 	if err != nil && t.cfg.AutoMode {
 		// Auto Mode has nobody reading a warning, so a divergence check that
-		// cannot run blocks every workspace instead.
+		// cannot run blocks every workspace instead. For a plan that is a
+		// failed class check. An apply that cannot start sends no run event
+		// to fall back on, so it falls back here: a retry is then a Manual
+		// Mode apply, which needs a person's approval.
 		t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed,
 			"blocked: could not check the target branch for changes to workspace paths")
-		if t.GetAction() == PlanAction {
-			if ferr := t.fallBackToManualMode(ctx, "TFBuddy could not check the target branch for changes to workspace paths", true); ferr != nil {
-				log.Error().Err(ferr).Msg("could not fall back to Manual Mode")
-			}
+		if ferr := t.fallBackToManualMode(ctx, "TFBuddy could not check the target branch for changes to workspace paths", true); ferr != nil {
+			log.Error().Err(ferr).Msg("could not fall back to Manual Mode")
 		}
 		return nil, utils.CreatePermanentError(fmt.Errorf("could not check the target branch for an Auto Mode MR: %w", err))
 	}
@@ -781,7 +782,10 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 	if t.cfg.AutoModeApproval {
 		// An approved MR whose class plans all passed without changes has
 		// nothing to apply: it is merged instead.
-		if merged, err := t.mergeUnchangedAutoModeMR(ctx, affectedWorkspaces, blocked); merged || err != nil {
+		recheck := func(ctx context.Context) (map[string]struct{}, error) {
+			return t.getModifiedWorkspacesOnTargetBranch(ctx, mr, repo, triggeredWorkspaces)
+		}
+		if merged, err := t.mergeUnchangedAutoModeMR(ctx, affectedWorkspaces, blocked, recheck); merged || err != nil {
 			return &TriggeredTFCWorkspaces{Errored: []*ErroredWorkspace{}, Executed: []string{}}, err
 		}
 	}

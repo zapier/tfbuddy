@@ -55,6 +55,19 @@ func TestPlanStatusBlocker(t *testing.T) {
 		t.Fatalf("expected TFBuddy's statuses to count whatever the case, got %q", got)
 	}
 
+	// GitLab lists a name once per pipeline. A pending plan and TFR/class
+	// posted on an external pipeline before the MR pipeline existed do not
+	// block their newer results on the MR pipeline.
+	twoPipelines := []vcs.CommitJobStatus{
+		fakeJobStatus{id: 1, name: "TFR/plan/svc-a", status: "pending", pipelineID: 7},
+		fakeJobStatus{id: 2, name: vcs.ClassStatusName, status: "pending", pipelineID: 7},
+		fakeJobStatus{id: 3, name: "TFR/plan/svc-a", status: "success", pipelineID: 8},
+		fakeJobStatus{id: 4, name: vcs.ClassStatusName, status: "success", pipelineID: 8},
+	}
+	if got := planStatusBlocker(twoPipelines, tfbuddyUsername); got != "" {
+		t.Fatalf("expected the newest status of each name to count, got %q", got)
+	}
+
 	tests := map[string]struct {
 		statuses []vcs.CommitJobStatus
 		want     string
@@ -106,6 +119,22 @@ func TestPlanStatusBlocker(t *testing.T) {
 		"TFBuddy's account is unknown": {
 			statuses: green,
 			want:     "account is unknown",
+		},
+		"a newer failed plan on another pipeline": {
+			statuses: []vcs.CommitJobStatus{
+				fakeJobStatus{id: 1, name: "TFR/plan/svc-a", status: "success", pipelineID: 7},
+				fakeJobStatus{id: 2, name: "TFR/plan/svc-a", status: "failed", pipelineID: 8},
+				fakeJobStatus{id: 3, name: vcs.ClassStatusName, status: "success", pipelineID: 8},
+			},
+			want: "TFR/plan/svc-a (failed)",
+		},
+		"a newer failed class on another pipeline": {
+			statuses: []vcs.CommitJobStatus{
+				fakeJobStatus{id: 1, name: "TFR/plan/svc-a", status: "success", pipelineID: 8},
+				fakeJobStatus{id: 3, name: vcs.ClassStatusName, status: "failed", pipelineID: 8},
+				fakeJobStatus{id: 2, name: vcs.ClassStatusName, status: "success", pipelineID: 7},
+			},
+			want: "TFR/class is failed",
 		},
 	}
 	for name, tt := range tests {

@@ -1502,6 +1502,20 @@ func (mr *MockCommitJobStatusMockRecorder) GetAuthor() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAuthor", reflect.TypeOf((*MockCommitJobStatus)(nil).GetAuthor))
 }
 
+// GetID mocks base method.
+func (m *MockCommitJobStatus) GetID() int {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetID")
+	ret0, _ := ret[0].(int)
+	return ret0
+}
+
+// GetID indicates an expected call of GetID.
+func (mr *MockCommitJobStatusMockRecorder) GetID() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetID", reflect.TypeOf((*MockCommitJobStatus)(nil).GetID))
+}
+
 // GetName mocks base method.
 func (m *MockCommitJobStatus) GetName() string {
 	m.ctrl.T.Helper()

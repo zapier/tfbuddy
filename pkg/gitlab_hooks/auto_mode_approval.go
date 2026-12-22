@@ -314,15 +314,17 @@ func (w *GitlabEventWorker) classPlansBlocker(proj string, mrIID int, headSHA, c
 // Only statuses that tfbuddy, TFBuddy's own GitLab account, posted count: a
 // TFR/* status anyone else posts is ignored, and a name that only someone
 // else posted blocks the apply.
+//
+// GitLab lists the latest status of each name in each pipeline of the commit.
+// TFBuddy can post one name on two pipelines, for example a pending plan
+// before the MR pipeline exists and its result on that pipeline later, so
+// only TFBuddy's newest status of each name counts.
 func planStatusBlocker(statuses []vcs.CommitJobStatus, tfbuddy string) string {
 	if tfbuddy == "" {
 		return "TFBuddy's GitLab account is unknown, so its statuses cannot be told apart from anyone else's"
 	}
 	planPrefix := vcs.RunnerCommitStatusPrefix + "plan/"
-	var plans int
-	var notGreen []string
-	class := ""
-	ours := map[string]bool{}
+	latest := map[string]vcs.CommitJobStatus{}
 	var foreign []string
 	for _, s := range statuses {
 		name := s.GetName()
@@ -333,7 +335,21 @@ func planStatusBlocker(statuses []vcs.CommitJobStatus, tfbuddy string) string {
 			foreign = append(foreign, name)
 			continue
 		}
-		ours[name] = true
+		if prev, ok := latest[name]; !ok || s.GetID() > prev.GetID() {
+			latest[name] = s
+		}
+	}
+	var foreignOnly []string
+	for _, name := range foreign {
+		if _, ours := latest[name]; !ours && !slices.Contains(foreignOnly, name) {
+			foreignOnly = append(foreignOnly, name)
+		}
+	}
+	slices.Sort(foreignOnly)
+	var plans int
+	var notGreen []string
+	class := ""
+	for name, s := range latest {
 		if name == vcs.ClassStatusName {
 			class = s.GetStatus()
 			continue
@@ -343,13 +359,7 @@ func planStatusBlocker(statuses []vcs.CommitJobStatus, tfbuddy string) string {
 			notGreen = append(notGreen, fmt.Sprintf("%s (%s)", name, s.GetStatus()))
 		}
 	}
-	var foreignOnly []string
-	for _, name := range foreign {
-		if !ours[name] && !slices.Contains(foreignOnly, name) {
-			foreignOnly = append(foreignOnly, name)
-		}
-	}
-	slices.Sort(foreignOnly)
+	slices.Sort(notGreen)
 	switch {
 	case len(foreignOnly) > 0:
 		return fmt.Sprintf("%s on the head commit was not posted by TFBuddy", strings.Join(foreignOnly, ", "))

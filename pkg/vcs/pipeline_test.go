@@ -74,6 +74,7 @@ func TestSelectPipelineForCommit(t *testing.T) {
 
 type stubJobStatus struct{ name string }
 
+func (s stubJobStatus) GetID() int            { return 0 }
 func (s stubJobStatus) GetName() string       { return s.name }
 func (s stubJobStatus) GetStatus() string     { return "" }
 func (s stubJobStatus) GetPipelineID() int    { return 0 }
