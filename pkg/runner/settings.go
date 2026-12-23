@@ -30,8 +30,9 @@ type Settings struct {
 	// GuardedPaths are files whose change needs code owner approval before
 	// runner pipelines run (DefaultGuardedPaths when not set).
 	GuardedPaths []string
-	// GuardedRepos are lowercase project paths whose runner plans wait
-	// for the merge request's approval.
+	// GuardedRepos are lowercase project paths whose runner plans also
+	// wait for the merge request's approval. Runner pipelines in every
+	// project need a merge request into the default branch.
 	GuardedRepos []string
 	// ApprovalSyncWait bounds how long a guarded repository's approval
 	// check waits for GitLab to settle the approvals after a push. 0

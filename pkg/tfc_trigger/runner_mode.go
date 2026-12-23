@@ -141,8 +141,10 @@ func runnerRefusalHint(action TriggerAction, err error) string {
 	switch {
 	case errors.As(err, &target) && action == ApplyAction:
 		return fmt.Sprintf(" Runner mode applies only merge requests into the default branch, whose approval rules it relies on. Retarget the merge request to `%s`, get it approved there, then comment `tfc apply` again.", target.Default)
-	case errors.As(err, &target):
+	case errors.As(err, &target) && target.PlanNeedsApproval:
 		return fmt.Sprintf(" Runner plans in this repository wait for an approved merge request into the default branch. Retarget the merge request to `%s`, get it approved there, then comment `tfc %v` again.", target.Default, action)
+	case errors.As(err, &target):
+		return fmt.Sprintf(" Runner pipelines run only for merge requests into the default branch, which TFBuddy checks changes to runner files against. Retarget the merge request to `%s`, or merge `%s` first and then retarget it, then comment `tfc %v` again.", target.Default, target.Target, action)
 	case errors.As(err, &moved) && action == ApplyAction:
 		return " TFBuddy applies only the commit `tfc apply` was run on. Comment `tfc apply` again once the merge request is approved at its head."
 	case errors.As(err, &moved):

@@ -17,8 +17,9 @@ type Backend interface {
 	DetectRoot(ctx context.Context, project, dir, sha string) (Root, error)
 	StartPipeline(ctx context.Context, req PipelineRequest) (*tfe.Run, error)
 	CanApply() error
-	// CheckRunnerFiles refuses (ErrRefused) a merge request whose changed
-	// runner files lack code owner approval at sha.
+	// CheckRunnerFiles refuses (ErrRefused) a merge request that doesn't
+	// target the project's default branch, or whose changed runner files
+	// lack code owner approval at sha.
 	CheckRunnerFiles(ctx context.Context, project string, iid int, sha string) error
 	Locks() LockStore
 }

@@ -83,7 +83,7 @@ The full list of supported environment variables and flags is described below:
 |`TFBUDDY_RUNNER_PIPELINE_TIMEOUT`|`--runner-pipeline-timeout`|How long a runner pipeline may take before TFBuddy reports the run as errored. TFBuddy does not cancel it.|`1h0m0s`|
 |`TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN`|`--runner-apply-gitlab-token`|GitLab token of a separate identity that runner mode uses only to create the pipelines that run `terraform apply`. Plans, notes and statuses use `GITLAB_TOKEN`. When it is empty or belongs to TFBuddy's own user, every runner apply is refused.||
 |`TFBUDDY_RUNNER_GUARDED_PATHS`|`--runner-guarded-paths`|Comma-separated paths whose change keeps runner mode from planning or applying a merge request until the GitLab code owner rules covering them are approved at its head. `dir/**` is everything under dir. Empty means `.gitlab-ci.yml,.gitlab/**,scripts/tfr/**,ci/**,cells/**`.||
-|`TFBUDDY_RUNNER_GUARDED_REPOS`|`--runner-guarded-repos`|Comma-separated GitLab project paths (`group/project`, compared without regard to case) whose runner plans wait until the merge request targets the default branch and is approved at its head, by GitLab's verdict on all of its approval rules. Runner applies always need both. Merge requests in other repositories plan before they are approved.||
+|`TFBUDDY_RUNNER_GUARDED_REPOS`|`--runner-guarded-repos`|Comma-separated GitLab project paths (`group/project`, compared without regard to case) whose runner plans also wait until the merge request is approved at its head, by GitLab's verdict on all of its approval rules. Runner applies always need that. Runner plans and applies in every repository need a merge request into the default branch. Merge requests in other repositories plan before they are approved.||
 |`TFBUDDY_RUNNER_MIN_TERRAFORM_VERSION`|`--runner-min-terraform-version`|Oldest Terraform a runner job may select. A workspace root pinned below it, or with no exact pin, keeps the job's default image. Must be an exact x.y.z.|`1.10.0`|
 |`TFBUDDY_RUNNER_APPROVAL_SYNC_WAIT`|`--runner-approval-sync-wait`|How long the approval check of a repository in `TFBUDDY_RUNNER_GUARDED_REPOS` waits for GitLab to finish syncing approvals after a push. For up to about 15 seconds after a push GitLab reports the merge request as not approved (`detailed_merge_status` `approvals_syncing`), even when the push keeps the approvals. While GitLab reports that or another transient state (`checking`, `unchecked`, `preparing`), TFBuddy reads the approval and the head again with backoff, and refuses only once GitLab has settled or this time is up. 0 doesn't wait. At most 2m.|`30s`|
 <!-- END GENERATED CONFIGURATION -->
@@ -405,6 +405,17 @@ file it can't read doesn't keep that root from Terraform Cloud. If it can't
 tell the backend, or the pipeline doesn't produce a valid summary, it reports a
 failure and never falls back to Terraform Cloud.
 
+Runner plans and applies run only for merge requests into the project's
+default branch, read from GitLab. TFBuddy finds the runner files a merge
+request changes in its diff against its target branch, and approval rules
+usually cover only the default branch. A merge request into another branch,
+such as one stacked on a feature branch that changes the CI configuration,
+would show none of that branch's changes, so it gets a failed `TFR/` status
+that says why instead of a pipeline. Retarget it to the default branch (after
+merging its target branch, if it shouldn't carry that branch's changes), then
+comment `tfc plan`. TFBuddy checks the target again after reading the files and
+approvals. Terraform Cloud workspaces in the same merge request plan as before.
+
 A runner pipeline only ever runs the commit TFBuddy was asked to run:
 
 - A plan runs on the merge request's source branch, and only while that branch
@@ -417,10 +428,10 @@ A runner pipeline only ever runs the commit TFBuddy was asked to run:
   This relies on the project resetting approvals when commits are pushed.
 - A pipeline GitLab creates on any other commit is canceled, and the run fails.
 
-In a repository listed in `TFBUDDY_RUNNER_GUARDED_REPOS`, runner plans
-wait for the merge request to target the default branch and be approved at its
-head, the same checks an apply makes. TFBuddy doesn't plan on approval by
-itself: comment `tfc plan` once it is approved.
+In a repository listed in `TFBUDDY_RUNNER_GUARDED_REPOS`, runner plans also
+wait for the merge request to be approved at its head, as an apply does.
+TFBuddy doesn't plan on approval by itself: comment `tfc plan` once it is
+approved.
 
 For up to about 15 seconds after a push, GitLab reports a merge request as not
 approved while it decides which approvals the new diff keeps
@@ -448,7 +459,7 @@ path, or merge requests that change it are refused.
 | `TFBUDDY_RUNNER_PIPELINE_TIMEOUT` | When an unfinished pipeline is reported as errored. Default `60m`. TFBuddy doesn't cancel it. |
 | `TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN` | Token of a separate GitLab identity, used only to create the pipelines that run `terraform apply`. Without it, or if it belongs to TFBuddy's own user, every runner apply is refused. Set it from a secret. |
 | `TFBUDDY_RUNNER_GUARDED_PATHS` | Paths (`dir/**` or a `path.Match` pattern) whose change needs code owner approval before runner pipelines run. Default `.gitlab-ci.yml,.gitlab/**,scripts/tfr/**,ci/**,cells/**`. |
-| `TFBUDDY_RUNNER_GUARDED_REPOS` | GitLab projects whose runner plans wait for an approved merge request into the default branch. Empty by default. |
+| `TFBUDDY_RUNNER_GUARDED_REPOS` | GitLab projects whose runner plans also wait for the merge request's approval. Empty by default. |
 | `TFBUDDY_RUNNER_APPROVAL_SYNC_WAIT` | How long those projects' approval check waits for GitLab to finish syncing approvals after a push. Default `30s`, at most `2m`; `0` doesn't wait. |
 
 #### Turning it on

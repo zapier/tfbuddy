@@ -74,27 +74,28 @@ func listSome(items []string) string {
 	return fmt.Sprintf("%s and %d more", strings.Join(items[:most], ", "), len(items)-most)
 }
 
-// CheckRunnerFiles refuses runner pipelines for a merge request that changes a
-// guarded file until every code owner rule covering it is approved at sha. In
-// a project listed in GuardedRepos it also refuses them, plans included,
-// until the merge request targets the default branch and is approved at sha:
-// an approval on another branch may need no reviewer. The head, the changed
-// files and the approvals all come from GitLab.
+// CheckRunnerFiles refuses runner pipelines, plans and applies, for a merge
+// request that doesn't target the project's default branch: TFBuddy reads the
+// guarded files a merge request changes from its diff against its target, so
+// one into a branch that already changes them would show none, and approval
+// rules usually cover only the default branch. It also refuses them for a
+// merge request that changes a guarded file until every code owner rule
+// covering it is approved at sha. In a project listed in GuardedRepos it also
+// refuses plans until the merge request is approved at sha. The head, the
+// target, the changed files and the approvals all come from GitLab.
 func (c *Client) CheckRunnerFiles(ctx context.Context, project string, iid int, sha string) error {
 	mr, err := c.checkHead(ctx, project, iid, sha)
 	if err != nil {
 		return err
 	}
-	needApproval := c.settings.PlanNeedsApproval(project)
-	var def string
-	if needApproval {
-		if def, err = c.defaultBranch(ctx, project); err != nil {
-			return err
-		}
-		if err := checkTarget(mr, iid, def); err != nil {
-			return err
-		}
+	def, err := c.defaultBranch(ctx, project)
+	if err != nil {
+		return err
 	}
+	if err := c.checkTarget(mr, project, iid, def); err != nil {
+		return err
+	}
+	needApproval := c.settings.PlanNeedsApproval(project)
 	if mr.Overflow {
 		return refuse(fmt.Errorf("merge request !%d changes more files than GitLab lists, so TFBuddy can't tell whether it changes runner files", iid))
 	}
@@ -121,14 +122,13 @@ func (c *Client) CheckRunnerFiles(ctx context.Context, project string, iid int, 
 		}
 	}
 	// The files, rules and approval are sha's only if the head didn't move
-	// meanwhile, and the approval counts only if the target didn't change.
+	// meanwhile, and the files and the approval count only if the target
+	// didn't change.
 	if mr, err = c.checkHead(ctx, project, iid, sha); err != nil {
 		return err
 	}
-	if needApproval {
-		if err := checkTarget(mr, iid, def); err != nil {
-			return err
-		}
+	if err := c.checkTarget(mr, project, iid, def); err != nil {
+		return err
 	}
 	if !approval.approved {
 		err := fmt.Errorf("merge request !%d is %w at %s, and runner plans in %s wait for its approval", iid, ErrNotApproved, shortSHA(sha), project)
@@ -271,7 +271,7 @@ func (c *Client) readApproval(ctx context.Context, project string, iid int, sha,
 			}
 			return approvalRead{}, err
 		}
-		if err := checkTarget(mr, iid, def); err != nil {
+		if err := c.checkTarget(mr, project, iid, def); err != nil {
 			return approvalRead{}, err
 		}
 		status = mr.DetailedMergeStatus
