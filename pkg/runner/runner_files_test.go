@@ -41,7 +41,7 @@ func checkFiles(gl *fakeGitLab) error {
 func TestCheckRunnerFilesWithoutRunnerFiles(t *testing.T) {
 	gl := &fakeGitLab{mrFiles: []string{"services/example/staging/us-east-1/main.tf", "scripts/other.py"}}
 	require.NoError(t, checkFiles(gl))
-	assert.Equal(t, []string{"GetMergeRequest", "ListMergeRequestFiles", "GetMergeRequest"}, gl.calls,
+	assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles", "GetMergeRequest"}, gl.calls,
 		"no approval rules are read when no runner file changed")
 }
 
@@ -123,18 +123,24 @@ func TestCheckRunnerFilesHeadMoved(t *testing.T) {
 	gl = &fakeGitLab{
 		mrFiles: []string{"services/example/staging/us-east-1/main.tf"},
 		mrs: []MergeRequest{
-			{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123},
-			{State: "opened", SHA: otherSHA, ProjectID: 123, SourceProjectID: 123},
+			{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: "main"},
+			{State: "opened", SHA: otherSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: "main"},
 		},
 	}
 	require.ErrorAs(t, checkFiles(gl), new(*HeadMovedError), "files read while the head moved belong to another commit")
 }
 
 func TestCheckRunnerFilesFailsClosed(t *testing.T) {
-	gl := &fakeGitLab{mrs: []MergeRequest{{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123, Overflow: true}}}
+	gl := &fakeGitLab{mrs: []MergeRequest{{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: "main", Overflow: true}}}
 	err := checkFiles(gl)
 	require.ErrorIs(t, err, ErrRefused)
 	assert.ErrorContains(t, err, "more files than GitLab lists")
+
+	gl = &fakeGitLab{mrFiles: []string{"main.tf"}, defaultErr: errors.New("502")}
+	err = checkFiles(gl)
+	require.ErrorContains(t, err, "could not read the default branch of example/terraform: 502")
+	assert.NotErrorIs(t, err, ErrRefused)
+	assert.NotContains(t, gl.calls, "ListMergeRequestFiles", "nothing more is read without the default branch")
 
 	gl = &fakeGitLab{mrFilesErr: errors.New("502")}
 	require.ErrorContains(t, checkFiles(gl), "could not list the files of merge request !42")
@@ -199,7 +205,7 @@ func TestCheckRunnerFilesGuardedRepoHeadMovedAndReadFailure(t *testing.T) {
 	assert.NotErrorIs(t, err, ErrRefused)
 }
 
-func TestCheckRunnerFilesGuardedRepoTargetBranch(t *testing.T) {
+func TestCheckRunnerFilesTargetBranch(t *testing.T) {
 	mr := func(target string) MergeRequest {
 		return MergeRequest{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: target}
 	}
@@ -212,15 +218,26 @@ func TestCheckRunnerFilesGuardedRepoTargetBranch(t *testing.T) {
 		mrs           []MergeRequest
 		wantErr       string
 	}{
-		{name: "approved into the default branch", project: "example/terraform", mrs: []MergeRequest{mr("main")}},
-		{name: "approved into a default branch with another name", project: "example/terraform", defaultBranch: "trunk", mrs: []MergeRequest{mr("trunk")}},
-		{name: "approved into another branch", project: "example/terraform", mrs: []MergeRequest{mr("release")},
+		{name: "guarded: approved into the default branch", project: "example/terraform", mrs: []MergeRequest{mr("main")}},
+		{name: "guarded: approved into a default branch with another name", project: "example/terraform", defaultBranch: "trunk", mrs: []MergeRequest{mr("trunk")}},
+		{name: "guarded: approved into another branch", project: "example/terraform", mrs: []MergeRequest{mr("release")},
 			wantErr: "merge request !42 targets branch release, not the default branch main"},
-		{name: "retargeted after the approval was read", project: "example/terraform", mrs: []MergeRequest{mr("main"), mr("release")},
+		{name: "guarded: retargeted after the approval was read", project: "example/terraform", mrs: []MergeRequest{mr("main"), mr("release")},
 			wantErr: "merge request !42 targets branch release, not the default branch main"},
-		{name: "no default branch", project: "example/terraform", noDefault: true, mrs: []MergeRequest{mr("main")},
+		{name: "guarded: no default branch", project: "example/terraform", noDefault: true, mrs: []MergeRequest{mr("main")},
 			wantErr: "example/terraform has no default branch"},
-		{name: "unlisted repository plans into any branch", project: "example/other", mrs: []MergeRequest{mr("release")}},
+		{name: "unguarded: into the default branch", project: "example/other", mrs: []MergeRequest{mr("main")}},
+		{name: "unguarded: into a default branch with another name", project: "example/other", defaultBranch: "trunk", mrs: []MergeRequest{mr("trunk")}},
+		{name: "unguarded: into another branch", project: "example/other", mrs: []MergeRequest{mr("feature")},
+			wantErr: "merge request !42 targets branch feature, not the default branch main"},
+		{name: "unguarded: into main where trunk is the default branch", project: "example/other", defaultBranch: "trunk", mrs: []MergeRequest{mr("main")},
+			wantErr: "merge request !42 targets branch main, not the default branch trunk"},
+		{name: "unguarded: retargeted away while the files were read", project: "example/other", mrs: []MergeRequest{mr("main"), mr("feature")},
+			wantErr: "merge request !42 targets branch feature, not the default branch main"},
+		{name: "unguarded: retargeted to the default branch while the files were read", project: "example/other", mrs: []MergeRequest{mr("feature"), mr("main")},
+			wantErr: "merge request !42 targets branch feature, not the default branch main"},
+		{name: "unguarded: no default branch", project: "example/other", noDefault: true, mrs: []MergeRequest{mr("main")},
+			wantErr: "example/other has no default branch"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -235,13 +252,41 @@ func TestCheckRunnerFilesGuardedRepoTargetBranch(t *testing.T) {
 		})
 	}
 
-	gl := &fakeGitLab{mrFiles: plain, mrs: []MergeRequest{mr("release")}}
-	require.ErrorAs(t, checkFilesIn(gl, "example/terraform", "example/terraform"), new(*TargetBranchError))
-	assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch"}, gl.calls, "refused before files or approvals are read")
+	// Refused before the files or the approval are read, in every project,
+	// and the refusal says whether plans there also wait for approval.
+	for _, tt := range []struct {
+		project       string
+		needsApproval bool
+	}{{"example/terraform", true}, {"example/other", false}} {
+		gl := &fakeGitLab{mrFiles: plain, mrs: []MergeRequest{mr("release")}}
+		err := checkFilesIn(gl, tt.project, "example/terraform")
+		var target *TargetBranchError
+		require.ErrorAs(t, err, &target, tt.project)
+		assert.Equal(t, TargetBranchError{IID: 42, Target: "release", Default: "main", PlanNeedsApproval: tt.needsApproval}, *target, tt.project)
+		assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch"}, gl.calls, tt.project)
+	}
 
-	gl = &fakeGitLab{mrFiles: plain, mrs: []MergeRequest{mr("release")}}
+	// Into the default branch, an unguarded project reads no approval.
+	gl := &fakeGitLab{mrFiles: plain, notApproved: true}
 	require.NoError(t, checkFilesIn(gl, "example/other", "example/terraform"))
-	assert.NotContains(t, gl.calls, "GetDefaultBranch", "other repositories don't read the default branch")
+	assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles", "GetMergeRequest"}, gl.calls)
+}
+
+// A merge request into a branch that already changes the runner files shows
+// none in its own diff, so it would run them unreviewed: refused whatever its
+// diff says or who approved it. The check is the same for plans and applies.
+func TestCheckRunnerFilesRefusesStackedMergeRequests(t *testing.T) {
+	stacked := []MergeRequest{{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: "change-ci"}}
+	for _, files := range [][]string{
+		{"services/example/staging/us-east-1/main.tf"},
+		{".gitlab-ci.yml"},
+	} {
+		gl := &fakeGitLab{mrFiles: files, mrs: stacked, rules: tfrRules("/.gitlab-ci.yml")}
+		err := checkFiles(gl)
+		require.ErrorIs(t, err, ErrRefused, files)
+		require.ErrorAs(t, err, new(*TargetBranchError), files)
+		assert.NotContains(t, gl.calls, "ListMergeRequestFiles", files)
+	}
 }
 
 // syncClient checks a merge request in the guarded repository
@@ -419,7 +464,7 @@ func TestCheckRunnerFilesApprovalSyncOnlyInGuardedRepos(t *testing.T) {
 	// Other repositories plan before approval, so nothing waits.
 	gl := &fakeGitLab{mrFiles: []string{"main.tf"}, mrs: mrsWithStatus(testSHA, "approvals_syncing"), notApproved: true}
 	require.NoError(t, checkSync(syncClient(gl, 30*time.Second), "example/other"))
-	assert.Equal(t, []string{"GetMergeRequest", "ListMergeRequestFiles", "GetMergeRequest"}, gl.calls)
+	assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles", "GetMergeRequest"}, gl.calls)
 }
 
 func TestCheckRunnerFilesGuardedRepoReadsCodeOwnerRulesAfterApprovalSync(t *testing.T) {

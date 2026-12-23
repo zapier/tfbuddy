@@ -75,7 +75,7 @@ func TestRunnerMode_GuardedRepoRefusalOnPushSaysWhatToDo(t *testing.T) {
 			err:  refused{fmt.Errorf("merge request !101 is %w at 01234567, and runner plans in zapier/tfbuddy wait for its approval", runner.ErrNotApproved)},
 			want: "and runner plans in zapier/tfbuddy wait for its approval. Get it approved at its head, then comment `tfc plan` again."},
 		{name: "into another branch",
-			err:  refused{&runner.TargetBranchError{IID: 101, Target: "release", Default: "main"}},
+			err:  refused{&runner.TargetBranchError{IID: 101, Target: "release", Default: "main", PlanNeedsApproval: true}},
 			want: "not the default branch main. Runner plans in this repository wait for an approved merge request into the default branch. Retarget the merge request to `main`, get it approved there, then comment `tfc plan` again."},
 		{name: "not approved while GitLab was still syncing approvals",
 			err: refused{&runner.ApprovalSyncError{Status: "approvals_syncing", Waited: 30 * time.Second,
@@ -159,17 +159,96 @@ func TestRunnerMode_RunnerFilesReadFailureFailsClosed(t *testing.T) {
 }
 
 func TestRunnerMode_RunnerFilesDoNotTouchTFCWorkspaces(t *testing.T) {
-	rt := newRunnerTest(t)
-	rt.fake.detection = runner.Detection{Backend: "remote", File: "terraform.tf"}
-	rt.fake.filesErr = runnerFilesRefusal()
-	expectTFCPlan(rt)
+	for _, filesErr := range []error{
+		runnerFilesRefusal(),
+		refused{&runner.TargetBranchError{IID: 101, Target: "feature", Default: "main"}},
+	} {
+		t.Run(filesErr.Error(), func(t *testing.T) {
+			rt := newRunnerTest(t)
+			rt.fake.detection = runner.Detection{Backend: "remote", File: "terraform.tf"}
+			rt.fake.filesErr = filesErr
+			expectTFCPlan(rt)
 
-	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.CommentTrigger}).
-		TriggerTFCEvents(context.Background())
-	require.NoError(t, err)
-	assert.Empty(t, result.Errored, "a Terraform Cloud workspace runs as before")
-	assert.Empty(t, rt.fake.filesChecks, "runner files are not checked for a Terraform Cloud workspace")
-	assert.Empty(t, rt.fake.started)
+			result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.CommentTrigger}).
+				TriggerTFCEvents(context.Background())
+			require.NoError(t, err)
+			assert.Empty(t, result.Errored, "a Terraform Cloud workspace runs as before")
+			assert.Empty(t, rt.fake.filesChecks, "runner files are not checked for a Terraform Cloud workspace")
+			assert.Empty(t, rt.fake.started)
+		})
+	}
+}
+
+const nonDefaultPlanHint = "Runner pipelines run only for merge requests into the default branch, which TFBuddy checks changes to runner files against. " +
+	"Retarget the merge request to `main`, or merge `feature` first and then retarget it, then comment `tfc plan` again."
+
+// A merge request into a branch other than the default one gets no runner
+// pipeline in any repository, plans included.
+func TestRunnerMode_NonDefaultTargetRefusesPlanAndApply(t *testing.T) {
+	notDefault := refused{&runner.TargetBranchError{IID: 101, Target: "feature", Default: "main"}}
+
+	t.Run("plan on push", func(t *testing.T) {
+		rt := newRunnerTest(t)
+		rt.noTFC()
+		rt.fake.filesErr = notDefault
+		want := runstream.MergeRequestNotice{VcsProvider: "gitlab", Project: "zapier/tfbuddy", MergeRequest: 101, Kind: "runner-files@" + runnerSHA}
+		rt.suite.MockStreamClient.EXPECT().ClaimMergeRequestNotice(want).Return(runstream.MergeRequestNoticeLease{Notice: want, Revision: 1}, true, nil)
+		var note string
+		rt.suite.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, "zapier/tfbuddy", gomock.Any()).
+			DoAndReturn(func(_ context.Context, _ int, _, body string) error {
+				note = body
+				return nil
+			})
+		rt.suite.MockStreamClient.EXPECT().ConfirmMergeRequestNotice(want).Return(nil)
+
+		result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.MergeRequestEventTrigger}).
+			TriggerTFCEvents(context.Background())
+		require.NoError(t, err)
+		require.Len(t, result.Errored, 1)
+		assert.Empty(t, rt.fake.started, "no plan pipeline")
+		assert.Equal(t, ":no_entry: TFBuddy did not start runner pipelines for "+runnerSHA+
+			": merge request !101 targets branch feature, not the default branch main. "+nonDefaultPlanHint, note)
+		tfr, tfc := rt.runnerStatuses()
+		assert.Empty(t, tfc)
+		require.Len(t, tfr, 1)
+		assert.Equal(t, vcs.CommitStateFailed, tfr[0].State)
+		assert.Equal(t, "plan", tfr[0].Action)
+	})
+
+	t.Run("plan comment", func(t *testing.T) {
+		rt := newRunnerTest(t)
+		rt.noTFC()
+		rt.fake.filesErr = notDefault
+
+		result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.CommentTrigger}).
+			TriggerTFCEvents(context.Background())
+		require.NoError(t, err)
+		require.Len(t, result.Errored, 1)
+		assert.True(t, strings.HasSuffix(result.Errored[0].Error, "refusing to run runner plan for workspace service-tfbuddy: "+
+			"merge request !101 targets branch feature, not the default branch main. "+nonDefaultPlanHint), result.Errored[0].Error)
+		assert.Empty(t, rt.fake.started)
+	})
+
+	t.Run("apply comment", func(t *testing.T) {
+		rt := newRunnerTest(t)
+		rt.noTFC()
+		rt.fake.filesErr = notDefault
+
+		result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.ApplyAction, TriggerSource: tfc_trigger.CommentTrigger}).
+			TriggerTFCEvents(context.Background())
+		require.NoError(t, err)
+		require.Len(t, result.Errored, 1)
+		assert.True(t, strings.HasSuffix(result.Errored[0].Error, "refusing to run runner apply for workspace service-tfbuddy: "+
+			"merge request !101 targets branch feature, not the default branch main. "+
+			"Runner mode applies only merge requests into the default branch, whose approval rules it relies on. "+
+			"Retarget the merge request to `main`, get it approved there, then comment `tfc apply` again."), result.Errored[0].Error)
+		assert.Empty(t, rt.fake.started)
+		assert.Empty(t, rt.fake.locks.holder("zapier-test", "service-tfbuddy"), "refused before the lock")
+		tfr, _ := rt.runnerStatuses()
+		require.Len(t, tfr, 1)
+		assert.Equal(t, "apply", tfr[0].Action)
+		assert.Equal(t, vcs.CommitStateFailed, tfr[0].State)
+	})
 }
 
 func TestRunnerMode_RefusedPipelineExplainsWhy(t *testing.T) {
@@ -223,8 +302,14 @@ func TestRunnerMode_RefusedPipelineExplainsWhy(t *testing.T) {
 		{
 			name:   "plan of a merge request into another branch in a repository whose plans wait for approval",
 			action: tfc_trigger.PlanAction, source: tfc_trigger.CommentTrigger,
-			err:  refused{&runner.TargetBranchError{IID: 101, Target: "release", Default: "main"}},
+			err:  refused{&runner.TargetBranchError{IID: 101, Target: "release", Default: "main", PlanNeedsApproval: true}},
 			want: ":no_entry: refusing to run runner plan for workspace service-tfbuddy: merge request !101 targets branch release, not the default branch main. Runner plans in this repository wait for an approved merge request into the default branch. Retarget the merge request to `main`, get it approved there, then comment `tfc plan` again.",
+		},
+		{
+			name:   "plan of a merge request into another branch",
+			action: tfc_trigger.PlanAction, source: tfc_trigger.CommentTrigger,
+			err:  refused{&runner.TargetBranchError{IID: 101, Target: "feature", Default: "main"}},
+			want: ":no_entry: refusing to run runner plan for workspace service-tfbuddy: merge request !101 targets branch feature, not the default branch main. " + nonDefaultPlanHint,
 		},
 		{
 			name:   "a failure is not a refusal",

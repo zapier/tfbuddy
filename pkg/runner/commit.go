@@ -66,6 +66,9 @@ func (e *PipelineCommitError) Error() string {
 type TargetBranchError struct {
 	IID             int
 	Target, Default string
+	// PlanNeedsApproval is set when runner plans in the project also wait for
+	// the merge request's approval (Settings.GuardedRepos).
+	PlanNeedsApproval bool
 }
 
 func (e *TargetBranchError) Error() string {
@@ -107,7 +110,7 @@ func (c *Client) checkApprovedHead(ctx context.Context, req PipelineRequest) (st
 	if err != nil {
 		return "", err
 	}
-	if err := checkTarget(mr, req.MergeRequestIID, def); err != nil {
+	if err := c.checkTarget(mr, req.Project, req.MergeRequestIID, def); err != nil {
 		return "", err
 	}
 	approved, err := c.api.MergeRequestApproved(ctx, req.Project, req.MergeRequestIID)
@@ -133,10 +136,13 @@ func (c *Client) defaultBranch(ctx context.Context, project string) (string, err
 
 // checkTarget refuses a merge request into any branch but the default one.
 // Approval rules such as required code owners usually cover only the default
-// branch, and an apply changes infrastructure before anything merges.
-func checkTarget(mr *MergeRequest, iid int, def string) error {
+// branch, the runner files a merge request changes are read from its diff
+// against its target, and an apply changes infrastructure before anything
+// merges.
+func (c *Client) checkTarget(mr *MergeRequest, project string, iid int, def string) error {
 	if mr.TargetBranch != def {
-		return refuse(&TargetBranchError{IID: iid, Target: mr.TargetBranch, Default: def})
+		return refuse(&TargetBranchError{IID: iid, Target: mr.TargetBranch, Default: def,
+			PlanNeedsApproval: c.settings.PlanNeedsApproval(project)})
 	}
 	return nil
 }
@@ -189,7 +195,7 @@ func (c *Client) startApply(ctx context.Context, req PipelineRequest) (*Pipeline
 	// Read again, so a push or a retarget during the approval read is caught.
 	mr, err := c.checkHead(ctx, req.Project, req.MergeRequestIID, sha)
 	if err == nil {
-		err = checkTarget(mr, req.MergeRequestIID, def)
+		err = c.checkTarget(mr, req.Project, req.MergeRequestIID, def)
 	}
 	if err != nil {
 		c.deleteBranch(ctx, req.Project, branch)
