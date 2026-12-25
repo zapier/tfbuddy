@@ -101,7 +101,7 @@ func (task *TFRunPollingTask) update(ctx context.Context) error {
 	b, _ := encodeTFRunPollingTask(ctx, task)
 	rev, err := task.stream.pollingKV.Update(pollingKVKey(task), b, task.Revision)
 	if err != nil {
-		// TODO: are there are errors we need to handle?
+		// TODO: are there any errors we need to handle?
 		log.Debug().Err(err).Msg("failed to update polling task KV entry")
 		return err
 	}
