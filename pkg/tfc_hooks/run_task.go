@@ -11,7 +11,7 @@ func RunTaskHandler(c echo.Context) error {
 	event := RunTaskEvent{}
 
 	if err := (&echo.DefaultBinder{}).BindBody(c, &event); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshall event payload")
+		log.Error().Err(err).Msg("failed to unmarshal event payload")
 		return err
 	}
 

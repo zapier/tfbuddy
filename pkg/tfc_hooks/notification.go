@@ -75,7 +75,7 @@ func (h *NotificationHandler) Handler() func(c echo.Context) error {
 		event := NotificationPayload{}
 
 		if err := (&echo.DefaultBinder{}).BindBody(c, &event); err != nil {
-			log.Error().Err(err).Msg("failed to unmarshall event payload")
+			log.Error().Err(err).Msg("failed to unmarshal event payload")
 			labels["status"] = "error"
 			tfcNotificationsReceived.With(labels).Inc()
 			return err
