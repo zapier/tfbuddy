@@ -543,7 +543,7 @@ func (t *TFCTrigger) resolveAutoMode(ctx context.Context, mr vcs.DetailedMR, tri
 	if err != nil {
 		return err
 	}
-	files := mrc.NewPaths()
+	files := mrc.Paths()
 	commits, err := t.gl.GetMergeRequestCommits(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace())
 	if err != nil {
 		return fmt.Errorf("could not list the MR's commits. %w", err)

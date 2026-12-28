@@ -31,12 +31,17 @@ type MRChanges struct {
 	Files   []ChangedFile
 }
 
-// NewPaths returns the path of every changed file after the change, as the
-// merge request's file list names it.
-func (c *MRChanges) NewPaths() []string {
+// Paths returns the paths the merge request changes, as its file list names
+// them: every file's path after the change and, for a renamed file, its path
+// before too. A rename changes both directories, and moving a file out of a
+// path is a change to that path.
+func (c *MRChanges) Paths() []string {
 	paths := make([]string, 0, len(c.Files))
 	for _, f := range c.Files {
 		paths = append(paths, f.NewPath)
+		if f.Renamed {
+			paths = append(paths, f.OldPath)
+		}
 	}
 	return paths
 }

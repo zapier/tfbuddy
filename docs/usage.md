@@ -683,7 +683,9 @@ weakens every later plan. `allowedChanges` closes that gap:
   without `allowedChanges`, it reads the MR's diff once per decision and uses
   it only when the diff's head is the commit it decides for. That one diff
   gives the MR's workspaces, the class path and guarded file checks, and the
-  Terraform changes `allowedChanges` compares. GitLab updates an MR's diff
+  Terraform changes `allowedChanges` compares. A renamed file counts at its
+  old path too, as in the MR's file list: moving a file out of `.gitlab/`
+  changes `.gitlab/`. GitLab updates an MR's diff
   shortly after a push and serves the last commit's until then, so TFBuddy
   reads it again a few times within a few seconds. A diff that is still
   another commit's decides nothing: no plan runs, no status or fallback is
@@ -891,9 +893,9 @@ pipelines that would change nothing:
    every lock is still its own before it writes these statuses and again
    before it requests the merge. When one is not, the merge is refused, and
    that attempt merges the MR once it has applied.
-7. TFBuddy posts a comment and requests GitLab auto-merge pinned to that
-   commit, so GitLab still enforces approvals, conflicts and required
-   pipelines. A redelivery of the same approval merges nothing again. A merge
+7. Right after the last lock check, TFBuddy requests GitLab auto-merge
+   pinned to that commit, so GitLab still enforces approvals, conflicts and
+   required pipelines, and then posts a comment. A redelivery of the same approval merges nothing again. A merge
    GitLab refuses is reported on the MR and releases the locks the merge
    took: merge it by hand. A request that fails without an answer from
    GitLab keeps them, since GitLab may have scheduled the merge.

@@ -602,7 +602,7 @@ func (t *TFCTrigger) getTriggeredWorkspacesForRun(ctx context.Context, mr vcs.De
 	if err != nil {
 		return nil, nil, err
 	}
-	triggered, affected, err := t.getTriggeredWorkspacesForFiles(ctx, mr, mrc.NewPaths(), false)
+	triggered, affected, err := t.getTriggeredWorkspacesForFiles(ctx, mr, mrc.Paths(), false)
 	if err != nil {
 		return nil, nil, err
 	}

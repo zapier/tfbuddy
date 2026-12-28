@@ -176,16 +176,12 @@ func (t *TFCTrigger) mergeUnchangedAutoModeMR(ctx context.Context, workspaces []
 			return true, utils.CreatePermanentError(fmt.Errorf("could not set the TFR/apply status of %s to skipped, so this MR was not merged: %w. Approve it again", ws.Name, err))
 		}
 	}
+	// The merge is requested right after this last check, with no other
+	// call in between, and the comment follows it.
 	if err := ownLocks(); err != nil {
 		release()
 		span.RecordError(err)
 		return true, utils.CreatePermanentError(err)
-	}
-
-	if err := t.gl.CreateMergeRequestComment(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace(), fmt.Sprintf(
-		":white_check_mark: **Auto Mode**: every class plan of `%s` (class `%s`) passed without changes, so there is nothing to apply. Merging this MR.",
-		sha, t.cfg.ChangeClass)); err != nil {
-		logger.Warn().Err(err).Msg("could not post the merge comment")
 	}
 	if err := t.gl.MergeMRAtSHA(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace(), sha); err != nil {
 		span.RecordError(err)
@@ -195,6 +191,11 @@ func (t *TFCTrigger) mergeUnchangedAutoModeMR(ctx context.Context, workspaces []
 			release()
 		}
 		return true, utils.CreatePermanentError(fmt.Errorf("could not merge this MR, whose class plans planned no changes: %w. Merge it by hand", err))
+	}
+	if err := t.gl.CreateMergeRequestComment(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace(), fmt.Sprintf(
+		":white_check_mark: **Auto Mode**: every class plan of `%s` (class `%s`) passed without changes, so there is nothing to apply. Merging this MR.",
+		sha, t.cfg.ChangeClass)); err != nil {
+		logger.Warn().Err(err).Msg("could not post the merge comment")
 	}
 	logger.Info().Msg("merged an Auto Mode MR whose class plans planned no changes")
 	return true, nil

@@ -1386,7 +1386,8 @@ func TestTFCEvents_AutoModeMergeWithoutChangesIsRefused(t *testing.T) {
 			name: "GitLab refuses the merge",
 			setup: func(_ *testing.T, _ *gomock.Controller, ts *mocks.TestSuite) {
 				ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(gomock.Any()).Return(true, nil)
-				ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
+				// The comment follows a merge GitLab accepted.
+				ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 				ts.MockGitClient.EXPECT().MergeMRAtSHA(gomock.Any(), 101, ts.MetaData.ProjectNameNS, amSHA).
 					Return(fmt.Errorf("405 Method Not Allowed %w", utils.ErrPermanent))
 			},
@@ -1398,7 +1399,7 @@ func TestTFCEvents_AutoModeMergeWithoutChangesIsRefused(t *testing.T) {
 			name: "the merge request fails without an answer",
 			setup: func(_ *testing.T, _ *gomock.Controller, ts *mocks.TestSuite) {
 				ts.MockStreamClient.EXPECT().ClaimWorkspaceDispatch(gomock.Any()).Return(true, nil)
-				ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
+				ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 				ts.MockGitClient.EXPECT().MergeMRAtSHA(gomock.Any(), 101, ts.MetaData.ProjectNameNS, amSHA).
 					Return(errors.New("connection reset by peer"))
 			},
@@ -2028,6 +2029,27 @@ func TestTFCEvents_AutoModeNeverDecidesFromAnUncheckedDiff(t *testing.T) {
 	if reqs := started(ts); len(reqs) != 0 {
 		t.Errorf("nothing may run, got %+v", reqs)
 	}
+}
+
+// A renamed file counts at its old path too, as in the MR's file list: a file
+// moved out of `.gitlab/` into a class path changes `.gitlab/`, so the MR
+// does not run in Auto Mode.
+func TestTFCEvents_AutoModeSeesARenamesOldPath(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+	ts.MockGitClient.EXPECT().GetMergeRequestChanges(gomock.Any(), 101, ts.MetaData.ProjectNameNS).Return(&vcs.MRChanges{
+		BaseSHA: "base1", HeadSHA: amSHA,
+		Files: []vcs.ChangedFile{{OldPath: ".gitlab/review.yml", NewPath: autoModeTagsFile, Renamed: true}},
+	}, nil).AnyTimes()
+	expectManualModeClass(t, ts, ".gitlab/review.yml")
+	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, nil, tagsBotCommits)
+	rmd := capturePlanRun(ctrl, ts)
+	ts.InitTestSuite()
+
+	if _, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	expectManualModePipeline(t, ts, rmd)
 }
 
 // A diff that stays stale decides nothing: no workspace is planned, no class
