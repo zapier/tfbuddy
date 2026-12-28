@@ -82,14 +82,11 @@ func (c *classContentCheck) terraformChanges(ctx context.Context) ([]tfChange, e
 		return c.changes, nil
 	}
 	t := c.t
-	mrc, err := t.gl.GetMergeRequestChanges(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace())
+	// The same checked snapshot the MR's workspaces and class paths came
+	// from.
+	mrc, err := t.autoModeChanges(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("could not list the MR's changes: %w", err)
-	}
-	if !strings.EqualFold(mrc.HeadSHA, t.GetCommitSHA()) {
-		// GitLab updates an MR's diff shortly after a push; until then, the
-		// files it lists are another commit's.
-		return nil, fmt.Errorf("the MR's diff is for commit %s, not %s", shortSHA(mrc.HeadSHA), shortSHA(t.GetCommitSHA()))
+		return nil, err
 	}
 	read := func(file, ref string) ([]byte, *tfChange, error) {
 		b, err := t.gl.GetRepoFile(ctx, t.GetProjectNameWithNamespace(), file, ref)

@@ -7,8 +7,10 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
+	"github.com/cenkalti/backoff/v4"
 	"github.com/rs/zerolog/log"
 	"github.com/zapier/tfbuddy/pkg/runner"
 	"github.com/zapier/tfbuddy/pkg/utils"
@@ -377,6 +379,98 @@ func (t *TFCTrigger) autoModeOn() bool {
 	return ok
 }
 
+// defaultBranchConfig is the default branch's Auto Mode config, and whether
+// the MR targets that branch.
+type defaultBranchConfig struct {
+	autoMode       *AutoModeConfig
+	targetsDefault bool
+}
+
+// defaultBranchAutoModeConfig reads the default branch's Auto Mode config
+// once for the trigger, whatever the MR's target (see
+// loadDefaultBranchAutoModeConfig). An error is not kept: the next call
+// reads again.
+func (t *TFCTrigger) defaultBranchAutoModeConfig(ctx context.Context, targetBranch string) (*AutoModeConfig, bool, error) {
+	if t.defaultConfig == nil {
+		autoMode, targetsDefault, err := loadDefaultBranchAutoModeConfig(ctx, t.gl, t.GetProjectNameWithNamespace(), targetBranch, true)
+		if err != nil {
+			return nil, false, err
+		}
+		t.defaultConfig = &defaultBranchConfig{autoMode: autoMode, targetsDefault: targetsDefault}
+	}
+	return t.defaultConfig.autoMode, t.defaultConfig.targetsDefault, nil
+}
+
+// autoModeCandidate reports whether resolveAutoMode may decide a class for
+// mr: Auto Mode is on, the trigger plans or applies mr's head, mr targets
+// the default branch, and its author is listed there. A config that cannot
+// be read makes it no candidate: resolveAutoMode reads it again and decides
+// nothing while it cannot.
+func (t *TFCTrigger) autoModeCandidate(ctx context.Context, mr vcs.DetailedMR) bool {
+	if !t.autoModeOn() || (t.GetAction() != PlanAction && t.GetAction() != ApplyAction) {
+		return false
+	}
+	autoMode, targetsDefault, err := t.defaultBranchAutoModeConfig(ctx, mr.GetTargetBranch())
+	if err != nil {
+		log.Warn().Err(err).Str("project", t.GetProjectNameWithNamespace()).Int("mergeRequestID", t.GetMergeRequestIID()).
+			Msg("could not read the Auto Mode config before workspace discovery")
+		return false
+	}
+	return targetsDefault && autoMode.Author(mr.GetAuthor().GetUsername()) != nil &&
+		strings.EqualFold(mr.GetHeadSHA(), t.GetCommitSHA())
+}
+
+// mrChangesRetries and mrChangesBackOff bound the wait for GitLab to update
+// an MR's diff after a push: a few seconds, inside the webhook handler's
+// AckWait. After that nothing is decided, and the MR's event is handled
+// again later.
+const mrChangesRetries = 4
+
+func mrChangesBackOff() *backoff.ExponentialBackOff {
+	b := backoff.NewExponentialBackOff()
+	b.InitialInterval = 250 * time.Millisecond
+	b.MaxInterval = time.Second
+	return b
+}
+
+// errStaleMRDiff marks a diff GitLab has not updated for the commit yet.
+var errStaleMRDiff = errors.New("GitLab has not updated the MR's diff for the commit yet")
+
+// autoModeChanges returns the one snapshot of the MR's diff that decides its
+// class: its workspaces, the class path and guarded file checks, and the
+// Terraform changes allowedChanges compares. GitLab updates an MR's diff
+// shortly after a push and serves the last commit's diff until then, so a
+// snapshot is only used when its head is the trigger's commit. It is read
+// again while it is not, a few times; after that it returns an error that is
+// not permanent, and nothing is decided until the MR's event is handled
+// again.
+func (t *TFCTrigger) autoModeChanges(ctx context.Context) (*vcs.MRChanges, error) {
+	if t.mrChanges != nil {
+		return t.mrChanges, nil
+	}
+	var stale *vcs.MRChanges
+	mrc, err := backoff.RetryWithData(func() (*vcs.MRChanges, error) {
+		mrc, err := t.gl.GetMergeRequestChanges(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace())
+		if err != nil {
+			// The client already retried what it could.
+			return nil, backoff.Permanent(fmt.Errorf("could not list the MR's changes: %w", err))
+		}
+		if !strings.EqualFold(mrc.HeadSHA, t.GetCommitSHA()) {
+			stale = mrc
+			return nil, errStaleMRDiff
+		}
+		return mrc, nil
+	}, backoff.WithContext(backoff.WithMaxRetries(mrChangesBackOff(), mrChangesRetries), ctx))
+	if errors.Is(err, errStaleMRDiff) && stale != nil {
+		return nil, fmt.Errorf("the MR's diff is for commit %s, not %s: %w, so nothing was decided", shortSHA(stale.HeadSHA), shortSHA(t.GetCommitSHA()), err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	t.mrChanges = mrc
+	return mrc, nil
+}
+
 // resolveAutoMode decides whether mr runs in Auto Mode and, when it does, records its
 // change class on the trigger, so that every runner pipeline created for it
 // carries the class as TFR_CLASS. affected are the workspaces whose plans
@@ -394,7 +488,7 @@ func (t *TFCTrigger) resolveAutoMode(ctx context.Context, mr vcs.DetailedMR, tri
 	// The default branch's config is read whatever the target, so that a
 	// fallen-back MR retargeted to another branch still needs a person's
 	// approval for `tfc apply`.
-	autoMode, targetsDefault, err := loadDefaultBranchAutoModeConfig(ctx, t.gl, t.GetProjectNameWithNamespace(), mr.GetTargetBranch(), true)
+	autoMode, targetsDefault, err := t.defaultBranchAutoModeConfig(ctx, mr.GetTargetBranch())
 	if err != nil {
 		return err
 	}
@@ -440,10 +534,16 @@ func (t *TFCTrigger) resolveAutoMode(ctx context.Context, mr vcs.DetailedMR, tri
 		return utils.CreatePermanentError(fmt.Errorf("refusing an Auto Mode %s of commit %s: the MR's head is now %s, and the class is decided from the head's changes",
 			t.GetAction(), shortSHA(t.GetCommitSHA()), shortSHA(head)))
 	}
-	files, err := t.gl.GetMergeRequestModifiedFiles(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace())
-	if err != nil {
-		return fmt.Errorf("could not list the MR's changed files. %w", err)
+	// The class is decided from the same checked snapshot of the MR's diff
+	// that its workspaces came from, never from a diff nobody checked.
+	if !t.workspacesFromChanges {
+		return errors.New("refusing to decide the MR's class: its workspaces were not found from a diff checked to be the commit's")
 	}
+	mrc, err := t.autoModeChanges(ctx)
+	if err != nil {
+		return err
+	}
+	files := mrc.NewPaths()
 	commits, err := t.gl.GetMergeRequestCommits(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace())
 	if err != nil {
 		return fmt.Errorf("could not list the MR's commits. %w", err)
@@ -584,7 +684,7 @@ func AutoModeClassForMR(ctx context.Context, d AutoModeDeps, project string, mr 
 	if autoMode.Author(mr.GetAuthor().GetUsername()) == nil {
 		return ClassNone, autoMode, nil
 	}
-	triggered, affected, err := t.getTriggeredWorkspacesForRequest(ctx, mr, false)
+	triggered, affected, err := t.getTriggeredWorkspacesForRun(ctx, mr)
 	if err != nil {
 		return ClassNone, autoMode, fmt.Errorf("could not read triggered workspaces. %w", err)
 	}

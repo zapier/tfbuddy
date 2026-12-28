@@ -107,6 +107,13 @@ type TFCTrigger struct {
 	// lockAttempt names this trigger in the runner locks it takes or relies
 	// on. It is set on first use.
 	lockAttempt string
+	// defaultConfig is the default branch's Auto Mode config, once read.
+	defaultConfig *defaultBranchConfig
+	// mrChanges is the snapshot of the MR's diff, checked to be the
+	// trigger's commit's, that decides its class. workspacesFromChanges is
+	// set when the trigger's workspaces were found from it.
+	mrChanges             *vcs.MRChanges
+	workspacesFromChanges bool
 	// discovered is set once workspace discovery has read the project's
 	// .tfbuddy.yaml and finished without an error. Discovery also returns no
 	// workspaces, without an error, for an automatic event in a project with
@@ -576,6 +583,34 @@ func (t *TFCTrigger) getTriggeredWorkspacesForRequest(ctx context.Context, mr vc
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get a list of modified files. %w", err)
 	}
+	return t.getTriggeredWorkspacesForFiles(ctx, mr, mrModifiedFiles, forCleanup)
+}
+
+// getTriggeredWorkspacesForRun is getTriggeredWorkspacesForRequest for a plan
+// or an apply, whose mode Auto Mode may decide. For an MR whose class it may
+// decide, the workspaces come from the same checked snapshot of the MR's diff
+// that decides the class (autoModeChanges): a diff GitLab has not updated
+// for the commit yet would name another commit's workspaces.
+func (t *TFCTrigger) getTriggeredWorkspacesForRun(ctx context.Context, mr vcs.DetailedMR) ([]*TFCWorkspace, []*TFCWorkspace, error) {
+	if !t.autoModeCandidate(ctx, mr) {
+		return t.getTriggeredWorkspacesForRequest(ctx, mr, false)
+	}
+	ctx, span := otel.Tracer(t.tracerName()).Start(ctx, "getTriggeredWorkspacesForRun")
+	defer span.End()
+
+	mrc, err := t.autoModeChanges(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	triggered, affected, err := t.getTriggeredWorkspacesForFiles(ctx, mr, mrc.NewPaths(), false)
+	if err != nil {
+		return nil, nil, err
+	}
+	t.workspacesFromChanges = true
+	return triggered, affected, nil
+}
+
+func (t *TFCTrigger) getTriggeredWorkspacesForFiles(ctx context.Context, mr vcs.MR, mrModifiedFiles []string, forCleanup bool) ([]*TFCWorkspace, []*TFCWorkspace, error) {
 	log.Debug().Str("project", t.GetProjectNameWithNamespace()).Int("mergeRequestID", mr.GetInternalID()).Strs("modifiedFiles", mrModifiedFiles).Msg("modified files")
 	discoverRefs := func() []string {
 		refs := []string{mr.GetSourceBranch()}
@@ -698,7 +733,7 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 		return nil, utils.CreatePermanentError(fmt.Errorf("refusing the apply an approval started: it is for commit %s, but the MR's head is now %s",
 			shortSHA(t.GetCommitSHA()), shortSHA(mr.GetHeadSHA())))
 	}
-	triggeredWorkspaces, affectedWorkspaces, err := t.getTriggeredWorkspacesForRequest(ctx, mr, false)
+	triggeredWorkspaces, affectedWorkspaces, err := t.getTriggeredWorkspacesForRun(ctx, mr)
 	if err != nil {
 		return nil, fmt.Errorf("could not read triggered workspaces. %w", err)
 	}

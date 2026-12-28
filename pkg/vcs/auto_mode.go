@@ -31,6 +31,16 @@ type MRChanges struct {
 	Files   []ChangedFile
 }
 
+// NewPaths returns the path of every changed file after the change, as the
+// merge request's file list names it.
+func (c *MRChanges) NewPaths() []string {
+	paths := make([]string, 0, len(c.Files))
+	for _, f := range c.Files {
+		paths = append(paths, f.NewPath)
+	}
+	return paths
+}
+
 // ClassStatus is the TFR/class commit status of an Auto Mode merge request.
 type ClassStatus struct {
 	Project         string // path with namespace

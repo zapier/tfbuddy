@@ -13,6 +13,7 @@ import (
 	"github.com/zapier/tfbuddy/pkg/runstream"
 	"github.com/zapier/tfbuddy/pkg/tfc_api"
 	"github.com/zapier/tfbuddy/pkg/tfc_trigger"
+	"github.com/zapier/tfbuddy/pkg/utils"
 	"github.com/zapier/tfbuddy/pkg/vcs"
 	gogitlab "gitlab.com/gitlab-org/api/client-go"
 	"go.uber.org/mock/gomock"
@@ -234,6 +235,13 @@ func (f *autoModeFixture) expectMR(author string) {
 	f.client.EXPECT().GetRepoFile(gomock.Any(), gateProject, ".tfbuddy.yaml", "main").Return([]byte(target), nil).AnyTimes()
 	f.client.EXPECT().GetRepoFile(gomock.Any(), gateProject, ".tfbuddy.yaml", "tags-bot/tags").Return([]byte(autoModeSourceConfig), nil).AnyTimes()
 	f.client.EXPECT().GetMergeRequestModifiedFiles(gomock.Any(), gateMRIID, gateProject).Return(f.changedFiles, nil).AnyTimes()
+	// The diff GitLab serves is the head's: an Auto Mode author's MR finds
+	// its workspaces and class from it.
+	changes := &vcs.MRChanges{BaseSHA: "base1", HeadSHA: gateCommitSHA}
+	for _, file := range f.changedFiles {
+		changes.Files = append(changes.Files, vcs.ChangedFile{OldPath: file, NewPath: file})
+	}
+	f.client.EXPECT().GetMergeRequestChanges(gomock.Any(), gateMRIID, gateProject).Return(changes, nil).AnyTimes()
 	// Not in Manual Mode yet, and a fallback finds it already marked, unless
 	// a test registered other answers first.
 	f.stream.EXPECT().IsAutoModeManual(gomock.Any()).Return(false, "", nil).AnyTimes()
@@ -281,6 +289,24 @@ func mergeEventMsg(action string) *MergeRequestEventMsg {
 	event.ObjectAttributes.LastCommit.ID = gateCommitSHA
 	event.ObjectAttributes.Source = &gogitlab.Repository{PathWithNamespace: gateProject}
 	return &MergeRequestEventMsg{Payload: event, DeliveryID: "delivery-1", Context: context.Background()}
+}
+
+// An approval whose MR diff GitLab has not updated for the head yet decides
+// nothing and starts nothing: the event is handled again later.
+func TestAutoModeApproval_StaleDiffStartsNothing(t *testing.T) {
+	f := newAutoModeFixture(t, true)
+	f.client.EXPECT().GetMergeRequestChanges(gomock.Any(), gateMRIID, gateProject).
+		Return(&vcs.MRChanges{BaseSHA: "base1", HeadSHA: "older-sha", Files: []vcs.ChangedFile{{OldPath: f.changedFiles[0], NewPath: f.changedFiles[0]}}}, nil).
+		MinTimes(2)
+	f.expectMR("tags-bot")
+
+	_, err := f.worker.processMergeRequestEvent(mergeEventMsg("approved"))
+	if err == nil || errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "the MR's diff is for commit older-s") {
+		t.Fatalf("expected an error that is not permanent, got %v", err)
+	}
+	if applies := f.applies(); len(applies) != 0 {
+		t.Fatalf("expected no apply, but an apply trigger was built: %+v", applies[0])
+	}
 }
 
 func TestAutoModeApproval_StartsApplyForAutoModeMR(t *testing.T) {

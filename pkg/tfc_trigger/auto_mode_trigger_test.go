@@ -136,10 +136,23 @@ func expectMR(ctrl *gomock.Controller, ts *mocks.TestSuite, author, targetConfig
 		Return([]byte(targetConfig), nil).AnyTimes()
 	ts.MockGitClient.EXPECT().GetMergeRequestModifiedFiles(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS).
 		Return(files, nil).AnyTimes()
+	// The diff GitLab serves is the head's, unless a test registered
+	// another one first.
+	ts.MockGitClient.EXPECT().GetMergeRequestChanges(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS).
+		Return(headChanges(files), nil).AnyTimes()
 	if commits != nil {
 		ts.MockGitClient.EXPECT().GetMergeRequestCommits(gomock.Any(), ts.MetaData.MRIID, ts.MetaData.ProjectNameNS).
 			Return(commits, nil).AnyTimes()
 	}
+}
+
+// headChanges is a diff of files whose head is the MR's head commit.
+func headChanges(files []string) *vcs.MRChanges {
+	changes := &vcs.MRChanges{BaseSHA: "base1", HeadSHA: amSHA}
+	for _, file := range files {
+		changes.Files = append(changes.Files, vcs.ChangedFile{OldPath: file, NewPath: file})
+	}
+	return changes
 }
 
 var tagsBotCommits = []vcs.MRCommit{{SHA: "c1", AuthorEmail: "tags-bot@example.com", CommitterEmail: "tags-bot@example.com"}}
@@ -1905,12 +1918,20 @@ func TestTFCEvents_AllowedChangesAndRequiredFiles(t *testing.T) {
 			for _, f := range files {
 				paths = append(paths, f.NewPath)
 			}
-			if tt.config != "" {
-				// Without allowedChanges or requiredFiles nothing is read.
-				ts.MockGitClient.EXPECT().GetMergeRequestChanges(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
-			} else {
-				ts.MockGitClient.EXPECT().GetMergeRequestChanges(gomock.Any(), 101, ts.MetaData.ProjectNameNS).
-					Return(&vcs.MRChanges{BaseSHA: "base1", HeadSHA: amSHA, Files: files}, nil).MaxTimes(1)
+			// One snapshot of the diff decides the workspaces and the class,
+			// with or without allowedChanges and requiredFiles.
+			var reads int
+			ts.MockGitClient.EXPECT().GetMergeRequestChanges(gomock.Any(), 101, ts.MetaData.ProjectNameNS).
+				DoAndReturn(func(context.Context, int, string) (*vcs.MRChanges, error) {
+					reads++
+					return &vcs.MRChanges{BaseSHA: "base1", HeadSHA: amSHA, Files: files}, nil
+				}).AnyTimes()
+			t.Cleanup(func() {
+				if reads != 1 {
+					t.Errorf("the MR's diff was read %d times, want once", reads)
+				}
+			})
+			if tt.config == "" {
 				var lockErr error
 				if tt.noLock {
 					lockErr = utils.CreatePermanentError(errors.New("404 File Not Found"))
@@ -1941,21 +1962,120 @@ func TestTFCEvents_AllowedChangesAndRequiredFiles(t *testing.T) {
 	}
 }
 
-// A diff GitLab has not updated for the commit yet is not judged: deciding
-// would mean reading another commit's files.
-func TestTFCEvents_AllowedChangesWaitForTheDiff(t *testing.T) {
+// A diff GitLab has not updated for the commit yet is never used: it names
+// another commit's files, and so other workspaces and class paths. The
+// snapshot is read again until its head is the commit, and that snapshot
+// decides the workspaces and the class. The unchecked file list is not read.
+func TestTFCEvents_AutoModeStaleDiffIsReadAgainThenUsed(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
-	ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, amDir+"/.terraform.lock.hcl", amSHA).Return([]byte("# lock"), nil)
+	// The stale diff fits the class; the head's also changes main.tf, which
+	// the class paths do not allow.
+	stale := headChanges([]string{autoModeTagsFile})
+	stale.HeadSHA = amOldSHA
+	fresh := headChanges([]string{autoModeTagsFile, amDir + "/main.tf"})
+	var reads int
 	ts.MockGitClient.EXPECT().GetMergeRequestChanges(gomock.Any(), 101, ts.MetaData.ProjectNameNS).
-		Return(&vcs.MRChanges{BaseSHA: "base1", HeadSHA: amOldSHA, Files: []vcs.ChangedFile{{OldPath: amDir + "/main.tf", NewPath: amDir + "/main.tf"}}}, nil)
-	ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-	ts.MockStreamClient.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).Times(0)
-	expectMR(ctrl, ts, "renovate-bot", renovateTargetConfig, []string{amDir + "/main.tf"}, renovateCommits)
+		DoAndReturn(func(context.Context, int, string) (*vcs.MRChanges, error) {
+			reads++
+			if reads < 3 {
+				return stale, nil
+			}
+			return fresh, nil
+		}).AnyTimes()
+	ts.MockGitClient.EXPECT().GetMergeRequestModifiedFiles(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	expectManualModeClass(t, ts, "fit none of tags-bot's Auto Mode classes")
+	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, nil, tagsBotCommits)
+	rmd := capturePlanRun(ctrl, ts)
+	ts.InitTestSuite()
+
+	if _, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if reads != 3 {
+		t.Errorf("the MR's diff was read %d times, want until it was the head's", reads)
+	}
+	expectManualModePipeline(t, ts, rmd)
+}
+
+// The class is never decided from workspaces found without the checked
+// snapshot, for example when the Auto Mode config could not be read before
+// workspace discovery but could be read afterwards: nothing is decided.
+func TestTFCEvents_AutoModeNeverDecidesFromAnUncheckedDiff(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+	ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, ".tfbuddy.yaml", ts.MetaData.TargetBranch).
+		Return(nil, errors.New("GitLab is slow"))
+	var writes []string
+	ts.MockGitClient.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.ClassStatus) error {
+		writes = append(writes, "class")
+		return nil
+	}).AnyTimes()
+	ts.MockStreamClient.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).DoAndReturn(func(runstream.AutoModeMRRef, string) (bool, error) {
+		writes = append(writes, "manual")
+		return true, nil
+	}).AnyTimes()
+	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
 	ts.InitTestSuite()
 
 	_, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background())
-	if err == nil || errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "the MR's diff is for commit ef567890") {
-		t.Fatalf("expected a retryable error until the diff is updated, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "its workspaces were not found from a diff checked to be the commit's") {
+		t.Fatalf("expected the class to be left undecided, got %v", err)
+	}
+	if len(writes) != 0 {
+		t.Errorf("an unchecked diff decided %q, want nothing", writes)
+	}
+	if reqs := started(ts); len(reqs) != 0 {
+		t.Errorf("nothing may run, got %+v", reqs)
+	}
+}
+
+// A diff that stays stale decides nothing: no workspace is planned, no class
+// or Manual Mode is recorded, no status is posted, and the error is not
+// permanent, so the MR's event is handled again later.
+func TestTFCEvents_AutoModeStaleDiffDecidesNothing(t *testing.T) {
+	for _, action := range []tfc_trigger.TriggerAction{tfc_trigger.PlanAction, tfc_trigger.ApplyAction} {
+		t.Run(action.String(), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+			stale := headChanges([]string{autoModeTagsFile})
+			stale.HeadSHA = amOldSHA
+			var reads int
+			ts.MockGitClient.EXPECT().GetMergeRequestChanges(gomock.Any(), 101, ts.MetaData.ProjectNameNS).
+				DoAndReturn(func(context.Context, int, string) (*vcs.MRChanges, error) {
+					reads++
+					return stale, nil
+				}).AnyTimes()
+			ts.MockGitClient.EXPECT().GetMergeRequestModifiedFiles(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			var writes []string
+			ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.WorkspaceStatus) error {
+				writes = append(writes, s.Action+"/"+s.Workspace)
+				return nil
+			}).AnyTimes()
+			ts.MockGitClient.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.ClassStatus) error {
+				writes = append(writes, "class")
+				return nil
+			}).AnyTimes()
+			ts.MockStreamClient.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).DoAndReturn(func(runstream.AutoModeMRRef, string) (bool, error) {
+				writes = append(writes, "manual")
+				return true, nil
+			}).AnyTimes()
+			expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
+			ts.InitTestSuite()
+
+			_, err := newAutoModeTrigger(autoModeAppConfig(), ts, action).TriggerTFCEvents(context.Background())
+			if err == nil || errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "the MR's diff is for commit ef567890") {
+				t.Fatalf("expected an error that is not permanent, got %v", err)
+			}
+			if reads < 2 {
+				t.Errorf("the MR's diff was read %d times, want it read again", reads)
+			}
+			if len(writes) != 0 {
+				t.Errorf("a stale diff decided %q, want nothing", writes)
+			}
+			if reqs := started(ts); len(reqs) != 0 {
+				t.Errorf("nothing may run, got %+v", reqs)
+			}
+		})
 	}
 }

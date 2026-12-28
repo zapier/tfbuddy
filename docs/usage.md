@@ -679,9 +679,15 @@ weakens every later plan. `allowedChanges` closes that gap:
   directory of every workspace the MR affects, such as `.terraform.lock.hcl`
   for a class that bumps provider versions. A missing one does not fit
   either.
-* TFBuddy reads the files through the GitLab API, and waits for GitLab to
-  update the MR's diff after a push before it decides. A class without
-  `allowedChanges` or `requiredFiles` reads nothing and works as before.
+* TFBuddy reads the files through the GitLab API. For every class, with or
+  without `allowedChanges`, it reads the MR's diff once per decision and uses
+  it only when the diff's head is the commit it decides for. That one diff
+  gives the MR's workspaces, the class path and guarded file checks, and the
+  Terraform changes `allowedChanges` compares. GitLab updates an MR's diff
+  shortly after a push and serves the last commit's until then, so TFBuddy
+  reads it again a few times within a few seconds. A diff that is still
+  another commit's decides nothing: no plan runs, no status or fallback is
+  recorded, and the event is handled again later.
 
 These checks look at the MR's files. What its plan does is for the class
 policy, which sees the plan.
