@@ -42,27 +42,61 @@ func (s Settings) Guarded(files []string) []string {
 	return out
 }
 
-// RunnerFilesError means a merge request changes guarded files whose code
-// owners haven't approved it.
+// RunnerFilesError means a merge request changes guarded files, or its branch
+// is behind the default branch on guarded files, and their code owners haven't
+// approved it.
 type RunnerFilesError struct {
 	SHA   string
 	Files []string
-	// Unapproved are the code owner rules covering Files that aren't approved.
+	// Behind are the guarded files the default branch, Default, changed
+	// after the merge request's merge base. The merge request's diff doesn't
+	// show them, and its pipelines would run their old versions.
+	Behind  []string
+	Default string
+	// Unapproved are the code owner rules covering Files or Behind that
+	// aren't approved.
 	Unapproved []string
 	// Uncovered are the Files no code owner rule covers.
 	Uncovered []string
+	// BehindUncovered are the Behind files that no code owner rule of the
+	// merge request covers. GitLab makes code owner rules only for the
+	// files a merge request's diff changes, so only a rebase clears them.
+	BehindUncovered []string
 }
 
 func (e *RunnerFilesError) Error() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "this merge request changes files that decide what runner pipelines run (%s), so runner plans and applies wait for their code owners", listSome(e.Files))
+	if len(e.Files) > 0 {
+		fmt.Fprintf(&b, "this merge request changes files that decide what runner pipelines run (%s), so runner plans and applies wait for their code owners", listSome(e.Files))
+	}
+	if len(e.Behind) > 0 {
+		if b.Len() > 0 {
+			b.WriteString(". Its branch")
+		} else {
+			b.WriteString("the branch of this merge request")
+		}
+		fmt.Fprintf(&b, " is behind `%s` on files that decide what runner pipelines run (%s): `%s` changed them after the branch's merge base, so a runner pipeline would run their old versions",
+			e.Default, listSome(e.Behind), e.Default)
+	}
 	if len(e.Unapproved) > 0 {
 		fmt.Fprintf(&b, ". At %s these code owner rules are not approved: %s", shortSHA(e.SHA), listSome(e.Unapproved))
 	}
 	if len(e.Uncovered) > 0 {
 		fmt.Fprintf(&b, ". No code owner rule covers %s: CODEOWNERS on the target branch must name owners for them", listSome(e.Uncovered))
 	}
-	b.WriteString(". After the code owners approve, comment `tfc plan`")
+	if len(e.BehindUncovered) > 0 {
+		fmt.Fprintf(&b, ". No code owner rule of this merge request covers %s, because its diff doesn't change them", listSome(e.BehindUncovered))
+	}
+	switch {
+	case len(e.Behind) == 0:
+		b.WriteString(". After the code owners approve, comment `tfc plan`")
+	case len(e.BehindUncovered) > 0 && len(e.Files) > 0:
+		fmt.Fprintf(&b, ". Rebase onto `%s` and get the code owners to approve, then comment `tfc plan`", e.Default)
+	case len(e.BehindUncovered) > 0:
+		fmt.Fprintf(&b, ". Rebase onto `%s`, then comment `tfc plan`", e.Default)
+	default:
+		fmt.Fprintf(&b, ". Rebase onto `%s` or get the code owners to approve, then comment `tfc plan`", e.Default)
+	}
 	return b.String()
 }
 
@@ -80,9 +114,13 @@ func listSome(items []string) string {
 // one into a branch that already changes them would show none, and approval
 // rules usually cover only the default branch. It also refuses them for a
 // merge request that changes a guarded file until every code owner rule
-// covering it is approved at sha. In a project listed in GuardedRepos it also
-// refuses plans until the merge request is approved at sha. The head, the
-// target, the changed files and the approvals all come from GitLab.
+// covering it is approved at sha. A pipeline runs the branch's own versions of
+// the guarded files, so it also refuses them while the default branch has
+// changed a guarded file since the merge request's merge base, until the
+// merge request is rebased or code owners approve it. In a project listed in
+// GuardedRepos it also refuses plans until the merge request is approved at
+// sha. The head, the target, the changed files, the default branch's head and
+// the approvals all come from GitLab.
 func (c *Client) CheckRunnerFiles(ctx context.Context, project string, iid int, sha string) error {
 	mr, err := c.checkHead(ctx, project, iid, sha)
 	if err != nil {
@@ -104,6 +142,10 @@ func (c *Client) CheckRunnerFiles(ctx context.Context, project string, iid int, 
 		return fmt.Errorf("could not list the files of merge request !%d: %w", iid, err)
 	}
 	guarded := c.settings.Guarded(files)
+	behind, err := c.behindDefault(ctx, project, iid, mr, def)
+	if err != nil {
+		return err
+	}
 	approval := approvalRead{approved: true}
 	if needApproval {
 		// mr was read before the approval, so its status says whether
@@ -116,7 +158,7 @@ func (c *Client) CheckRunnerFiles(ctx context.Context, project string, iid int, 
 	// GitLab to settle the approvals also covers them: a push can remove a
 	// code owner's approval while the merge request stays approved.
 	var rules []ApprovalRule
-	if len(guarded) > 0 && approval.approved {
+	if (len(guarded) > 0 || len(behind) > 0) && approval.approved {
 		if rules, err = c.api.ListApprovalRules(ctx, project, iid); err != nil {
 			return fmt.Errorf("could not read the approval rules of merge request !%d: %w", iid, err)
 		}
@@ -137,14 +179,52 @@ func (c *Client) CheckRunnerFiles(ctx context.Context, project string, iid int, 
 		}
 		return refuse(err)
 	}
-	if len(guarded) == 0 {
+	if len(guarded) == 0 && len(behind) == 0 {
 		return nil
 	}
-	unapproved, uncovered := codeOwnerVerdict(guarded, rules)
-	if len(unapproved) == 0 && len(uncovered) == 0 {
+	unapproved, uncovered := codeOwnerVerdict(guarded, rules, false)
+	// A file the diff doesn't change has no code owner rule of its own, so
+	// a catch-all rule made for other files doesn't stand for its owners.
+	behindUnapproved, behindUncovered := codeOwnerVerdict(behind, rules, true)
+	for _, r := range behindUnapproved {
+		if !slices.Contains(unapproved, r) {
+			unapproved = append(unapproved, r)
+		}
+	}
+	if len(unapproved) == 0 && len(uncovered) == 0 && len(behindUncovered) == 0 {
 		return nil
 	}
-	return refuse(&RunnerFilesError{SHA: sha, Files: guarded, Unapproved: unapproved, Uncovered: uncovered})
+	return refuse(&RunnerFilesError{SHA: sha, Files: guarded, Behind: behind, Default: def,
+		Unapproved: unapproved, Uncovered: uncovered, BehindUncovered: behindUncovered})
+}
+
+// behindDefault returns the guarded files the default branch changed after
+// the merge request's merge base. The merge request's diff starts at the merge
+// base, so it doesn't show them, but a pipeline on its branch runs their old
+// versions: a branch cut before a change to the CI configuration would run
+// the configuration from before it.
+func (c *Client) behindDefault(ctx context.Context, project string, iid int, mr *MergeRequest, def string) ([]string, error) {
+	if mr.BaseSHA == "" {
+		return nil, fmt.Errorf("GitLab reported no merge base for merge request !%d, so TFBuddy can't tell whether its branch is behind %s on runner files", iid, def)
+	}
+	head, err := c.api.GetBranchCommit(ctx, project, def)
+	if err != nil {
+		return nil, fmt.Errorf("could not read branch %s: %w", def, err)
+	}
+	if sameSHA(head, mr.BaseSHA) {
+		return nil, nil
+	}
+	// From the head to the merge base, so GitLab lists no commits when the
+	// merge base is an ancestor of the head; the files are the same both
+	// ways.
+	files, complete, err := c.api.CompareFiles(ctx, project, head, mr.BaseSHA)
+	if err != nil {
+		return nil, fmt.Errorf("could not compare %s with the merge base of merge request !%d: %w", def, iid, err)
+	}
+	if !complete {
+		return nil, refuse(fmt.Errorf("%s changed more files after the merge base of merge request !%d than GitLab compares, so TFBuddy can't tell whether its branch is behind on files that decide what runner pipelines run. Rebase onto `%s`, then comment `tfc plan`", def, iid, def))
+	}
+	return c.settings.Guarded(files), nil
 }
 
 // GitLab's detailed merge statuses while it may still change its approval
@@ -291,10 +371,15 @@ func (r ApprovalRule) label() string {
 	return r.Name
 }
 
-func codeOwnerVerdict(files []string, rules []ApprovalRule) (unapproved, uncovered []string) {
+// codeOwnerVerdict returns the code owner rules covering files that aren't
+// approved, and the files no rule covers. narrow leaves catch-all rules out.
+func codeOwnerVerdict(files []string, rules []ApprovalRule, narrow bool) (unapproved, uncovered []string) {
 	seen := map[string]bool{}
 	for _, f := range files {
 		matched := codeOwnerRulesFor(f, rules)
+		if narrow {
+			matched = slices.DeleteFunc(matched, func(r ApprovalRule) bool { return catchAll(r.Name) })
+		}
 		if len(matched) == 0 {
 			uncovered = append(uncovered, f)
 			continue

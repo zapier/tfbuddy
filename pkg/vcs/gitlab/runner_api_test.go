@@ -553,14 +553,16 @@ func TestRunnerAPIGetMergeRequest(t *testing.T) {
 		}
 		return map[string]any{"state": "opened", "sha": "0123456789abcdef0123456789abcdef01234567",
 			"project_id": 123, "source_project_id": 124, "target_branch": "trunk", "changes_count": changes,
-			"detailed_merge_status": "approvals_syncing"}
+			"detailed_merge_status": "approvals_syncing",
+			"diff_refs": map[string]any{"base_sha": "5555555555555555555555555555555555555555", "head_sha": "0123456789abcdef0123456789abcdef01234567",
+				"start_sha": "6666666666666666666666666666666666666666"}}
 	})
 	api := newTestClient(t, srv.URL).RunnerAPI()
 
 	mr, err := api.GetMergeRequest(context.Background(), "example/terraform", 42)
 	require.NoError(t, err)
 	assert.Equal(t, runner.MergeRequest{State: "opened", SHA: "0123456789abcdef0123456789abcdef01234567", ProjectID: 123, SourceProjectID: 124, TargetBranch: "trunk",
-		DetailedMergeStatus: "approvals_syncing"}, *mr)
+		BaseSHA: "5555555555555555555555555555555555555555", DetailedMergeStatus: "approvals_syncing"}, *mr)
 
 	changes = "1000+"
 	mr, err = api.GetMergeRequest(context.Background(), "example/terraform", 42)
@@ -645,6 +647,43 @@ func TestRunnerAPIListMergeRequestFiles(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"services/a/main.tf", "scripts/other.py", "scripts/tfr/old.py", "ci/tfr-env.sh"}, files,
 		"a rename counts for the path it leaves too")
+}
+
+func TestRunnerAPICompareFiles(t *testing.T) {
+	const from, to = "1234567890abcdef1234567890abcdef12345678", "5555555555555555555555555555555555555555"
+	timeout := false
+	srv := jsonServer(t, func(w http.ResponseWriter, r *http.Request) any {
+		require.Equal(t, "/api/v4/projects/example%2Fterraform/repository/compare", rawPath(r))
+		q := r.URL.Query()
+		assert.Equal(t, from, q.Get("from"))
+		assert.Equal(t, "true", q.Get("straight"), "the trees, not the diff from their merge base")
+		if q.Get("to") != to {
+			w.WriteHeader(http.StatusNotFound)
+			return nil
+		}
+		return map[string]any{
+			"commits": []any{},
+			"diffs": []map[string]any{
+				{"old_path": ".gitlab/tfr.yml", "new_path": ".gitlab/tfr.yml"},
+				{"old_path": "ci/new.sh", "new_path": "ci/old.sh", "renamed_file": true},
+			},
+			"compare_timeout": timeout, "compare_same_ref": false,
+		}
+	})
+	api := newTestClient(t, srv.URL).RunnerAPI()
+
+	files, complete, err := api.CompareFiles(context.Background(), "example/terraform", from, to)
+	require.NoError(t, err)
+	assert.True(t, complete)
+	assert.Equal(t, []string{".gitlab/tfr.yml", "ci/old.sh", "ci/new.sh"}, files, "a rename counts for both paths")
+
+	timeout = true
+	_, complete, err = api.CompareFiles(context.Background(), "example/terraform", from, to)
+	require.NoError(t, err)
+	assert.False(t, complete, "compare_timeout means the list may be missing files")
+
+	_, _, err = api.CompareFiles(context.Background(), "example/terraform", from, "unknown")
+	assert.ErrorIs(t, err, runner.ErrNotFound)
 }
 
 func TestRunnerAPIBranches(t *testing.T) {

@@ -310,6 +310,7 @@ func (a *runnerAPI) GetMergeRequest(ctx context.Context, project string, iid int
 			ProjectID:       mr.ProjectID,
 			SourceProjectID: mr.SourceProjectID,
 			TargetBranch:    mr.TargetBranch,
+			BaseSHA:         mr.DiffRefs.BaseSha,
 			// GitLab writes "1000+" when the diff has more files than it keeps.
 			Overflow:            strings.HasSuffix(mr.ChangesCount, "+"),
 			DetailedMergeStatus: mr.DetailedMergeStatus,
@@ -394,6 +395,37 @@ func (a *runnerAPI) ListMergeRequestFiles(ctx context.Context, project string, i
 			opts.Page = resp.NextPage
 		}
 	}, createBackOffWithRetries(ctx))
+}
+
+func (a *runnerAPI) CompareFiles(ctx context.Context, project, from, to string) ([]string, bool, error) {
+	ctx, span := otel.Tracer("TFC").Start(ctx, "runner.CompareFiles")
+	defer span.End()
+
+	type result struct {
+		files    []string
+		complete bool
+	}
+	r, err := backoff.RetryWithData(func() (result, error) {
+		opts := &gogitlab.CompareOptions{From: &from, To: &to, Straight: gogitlab.Ptr(true)}
+		cmp, resp, err := a.client.Repositories.Compare(project, opts, gogitlab.WithContext(ctx))
+		if err != nil {
+			if notFound(resp, err) {
+				return result{}, backoff.Permanent(fmt.Errorf("compare %s..%s: %w", from, to, runner.ErrNotFound))
+			}
+			return result{}, permanentError(resp, err)
+		}
+		var files []string
+		for _, d := range cmp.Diffs {
+			files = append(files, d.NewPath)
+			if d.OldPath != "" && d.OldPath != d.NewPath {
+				files = append(files, d.OldPath)
+			}
+		}
+		// compare_timeout: the comparison went over GitLab's diff limits,
+		// so the list may be missing files.
+		return result{files: files, complete: !cmp.CompareTimeout}, nil
+	}, createBackOffWithRetries(ctx))
+	return r.files, r.complete, err
 }
 
 func (a *runnerAPI) GetBranchCommit(ctx context.Context, project, branch string) (string, error) {

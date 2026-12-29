@@ -347,3 +347,40 @@ func TestRunnerMode_RefusedPipelineExplainsWhy(t *testing.T) {
 		})
 	}
 }
+
+// A branch behind the default branch on a runner file gets one note that says
+// to rebase, and no pipeline, plan or apply.
+func TestRunnerMode_BranchBehindOnRunnerFilesSaysRebase(t *testing.T) {
+	behind := refused{&runner.RunnerFilesError{SHA: runnerSHA, Behind: []string{".gitlab/tfr.yml"}, Default: "main", BehindUncovered: []string{".gitlab/tfr.yml"}}}
+
+	rt := newRunnerTest(t)
+	rt.noTFC()
+	rt.fake.filesErr = behind
+	want := runstream.MergeRequestNotice{VcsProvider: "gitlab", Project: "zapier/tfbuddy", MergeRequest: 101, Kind: "runner-files@" + runnerSHA}
+	rt.suite.MockStreamClient.EXPECT().ClaimMergeRequestNotice(want).Return(runstream.MergeRequestNoticeLease{Notice: want, Revision: 1}, true, nil)
+	var note string
+	rt.suite.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, "zapier/tfbuddy", gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ int, _, body string) error {
+			note = body
+			return nil
+		})
+	rt.suite.MockStreamClient.EXPECT().ConfirmMergeRequestNotice(want).Return(nil)
+
+	_, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.PlanAction, TriggerSource: tfc_trigger.MergeRequestEventTrigger}).
+		TriggerTFCEvents(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, ":no_entry: TFBuddy did not start runner pipelines for "+runnerSHA+": "+behind.Error(), note, "the refusal says what to do; no hint is added")
+	assert.True(t, strings.HasSuffix(note, "Rebase onto `main`, then comment `tfc plan`"), note)
+	assert.Empty(t, rt.fake.started)
+
+	rt = newRunnerTest(t)
+	rt.noTFC()
+	rt.fake.filesErr = behind
+	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.ApplyAction, TriggerSource: tfc_trigger.CommentTrigger}).
+		TriggerTFCEvents(context.Background())
+	require.NoError(t, err)
+	require.Len(t, result.Errored, 1)
+	assert.Contains(t, result.Errored[0].Error, "refusing to run runner apply for workspace service-tfbuddy: the branch of this merge request is behind `main`")
+	assert.Empty(t, rt.fake.started)
+	assert.Empty(t, rt.fake.locks.holder("zapier-test", "service-tfbuddy"), "refused before the lock")
+}

@@ -7,7 +7,11 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-const testSHA = "0123456789abcdef0123456789abcdef01234567"
+const (
+	testSHA = "0123456789abcdef0123456789abcdef01234567"
+	// mainSHA is the default branch's head in the fake GitLab.
+	mainSHA = "1234567890abcdef1234567890abcdef12345678"
+)
 
 func validRequest() PipelineRequest {
 	return PipelineRequest{
