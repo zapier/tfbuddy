@@ -161,14 +161,16 @@ type TFCTriggerOptions struct {
 
 	// AutoMode marks a merge request whose author runs in Auto Mode,
 	// AutoModeAuthor is that author, ChangeClass is its change class, which
-	// every runner pipeline of the MR gets as TFR_CLASS, and ClassWorkspaces
-	// the workspaces whose plans decide TFR/class. TFBuddy sets all four from
-	// the default branch's .tfbuddy.yaml; they have no flags, so no comment
-	// can set them.
+	// every runner pipeline of the MR gets as TFR_CLASS, ClassWorkspaces
+	// the workspaces whose plans decide TFR/class, and MergeOnly whether the
+	// class is merge-only, so that Auto Mode never applies it. TFBuddy sets
+	// all five from the default branch's .tfbuddy.yaml; they have no flags,
+	// so no comment can set them.
 	AutoMode        bool
 	AutoModeAuthor  string
 	ChangeClass     string
 	ClassWorkspaces []string
+	MergeOnly       bool
 	// ClassPlan marks an Auto Mode plan of every affected workspace: its runs
 	// decide TFR/class.
 	ClassPlan bool
@@ -828,6 +830,13 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 			return &TriggeredTFCWorkspaces{Errored: []*ErroredWorkspace{}, Executed: []string{}}, err
 		}
 	}
+	if t.cfg.AutoMode && t.cfg.MergeOnly && t.GetAction() == ApplyAction {
+		// Auto Mode never applies a merge-only class: an approval only
+		// merges an MR with nothing to apply, and a `tfc apply` comment
+		// takes the MR over before it gets here. Whatever got here instead
+		// puts the MR in Manual Mode, where a person reviews and applies it.
+		return nil, t.refuseMergeOnlyApply(ctx, triggeredWorkspaces)
+	}
 
 	if err := t.ensureAutoMergeState(affectedWorkspaces); err != nil {
 		t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed,
@@ -900,13 +909,32 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 			}
 		}
 		if finished != nil {
-			if err := ReportClassPlans(ctx, t.gl, t.runstream, finished); err != nil {
+			if err := ReportClassPlans(ctx, t.gl, t.runstream, finished, t.cfg.MergeOnly); err != nil {
 				// The redelivery reports the finished class.
 				return status, fmt.Errorf("could not report the class plans: %w", err)
 			}
 		}
 	}
 	return status, nil
+}
+
+// refuseMergeOnlyApply refuses an Auto Mode apply of a merge-only class and
+// puts the MR in Manual Mode. Its plans carried TFR_CLASS, so the head is
+// planned again without it. It returns the permanent error the apply ends
+// with.
+func (t *TFCTrigger) refuseMergeOnlyApply(ctx context.Context, workspaces []*TFCWorkspace) error {
+	class := t.cfg.ChangeClass
+	reason := fmt.Sprintf("class %s is merge-only, and the class plans of commit %s do not show that it has nothing to apply", class, shortSHA(t.GetCommitSHA()))
+	state, err := t.runstream.GetClassPlans(t.classPlanRef())
+	if err == nil && state.Class == class && state.Finished && state.Passed() && !state.NoChanges() {
+		reason = MergeOnlyChangesReason(class, state.ChangedWorkspaces())
+	}
+	t.postWorkspaceStatusForAll(ctx, workspaces, vcs.CommitStateFailed, "refused: Auto Mode never applies a merge-only class")
+	if ferr := t.fallBackToManualMode(ctx, reason, true); ferr != nil {
+		log.Error().Err(ferr).Str("project", t.GetProjectNameWithNamespace()).Int("mergeRequestID", t.GetMergeRequestIID()).
+			Msg("could not fall back to Manual Mode")
+	}
+	return utils.CreatePermanentError(fmt.Errorf("refusing an Auto Mode apply: %s, and Auto Mode never applies a merge-only class", reason))
 }
 
 // fallBackOnUnstartedAutoModeApply puts the MR in Manual Mode when an Auto
@@ -1601,6 +1629,7 @@ func (t *TFCTrigger) publishRunToStream(ctx context.Context, run *tfe.Run, cfgWS
 	if t.cfg.AutoMode {
 		rmd.ChangeClass = t.cfg.ChangeClass
 		rmd.ClassWorkspaces = t.cfg.ClassWorkspaces
+		rmd.MergeOnly = t.cfg.MergeOnly
 	}
 	//disable Auto Merge and log if the mode is not apply-before-merge
 	if cfgWS.Mode != "apply-before-merge" && cfgWS.AutoMerge {

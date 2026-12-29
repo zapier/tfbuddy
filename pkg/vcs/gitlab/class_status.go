@@ -31,9 +31,11 @@ var terminalPlanStatuses = map[tfe.RunStatus]bool{
 // that failed for any reason, or was canceled, fails the class, and the MR
 // falls back to Manual Mode. A plan that passed records whether it has
 // changes: a class whose plans all passed without changes has nothing to
-// apply. Each outcome is recorded in a compare-and-swap aggregate rather than
-// read back from GitLab's commit statuses, so when the last plans finish
-// together exactly one of them sees them all and reports the result.
+// apply. A merge-only class is one Auto Mode never applies, so a plan of it
+// that passed with changes also puts the MR in Manual Mode. Each outcome is
+// recorded in a compare-and-swap aggregate rather than read back from
+// GitLab's commit statuses, so when the last plans finish together exactly
+// one of them sees them all and reports the result.
 //
 // It returns an error when the outcome, the fallback or the report could not
 // be recorded, so that the event is handled again: no later event is sure to
@@ -64,18 +66,25 @@ func (p *RunStatusUpdater) updateClassStatus(ctx context.Context, run *tfe.Run, 
 			Msg("could not record the plan's outcome for the class status")
 		errs = append(errs, fmt.Errorf("could not record the plan's outcome for the class status: %w", err))
 	}
-	if !passed {
+	switch {
+	case !passed:
 		// Any plan with TFR_CLASS that does not pass is a failed class
 		// check: the MR runs in Manual Mode from now on, and its head is
 		// planned again without TFR_CLASS.
 		if err := p.fallBackToManualMode(ctx, rmd, fmt.Sprintf("the plan for %s did not pass (%s)", rmd.GetWorkspace(), run.Status)); err != nil {
 			errs = append(errs, err)
 		}
+	case rmd.GetMergeOnly() && run.HasChanges:
+		// Auto Mode never applies a merge-only class, so a plan with
+		// changes is one that needs a person, like a failed one.
+		if err := p.fallBackToManualMode(ctx, rmd, tfc_trigger.MergeOnlyChangesReason(class, []string{rmd.GetWorkspace()})); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	// A finished aggregate that is not reported yet is one whose report
 	// failed: this event, most likely its redelivery, reports it again.
 	if finished || (err == nil && state != nil && state.Finished && !state.Reported) {
-		if err := tfc_trigger.ReportClassPlans(ctx, p.client, p.rs, state); err != nil {
+		if err := tfc_trigger.ReportClassPlans(ctx, p.client, p.rs, state, rmd.GetMergeOnly()); err != nil {
 			span.RecordError(err)
 			log.Error().Err(err).Str("project", rmd.GetMRProjectNameWithNamespace()).Int("mergeRequestID", rmd.GetMRInternalID()).
 				Msg("could not report the class plans")

@@ -2101,3 +2101,142 @@ func TestTFCEvents_AutoModeStaleDiffDecidesNothing(t *testing.T) {
 		})
 	}
 }
+
+// autoModeMergeOnlyConfig is autoModeTargetConfig with the tags class
+// merge-only.
+const autoModeMergeOnlyConfig = autoModeTargetConfig + "      mergeOnly: true\n"
+
+// mergeOnlyConfig is the default branch's .tfbuddy.yaml with the tags class
+// merge-only or not.
+func mergeOnlyConfig(mergeOnly bool) string {
+	if mergeOnly {
+		return autoModeMergeOnlyConfig
+	}
+	return autoModeTargetConfig
+}
+
+// A class is merge-only when the default branch says so, like the rest of
+// autoMode: the MR's own .tfbuddy.yaml can neither make its class merge-only
+// nor stop it being so. A plan's run records it, so that the run event can
+// put the MR in Manual Mode when the plan has changes.
+func TestTFCEvents_MergeOnlyComesFromTheDefaultBranch(t *testing.T) {
+	for _, tt := range []struct {
+		name                              string
+		defaultMergeOnly, sourceMergeOnly bool
+	}{
+		{name: "the MR's branch cannot stop a merge-only class", defaultMergeOnly: true, sourceMergeOnly: false},
+		{name: "the MR's branch cannot make a class merge-only", defaultMergeOnly: false, sourceMergeOnly: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+			sourceConfig := `
+workspaces:
+  - name: service-tfbuddy
+    organization: zapier-test
+    dir: ` + amDir + `
+    triggerDirs: ["**"]
+autoMode:
+  authors: [{username: tags-bot, commitEmails: [tags-bot@example.com]}]
+  classes: [{name: tags, authors: [tags-bot], paths: ["**"], workspaces: ["**"], mergeOnly: ` + fmt.Sprint(tt.sourceMergeOnly) + `}]
+`
+			ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, ".tfbuddy.yaml", ts.MetaData.SourceBranch).
+				Return([]byte(sourceConfig), nil).AnyTimes()
+			expectMR(ctrl, ts, "tags-bot", mergeOnlyConfig(tt.defaultMergeOnly), []string{autoModeTagsFile}, tagsBotCommits)
+			rmd := capturePlanRun(ctrl, ts)
+			ts.MockGitClient.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			ts.InitTestSuite()
+
+			if _, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if rmd.ChangeClass != "tags" || rmd.MergeOnly != tt.defaultMergeOnly {
+				t.Errorf("run metadata class %q, merge-only %v, want tags, merge-only %v as the default branch says", rmd.ChangeClass, rmd.MergeOnly, tt.defaultMergeOnly)
+			}
+		})
+	}
+}
+
+// Auto Mode never applies a merge-only class. An approval of an MR whose
+// class plans have changes, and a `tfc apply` comment that reaches the
+// trigger still in Auto Mode, run nothing: the MR falls back to Manual Mode,
+// and its head is planned again without the class.
+func TestTFCEvents_MergeOnlyClassNeverApplies(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		trigger    func(config.Config, *mocks.TestSuite, string) tfc_trigger.Trigger
+		plans      func(*mocks.TestSuite) *runstream.ClassPlanState
+		wantReason string
+	}{
+		{
+			name:       "an approval of plans with changes",
+			trigger:    newApprovalTrigger,
+			plans:      func(ts *mocks.TestSuite) *runstream.ClassPlanState { return classPlans(ts, true) },
+			wantReason: "class tags is merge-only, and the plan for service-tfbuddy has changes",
+		},
+		{
+			name:       "a `tfc apply` comment",
+			trigger:    newApplyCommentTrigger,
+			wantReason: "class tags is merge-only, and the class plans of commit abcd1223 do not show that it has nothing to apply",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+			if tt.plans != nil {
+				ts.MockStreamClient.EXPECT().GetClassPlans(headClassPlanRef(ts)).Return(tt.plans(ts), nil).AnyTimes()
+			}
+			ts.MockStreamClient.EXPECT().MarkAutoModeManual(gomock.Any(), tt.wantReason).Return(true, nil)
+			ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
+			ts.MockGitClient.EXPECT().MergeMRAtSHA(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			expectManualModeClass(t, ts, tt.wantReason)
+			expectMR(ctrl, ts, "tags-bot", autoModeMergeOnlyConfig, []string{autoModeTagsFile}, tagsBotCommits)
+			ts.InitTestSuite()
+
+			replanner := &fakeReplanner{}
+			trigger := tt.trigger(autoModeAppConfig(), ts, amSHA)
+			trigger.SetManualModeReplanner(replanner)
+			_, err := trigger.TriggerTFCEvents(context.Background())
+			if !errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "never applies a merge-only class") {
+				t.Fatalf("expected the apply to be refused, got %v", err)
+			}
+			if reqs := started(ts); len(reqs) != 0 {
+				t.Errorf("nothing may run, got %+v", reqs)
+			}
+			if holder := runnerFor(ts).locks.holder("zapier-test", "service-tfbuddy"); holder != "" {
+				t.Errorf("a refused apply takes no lock, got %q", holder)
+			}
+			if !slices.Equal(replanner.requests, []string{"zapier/tfbuddy!101@" + amSHA}) {
+				t.Errorf("re-plan requests = %q, want one for the head", replanner.requests)
+			}
+		})
+	}
+}
+
+// A merge-only MR whose class plans all passed without changes merges on
+// approval, like any Auto Mode MR with nothing to apply.
+func TestTFCEvents_MergeOnlyApprovalMergesAnMRWithoutChanges(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
+	ts.MockStreamClient.EXPECT().GetClassPlans(headClassPlanRef(ts)).Return(classPlans(ts, false), nil)
+	ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ int, _, msg string) error {
+			if !strings.Contains(msg, "passed without changes, so there is nothing to apply") {
+				t.Errorf("comment = %q, want the merge comment", msg)
+			}
+			return nil
+		})
+	ts.MockGitClient.EXPECT().MergeMRAtSHA(gomock.Any(), 101, ts.MetaData.ProjectNameNS, amSHA).Return(nil)
+	// The MR stays in Auto Mode.
+	ts.MockStreamClient.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).Times(0)
+	expectMR(ctrl, ts, "tags-bot", autoModeMergeOnlyConfig, []string{autoModeTagsFile}, tagsBotCommits)
+	ts.InitTestSuite()
+
+	triggered, err := newApprovalTrigger(autoModeAppConfig(), ts, amSHA).TriggerTFCEvents(context.Background())
+	if err != nil || len(triggered.Errored) != 0 || len(triggered.Executed) != 0 {
+		t.Fatalf("expected the MR to merge without an apply, got %v, %+v", err, triggered)
+	}
+	if reqs := started(ts); len(reqs) != 0 {
+		t.Errorf("nothing may run, got %+v", reqs)
+	}
+}

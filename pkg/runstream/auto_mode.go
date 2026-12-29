@@ -291,6 +291,19 @@ func (s *ClassPlanState) NoChanges() bool {
 	return true
 }
 
+// ChangedWorkspaces lists, sorted, the workspaces whose class plan passed
+// with changes.
+func (s *ClassPlanState) ChangedWorkspaces() []string {
+	var changed []string
+	for name, ws := range s.Workspaces {
+		if ws.Outcome == ClassPlanPassed && ws.HasChanges {
+			changed = append(changed, name)
+		}
+	}
+	slices.Sort(changed)
+	return changed
+}
+
 func (s *ClassPlanState) allFinished() bool {
 	for _, ws := range s.Workspaces {
 		if ws.Outcome == ClassPlanPending {

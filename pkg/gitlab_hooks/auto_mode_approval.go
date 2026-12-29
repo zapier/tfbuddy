@@ -29,9 +29,11 @@ const autoModeApplyBlockedMessage = ":no_entry: Auto Mode did not apply this MR 
 // for an Auto Mode merge request once it is approved: the same lock, apply
 // branch, apply identity and statuses, then auto-merge once every workspace
 // applied. An MR whose class plans all passed without changes has nothing to
-// apply, and the trigger merges it instead. Every other merge request, and
-// every Auto Mode merge request while Auto Mode or runner mode is off, is
-// left to the normal flow without a comment.
+// apply, and the trigger merges it instead. An MR of a merge-only class is
+// never applied: one whose class plans have changes falls back to Manual Mode
+// here. Every other merge request, and every Auto Mode merge request while
+// Auto Mode or runner mode is off, is left to the normal flow without a
+// comment.
 func (w *GitlabEventWorker) processAutoModeApproval(ctx context.Context, msg *MergeRequestEventMsg) error {
 	ctx, span := otel.Tracer("GitlabHandler").Start(ctx, "processAutoModeApproval")
 	defer span.End()
@@ -74,6 +76,32 @@ func (w *GitlabEventWorker) processAutoModeApproval(ctx context.Context, msg *Me
 		w.postAutoModeMessage(ctx, proj, mrIID, fmt.Sprintf(autoModeApplyBlockedMessage, reason))
 		return nil
 	}
+	if autoMode.MergeOnly(class) {
+		state, err := w.runstream.GetClassPlans(tfc_trigger.ClassPlanRef(proj, mrIID, headSHA))
+		if err != nil {
+			// The gate just read them; nothing starts until they can be read.
+			return fmt.Errorf("could not read the head commit's class plans: %w", err)
+		}
+		// Anything else goes on to the trigger, which merges an MR whose
+		// plans all passed without changes and refuses the rest.
+		if changed := state.ChangedWorkspaces(); len(changed) > 0 {
+			// The run event that saw the changes most likely put the MR in
+			// Manual Mode already, which makes this approval decide no
+			// class. This one did not: it falls back here.
+			reason := tfc_trigger.MergeOnlyChangesReason(class, changed)
+			log.Info().Str("project", proj).Int("mergeRequestID", mrIID).Str("class", class).Str("reason", reason).
+				Msg("Auto Mode approval of a merge-only class with changes falls back to Manual Mode")
+			return tfc_trigger.FallBackToManualMode(ctx, w.autoModeDeps(), tfc_trigger.ManualModeFallback{
+				Project:         proj,
+				MergeRequestIID: mrIID,
+				CommitSHA:       headSHA,
+				Class:           class,
+				Reason:          reason,
+				// Its plans carried TFR_CLASS.
+				Replan: true,
+			})
+		}
+	}
 
 	cfg, err := tfc_trigger.NewTFCTriggerConfig(&tfc_trigger.TFCTriggerOptions{
 		Action:                   tfc_trigger.ApplyAction,
@@ -114,13 +142,17 @@ func (w *GitlabEventWorker) processAutoModeApproval(ctx context.Context, msg *Me
 // refused the apply.
 const autoModeTakeoverReason = "a person commented `tfc apply` while the Auto Mode gate did not pass (%s)"
 
+// mergeOnlyTakeoverReason is the Manual Mode reason of an MR of a merge-only
+// class that a person took over with `tfc apply`. Its argument is the class.
+const mergeOnlyTakeoverReason = "a person commented `tfc apply`, and Auto Mode never applies class %s, which is merge-only"
+
 // takeOverAutoModeMR decides how a `tfc apply` comment on an Auto Mode MR runs.
 // When the Auto Mode gate passes, the apply runs in Auto Mode, like one an
-// approval starts. When it does not, the person who commented takes the MR
-// over: it falls back to Manual Mode until it merges, so the apply that
-// follows is a Manual Mode apply, without TFR_CLASS, and like any
-// fallen-back MR's it needs a person's approval. A person can always fix and
-// apply an MR that automation could not.
+// approval starts. When it does not, or when the MR's class is merge-only,
+// the person who commented takes the MR over: it falls back to Manual Mode
+// until it merges, so the apply that follows is a Manual Mode apply, without
+// TFR_CLASS, and like any fallen-back MR's it needs a person's approval. A
+// person can always fix and apply an MR that automation could not.
 //
 // It returns an error when the MR's mode cannot be decided or the fallback
 // cannot be recorded: the apply must then not run, since it would run in
@@ -144,9 +176,16 @@ func (w *GitlabEventWorker) takeOverAutoModeMR(ctx context.Context, proj string,
 		// A person's MR, or one already in Manual Mode.
 		return nil
 	}
-	reason := w.autoModeApplyBlocker(ctx, mr, proj, mr.GetHeadSHA(), class, autoMode.RequiredJobs)
-	if reason == "" {
-		return nil
+	var reason string
+	if autoMode.MergeOnly(class) {
+		// Auto Mode never applies a merge-only class, whatever the gate says.
+		reason = fmt.Sprintf(mergeOnlyTakeoverReason, class)
+	} else {
+		blocked := w.autoModeApplyBlocker(ctx, mr, proj, mr.GetHeadSHA(), class, autoMode.RequiredJobs)
+		if blocked == "" {
+			return nil
+		}
+		reason = fmt.Sprintf(autoModeTakeoverReason, blocked)
 	}
 	log.Info().Str("project", proj).Int("mergeRequestID", mrIID).Str("class", class).Str("reason", reason).
 		Msg("a person took over an Auto Mode MR with `tfc apply`")
@@ -155,7 +194,7 @@ func (w *GitlabEventWorker) takeOverAutoModeMR(ctx context.Context, proj string,
 		MergeRequestIID: mrIID,
 		CommitSHA:       mr.GetHeadSHA(),
 		Class:           class,
-		Reason:          fmt.Sprintf(autoModeTakeoverReason, reason),
+		Reason:          reason,
 		// The apply that follows plans without the class.
 		Replan: false,
 	})

@@ -603,7 +603,9 @@ autoMode:
   again on its next event.
 * A class can also limit the Terraform changes it takes with
   `allowedChanges`, and the files its workspaces must have with
-  `requiredFiles`; see "Terraform-aware classes" below.
+  `requiredFiles`; see "Terraform-aware classes" below. With
+  `mergeOnly: true`, Auto Mode never applies it; see "Merge-only classes"
+  below.
 * Whatever the classes say, a merge request that changes any file under a
   `.gitlab/` directory or a directory listed in `protectedDirs`, or any file
   named `.gitlab-ci.yml` or `.tfbuddy.yaml`, at any depth, or any file in
@@ -694,6 +696,46 @@ weakens every later plan. `allowedChanges` closes that gap:
 These checks look at the MR's files. What its plan does is for the class
 policy, which sees the plan.
 
+#### Merge-only classes
+
+A class with `mergeOnly: true` is one Auto Mode never applies. It suits
+changes that should change nothing in live infrastructure, such as a
+provider bump: when its plans show changes, a person should look.
+
+```yaml
+autoMode:
+  classes:
+  - name: renovate-safe-plan
+    authors: [renovate-bot]
+    paths: ["services/**/*.tf", "services/**/.terraform.lock.hcl"]
+    workspaces: ["app-*"]
+    mergeOnly: true
+```
+
+* Like the rest of `autoMode`, `mergeOnly` is read only from the default
+  branch. A `mergeOnly` in the MR's own `.tfbuddy.yaml` is ignored, so an MR
+  can neither make its class merge-only nor stop it being so.
+* The class plans run as for any class. When every one of them passes
+  without changes, an approval merges the MR without an apply, as in
+  "Merging an MR without changes" below.
+* A plan of the class that passes with changes puts the MR in Manual Mode,
+  as a failed class plan does, with the reason "class `<name>` is merge-only,
+  and the plan for `<workspace>` has changes". This holds for a later push
+  too: an MR whose first commit planned without changes falls back once a
+  push brings changes. TFBuddy records whether a run is merge-only when it
+  starts the run, so the run's event can tell.
+* An approval never starts an apply of the class. An approval of an MR whose
+  recorded class plans have changes falls back to Manual Mode, in case the
+  run event did not, for example because the class became merge-only after
+  the plans ran. Once the MR has fallen back, an approval, or a redelivery of
+  one, decides no class and starts nothing.
+* A `tfc apply` comment on an MR of the class always takes the MR over, even
+  when the Auto Mode gate passes (see "`tfc apply` on an Auto Mode MR"): the
+  apply that follows is a Manual Mode apply, which needs a person's approval.
+* If an Auto Mode apply of the class reaches the runner apply path anyway,
+  for example because the config changed while an approval was handled, it
+  runs nothing, and the MR falls back to Manual Mode.
+
 #### Falling back to Manual Mode
 
 Once an Auto Mode author's merge request falls back to Manual Mode, it stays in
@@ -703,7 +745,7 @@ Manual Mode until it merges. It falls back when:
   the class paths or is a denied path, a workspace is outside the class, or a
   workspace does not run in runner mode;
 * a class check fails: a plan pipeline with `TFR_CLASS` does not pass, or a
-  workspace does not plan;
+  workspace does not plan, or a plan of a merge-only class has changes;
 * an Auto Mode apply pipeline fails or is canceled, or TFBuddy cannot start
   it, for example because another MR holds a workspace's runner lock, the
   divergence check cannot run or the repository cannot be cloned. The apply
@@ -712,8 +754,8 @@ Manual Mode until it merges. It falls back when:
   has no policy override, so nobody applies past a failed class policy;
 * an approval would merge an MR without changes (see below), but the target
   branch changed a workspace's paths since the MR's branch diverged;
-* a person comments `tfc apply` while the Auto Mode gate does not pass (see
-  below): the person takes the MR over.
+* a person comments `tfc apply` while the Auto Mode gate does not pass, or
+  on an MR of a merge-only class (see below): the person takes the MR over.
 
 Every fallback takes the same path:
 
@@ -821,6 +863,10 @@ An `approved` event for a commit that is no longer the MR's head starts
 nothing and posts nothing: the head's own approval sends its own event. The
 apply reads the head again, and runs nothing if it has moved on.
 
+An MR of a merge-only class is never applied on approval: it merges as in
+"Merging an MR without changes", or falls back to Manual Mode (see
+"Merge-only classes").
+
 The apply then decides the MR's mode again, through the same code as a plan,
 and runs nothing if the MR no longer runs in Auto Mode: an approval never
 starts a Manual Mode apply. For Auto Mode, a divergence check that cannot run
@@ -857,7 +903,8 @@ pipelines that would change nothing:
 
 1. The head commit's recorded class plans must have finished, all passed,
    none with changes, for this class and exactly the MR's affected
-   workspaces. Otherwise the approval applies as above.
+   workspaces. Otherwise the approval applies as above, unless the class is
+   merge-only: then nothing runs, and the MR falls back to Manual Mode.
 2. The target branch must not have changed a workspace's paths since the MR's
    branch diverged. When it has, the plans without changes may be stale, so
    the MR falls back to Manual Mode and nothing merges.
@@ -901,7 +948,8 @@ pipelines that would change nothing:
    GitLab keeps them, since GitLab may have scheduled the merge.
 
 No pipeline runs. A `tfc apply` comment on such an MR is a person asking for
-an apply, so it applies as usual.
+an apply, so it applies as usual, unless the class is merge-only: then the
+person takes the MR over, as below.
 
 #### `tfc apply` on an Auto Mode MR
 
@@ -912,8 +960,10 @@ because a review job failed or `TFR/class` did not pass, the person who
 commented takes the MR over: it falls back to Manual Mode until it merges, and
 the apply runs at once as a Manual Mode runner apply, without `TFR_CLASS`.
 Like any fallen-back MR's, it needs an approval from a person, so a person can
-always fix and apply what automation could not. If TFBuddy cannot record the
-takeover, nothing runs.
+always fix and apply what automation could not. On an MR of a merge-only
+class the person always takes the MR over, whatever the checks say: Auto
+Mode never applies that class. If TFBuddy cannot record the takeover,
+nothing runs.
 
 #### Known limits
 

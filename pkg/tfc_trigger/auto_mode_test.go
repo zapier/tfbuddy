@@ -393,3 +393,21 @@ func TestAutoModeConfig_AllowedChangesAndRequiredFilesValidation(t *testing.T) {
 		t.Fatalf("expected a valid class, got %+v, %v", cfg, err)
 	}
 }
+
+// mergeOnly is a per-class setting that defaults to off.
+func TestAutoModeConfigMergeOnly(t *testing.T) {
+	cfg, err := parseAutoModeConfig([]byte(testAutoModeYAML + "      mergeOnly: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MergeOnly("tags") || !cfg.MergeOnly("renovate-safe-plan") {
+		t.Errorf("merge-only: tags %v, renovate-safe-plan %v, want only the class that sets it", cfg.MergeOnly("tags"), cfg.MergeOnly("renovate-safe-plan"))
+	}
+	if cfg.MergeOnly("no-such-class") {
+		t.Error("a class the config does not have is not merge-only")
+	}
+	var none *AutoModeConfig
+	if none.MergeOnly("tags") {
+		t.Error("no config has no merge-only class")
+	}
+}

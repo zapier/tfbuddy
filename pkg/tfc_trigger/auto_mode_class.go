@@ -61,7 +61,8 @@ func (t *TFCTrigger) recordUnplannedWorkspaces(status *TriggeredTFCWorkspaces) (
 // that names the class, the commit and each workspace's plan run and result.
 // TFR/class passes only when every plan passed and the MR has not fallen back
 // to Manual Mode in the meantime; for an MR that has, it is skipped with the
-// reason, so that it does not block the merge.
+// reason, so that it does not block the merge. mergeOnly marks a merge-only
+// class: one of its plans with changes fails it, as a failed plan does.
 //
 // It returns an error when the MR's mode could not be read, TFR/class could
 // not be written, or the report could not be recorded, so that the caller
@@ -70,7 +71,7 @@ func (t *TFCTrigger) recordUnplannedWorkspaces(status *TriggeredTFCWorkspaces) (
 // notification, so a failure to post it is only logged. Plans that another
 // trigger has begun again for the commit are not reported: the new plans
 // report themselves.
-func ReportClassPlans(ctx context.Context, gl vcs.GitClient, rs runstream.StreamClient, state *runstream.ClassPlanState) error {
+func ReportClassPlans(ctx context.Context, gl vcs.GitClient, rs runstream.StreamClient, state *runstream.ClassPlanState, mergeOnly bool) error {
 	ctx, span := otel.Tracer("TFC").Start(ctx, "ReportClassPlans")
 	defer span.End()
 
@@ -105,6 +106,11 @@ func ReportClassPlans(ctx context.Context, gl vcs.GitClient, rs runstream.Stream
 		status.State = vcs.CommitStateSuccess
 		status.Description = fmt.Sprintf("class %s: every plan passed without changes", state.Class)
 		result = "passed"
+	case mergeOnly && state.Passed():
+		// The run event that saw the changes falls the MR back to Manual
+		// Mode, which skips TFR/class. This is a fallback that did not land.
+		status.State = vcs.CommitStateFailed
+		status.Description = fmt.Sprintf("class %s failed: %s", state.Class, MergeOnlyChangesReason(state.Class, state.ChangedWorkspaces()))
 	case state.Passed():
 		status.State = vcs.CommitStateSuccess
 		status.Description = fmt.Sprintf("class %s: every plan passed", state.Class)

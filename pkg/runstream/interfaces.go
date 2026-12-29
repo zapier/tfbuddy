@@ -77,6 +77,7 @@ type RunMetadata interface {
 	GetChangeClass() string
 	GetClassWorkspaces() []string
 	GetClassTrigger() string
+	GetMergeOnly() bool
 }
 
 type RunPollingTask interface {

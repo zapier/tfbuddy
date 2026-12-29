@@ -3,6 +3,7 @@ package gitlab_hooks
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -159,5 +160,161 @@ func TestProcessNoteEvent_AutoModeApplyTakeover(t *testing.T) {
 				t.Fatal("expected the failed gate to take the MR over")
 			}
 		})
+	}
+}
+
+// autoModeMergeOnlyTargetConfig is autoModeTargetConfig with the tags class
+// merge-only.
+const autoModeMergeOnlyTargetConfig = autoModeTargetConfig + "      mergeOnly: true\n"
+
+// classPlansWithChanges are the recorded class plans of a head commit whose
+// tags class passed with changes.
+func classPlansWithChanges() *runstream.ClassPlanState {
+	state := passedClassPlans()
+	state.Workspaces["svc-a"].HasChanges = true
+	return state
+}
+
+// expectPassingGate answers every gate the Auto Mode gate checks, so that it
+// passes, without requiring any of them to be asked.
+func (f *autoModeFixture) expectPassingGate() {
+	f.stream.EXPECT().GetClassPlans(gomock.Any()).Return(passedClassPlans(), nil).AnyTimes()
+	f.client.EXPECT().GetAuthenticatedUsername(gomock.Any()).Return(tfbuddyUsername, nil).AnyTimes()
+	approvals := mocks.NewMockMRApproved(f.ctrl)
+	approvals.EXPECT().IsApproved().Return(true).AnyTimes()
+	f.client.EXPECT().GetMergeRequestApprovals(gomock.Any(), gateMRIID, gateProject).Return(approvals, nil).AnyTimes()
+	f.client.EXPECT().GetCommitJobStatuses(gomock.Any(), gateProject, gateCommitSHA).Return([]vcs.CommitJobStatus{
+		fakeJobStatus{name: "TFR/plan/svc-a", status: "success", pipelineID: 900},
+		fakeJobStatus{name: vcs.ClassStatusName, status: "success", pipelineID: 900},
+		fakeJobStatus{name: "aa:code-review", status: "success", pipelineID: 900},
+	}, nil).AnyTimes()
+	f.client.EXPECT().GetPipelinesForCommit(gomock.Any(), gateProject, gateCommitSHA).Return([]vcs.ProjectPipeline{
+		fakePipeline{id: 900, source: vcs.PipelineSourceMergeRequestEvent, status: "running", ref: fmt.Sprintf("refs/merge-requests/%d/head", gateMRIID)},
+	}, nil).AnyTimes()
+}
+
+// A `tfc apply` comment on an MR of a merge-only class always takes the MR
+// over, even when the Auto Mode gate passes: Auto Mode never applies the
+// class, so the apply that follows is a Manual Mode one.
+func TestTakeOverAutoModeMR_MergeOnlyAlwaysTakesTheMROver(t *testing.T) {
+	f := newAutoModeFixture(t, true)
+	f.targetConfig = autoModeMergeOnlyTargetConfig
+	fallbacks := f.recordFallbacks(nil)
+	f.expectMR("tags-bot")
+	// The gate would pass, but a merge-only class does not need to ask it.
+	f.expectPassingGate()
+	var comments []string
+	f.client.EXPECT().CreateMergeRequestComment(gomock.Any(), gateMRIID, gateProject, gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ int, _ string, msg string) error {
+			comments = append(comments, msg)
+			return nil
+		}).AnyTimes()
+
+	if err := f.worker.takeOverAutoModeMR(context.Background(), gateProject, gateMRIID); err != nil {
+		t.Fatal(err)
+	}
+	want := "a person commented `tfc apply`, and Auto Mode never applies class tags, which is merge-only"
+	if len(*fallbacks) != 1 || (*fallbacks)[0] != want {
+		t.Fatalf("expected one takeover %q, got %q", want, *fallbacks)
+	}
+	if len(comments) != 1 || !strings.Contains(comments[0], "now runs in Manual Mode because "+want) {
+		t.Errorf("expected one takeover comment, got %q", comments)
+	}
+}
+
+// An approval of a merge-only MR never starts an apply. With class plans that
+// all passed without changes it starts the trigger, which merges the MR.
+// With a plan that has changes, which the run event most likely already
+// fell back for, the approval falls back itself, and builds no apply.
+func TestAutoModeApproval_MergeOnly(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		plans        *runstream.ClassPlanState
+		wantTrigger  bool
+		wantFallback string
+	}{
+		{name: "plans without changes merge", plans: passedClassPlans(), wantTrigger: true},
+		{name: "a plan with changes falls back", plans: classPlansWithChanges(), wantFallback: "class tags is merge-only, and the plan for svc-a has changes"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newAutoModeFixture(t, true)
+			f.targetConfig = autoModeMergeOnlyTargetConfig
+			fallbacks := f.recordFallbacks(nil)
+			f.expectMR("tags-bot")
+			f.stream.EXPECT().GetClassPlans(gomock.Any()).Return(tt.plans, nil).AnyTimes()
+			f.expectGates(true, "success")
+			f.client.EXPECT().CreateMergeRequestComment(gomock.Any(), gateMRIID, gateProject, gomock.Any()).Return(nil).AnyTimes()
+			if tt.wantTrigger {
+				f.trigger.EXPECT().TriggerTFCEvents(gomock.Any()).Return(&tfc_trigger.TriggeredTFCWorkspaces{}, nil)
+			}
+
+			if _, err := f.worker.processMergeRequestEvent(mergeEventMsg("approved")); err != nil {
+				t.Fatal(err)
+			}
+			applies := f.applies()
+			if tt.wantTrigger != (len(applies) == 1) || (len(applies) == 1 && !applies[0].AutoModeApproval) {
+				t.Fatalf("apply triggers = %+v, want one Auto Mode approval trigger: %v", applies, tt.wantTrigger)
+			}
+			if tt.wantFallback == "" && len(*fallbacks) != 0 {
+				t.Errorf("an MR without changes stays in Auto Mode, got fallbacks %q", *fallbacks)
+			}
+			if tt.wantFallback != "" && (len(*fallbacks) != 1 || (*fallbacks)[0] != tt.wantFallback) {
+				t.Errorf("fallbacks = %q, want one %q", *fallbacks, tt.wantFallback)
+			}
+		})
+	}
+}
+
+// An approval redelivered after a merge-only MR fell back starts nothing:
+// the MR is in Manual Mode, which a person applies, so the redelivery
+// decides no class, and says and records nothing.
+func TestAutoModeApproval_MergeOnlyRedeliveryAfterFallbackStartsNothing(t *testing.T) {
+	f := newAutoModeFixture(t, true)
+	f.targetConfig = autoModeMergeOnlyTargetConfig
+	var mu sync.Mutex
+	manual, marks := false, 0
+	f.stream.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).DoAndReturn(func(_ runstream.AutoModeMRRef, _ string) (bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		marks++
+		first := !manual
+		manual = true
+		return first, nil
+	}).AnyTimes()
+	f.stream.EXPECT().IsAutoModeManual(gomock.Any()).DoAndReturn(func(runstream.AutoModeMRRef) (bool, string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return manual, "class tags is merge-only, and the plan for svc-a has changes", nil
+	}).AnyTimes()
+	f.expectMR("tags-bot")
+	// The redelivery reads the MR again.
+	f.client.EXPECT().GetMergeRequest(gomock.Any(), gateMRIID, gateProject).Return(f.mr, nil).AnyTimes()
+	f.stream.EXPECT().GetClassPlans(gomock.Any()).Return(classPlansWithChanges(), nil).AnyTimes()
+	f.expectGates(true, "success")
+	var comments []string
+	f.client.EXPECT().CreateMergeRequestComment(gomock.Any(), gateMRIID, gateProject, gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ int, _ string, msg string) error {
+			comments = append(comments, msg)
+			return nil
+		}).AnyTimes()
+
+	if _, err := f.worker.processMergeRequestEvent(mergeEventMsg("approved")); err != nil {
+		t.Fatal(err)
+	}
+	if marks != 1 || !manual {
+		t.Fatalf("expected the first delivery to fall back once, got %d marks", marks)
+	}
+	commentsBefore := len(comments)
+	if _, err := f.worker.processMergeRequestEvent(mergeEventMsg("approved")); err != nil {
+		t.Fatal(err)
+	}
+	if marks != 1 {
+		t.Errorf("the redelivery must not fall back again, got %d marks", marks)
+	}
+	if len(comments) != commentsBefore {
+		t.Errorf("the redelivery must say nothing, got %q", comments[commentsBefore:])
+	}
+	if applies := f.applies(); len(applies) != 0 {
+		t.Fatalf("expected no apply, but an apply trigger was built: %+v", applies[0])
 	}
 }

@@ -85,6 +85,38 @@ type AutoModeClass struct {
 	// exist at the head commit in the directory of every workspace the MR
 	// affects.
 	RequiredFiles []string `yaml:"requiredFiles"`
+	// MergeOnly makes the class one that Auto Mode never applies. An
+	// approved MR whose class plans all passed without changes is merged
+	// without an apply, as for any class. A class plan with changes puts the
+	// MR in Manual Mode, as a failed class plan does, and so does a `tfc
+	// apply` comment.
+	MergeOnly bool `yaml:"mergeOnly"`
+}
+
+// Class returns the class named name, or nil when there is none.
+func (c *AutoModeConfig) Class(name string) *AutoModeClass {
+	if c == nil {
+		return nil
+	}
+	for _, class := range c.Classes {
+		if class.Name == name {
+			return class
+		}
+	}
+	return nil
+}
+
+// MergeOnly reports whether the class named name is merge-only. A class the
+// config does not have is not.
+func (c *AutoModeConfig) MergeOnly(name string) bool {
+	class := c.Class(name)
+	return class != nil && class.MergeOnly
+}
+
+// MergeOnlyChangesReason is the Manual Mode reason of an MR of the merge-only
+// class whose plans for workspaces have changes.
+func MergeOnlyChangesReason(class string, workspaces []string) string {
+	return fmt.Sprintf("class %s is merge-only, and the plan for %s has changes", class, strings.Join(workspaces, ", "))
 }
 
 // LoadAutoModeConfig reads the Auto Mode section of .tfbuddy.yaml from the
@@ -568,6 +600,7 @@ func (t *TFCTrigger) resolveAutoMode(ctx context.Context, mr vcs.DetailedMR, tri
 		}
 	}
 	class := ClassNone
+	mergeOnly := false
 	content := &classContentCheck{t: t, affected: affected}
 	for _, c := range candidates {
 		why, err := content.blocker(ctx, c)
@@ -575,7 +608,7 @@ func (t *TFCTrigger) resolveAutoMode(ctx context.Context, mr vcs.DetailedMR, tri
 			return fmt.Errorf("could not check the MR's changes for class %s. %w", c.Name, err)
 		}
 		if why == "" {
-			class, reason = c.Name, ""
+			class, mergeOnly, reason = c.Name, c.MergeOnly, ""
 			break
 		}
 		if reason == "" {
@@ -595,6 +628,7 @@ func (t *TFCTrigger) resolveAutoMode(ctx context.Context, mr vcs.DetailedMR, tri
 	t.cfg.AutoMode = true
 	t.cfg.AutoModeAuthor = author.Username
 	t.cfg.ChangeClass = class
+	t.cfg.MergeOnly = mergeOnly
 	t.cfg.ClassWorkspaces = make([]string, 0, len(affected))
 	for _, ws := range affected {
 		t.cfg.ClassWorkspaces = append(t.cfg.ClassWorkspaces, ws.Name)
@@ -655,7 +689,9 @@ func (t *TFCTrigger) readFallbackOfUnlistedAuthor(ctx context.Context, autoMode 
 
 // AutoModeClassForMR returns the change class that a plan or apply of mr in
 // project would run with right now, or ClassNone when it would run in Manual
-// Mode, and the Auto Mode config it decided with. It decides through the same
+// Mode, and the Auto Mode config it decided with: for a class, the one read
+// that decided it, so the class's settings, such as mergeOnly, and the
+// required jobs come from the same config. It decides through the same
 // code as TriggerTFCEvents, so an approval and the apply it starts reach the
 // same answer. The apply decides again, and refuses to run outside Auto Mode,
 // so this is a filter, not the gate. d.TFC must be the runner router: Auto
@@ -697,7 +733,7 @@ func AutoModeClassForMR(ctx context.Context, d AutoModeDeps, project string, mr 
 	if !t.cfg.AutoMode {
 		return ClassNone, autoMode, nil
 	}
-	return t.cfg.ChangeClass, autoMode, nil
+	return t.cfg.ChangeClass, t.autoModeConfig, nil
 }
 
 // requirePersonApproval refuses the apply of an MR that fell back to Manual

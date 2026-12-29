@@ -58,6 +58,9 @@ type TFRunMetadata struct {
 	// outcome counts only for those plans, not for plans another trigger
 	// began again for the same commit.
 	ClassTrigger string `json:",omitempty"`
+	// MergeOnly marks a run of a merge-only class, which Auto Mode never
+	// applies: a plan of it with changes puts the MR in Manual Mode.
+	MergeOnly bool `json:",omitempty"`
 }
 
 func (r *TFRunMetadata) GetAction() string {
@@ -107,6 +110,9 @@ func (r *TFRunMetadata) GetClassWorkspaces() []string {
 }
 func (r *TFRunMetadata) GetClassTrigger() string {
 	return r.ClassTrigger
+}
+func (r *TFRunMetadata) GetMergeOnly() bool {
+	return r.MergeOnly
 }
 func (s *Stream) AddRunMeta(rmd RunMetadata) error {
 	b, err := encodeTFRunMetadata(rmd)

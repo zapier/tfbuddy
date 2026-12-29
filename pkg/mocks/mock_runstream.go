@@ -757,6 +757,20 @@ func (mr *MockRunMetadataMockRecorder) GetMRProjectNameWithNamespace() *gomock.C
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetMRProjectNameWithNamespace", reflect.TypeOf((*MockRunMetadata)(nil).GetMRProjectNameWithNamespace))
 }
 
+// GetMergeOnly mocks base method.
+func (m *MockRunMetadata) GetMergeOnly() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetMergeOnly")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// GetMergeOnly indicates an expected call of GetMergeOnly.
+func (mr *MockRunMetadataMockRecorder) GetMergeOnly() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetMergeOnly", reflect.TypeOf((*MockRunMetadata)(nil).GetMergeOnly))
+}
+
 // GetOrganization mocks base method.
 func (m *MockRunMetadata) GetOrganization() string {
 	m.ctrl.T.Helper()

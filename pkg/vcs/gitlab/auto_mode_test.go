@@ -228,7 +228,7 @@ func TestReportClassPlansFailsAManualModeMR(t *testing.T) {
 	rs.EXPECT().SetAutoModeSummaryNote(mrRef, int64(1)).Return(nil)
 	rs.EXPECT().MarkClassPlansReported(classPlanRef, "").Return(nil)
 
-	if err := tfc_trigger.ReportClassPlans(context.Background(), client, rs, state); err != nil {
+	if err := tfc_trigger.ReportClassPlans(context.Background(), client, rs, state, false); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -374,7 +374,7 @@ func TestReportClassPlansRetriesAnUnreadableMode(t *testing.T) {
 	})
 	// No summary and no MarkClassPlansReported.
 
-	if err := tfc_trigger.ReportClassPlans(context.Background(), client, rs, state); err == nil {
+	if err := tfc_trigger.ReportClassPlans(context.Background(), client, rs, state, false); err == nil {
 		t.Fatal("a report that could not read the MR's mode must be retried")
 	}
 }
@@ -393,7 +393,7 @@ func TestReportClassPlansSkipsSupersededPlans(t *testing.T) {
 	}
 	// No status, summary or mark: any call fails the test.
 
-	if err := tfc_trigger.ReportClassPlans(context.Background(), client, rs, state); err != nil {
+	if err := tfc_trigger.ReportClassPlans(context.Background(), client, rs, state, false); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -481,7 +481,92 @@ func TestReportClassPlansWithoutChanges(t *testing.T) {
 	rs.EXPECT().SetAutoModeSummaryNote(mrRef, int64(4)).Return(nil)
 	rs.EXPECT().MarkClassPlansReported(classPlanRef, "").Return(nil)
 
-	if err := tfc_trigger.ReportClassPlans(context.Background(), client, rs, state); err != nil {
+	if err := tfc_trigger.ReportClassPlans(context.Background(), client, rs, state, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Auto Mode never applies a merge-only class, so its plan that passes with
+// changes puts the MR in Manual Mode, as a failed plan does. Here the MR's
+// first commit planned without changes, and a later push brought changes:
+// the push's plan falls back, and its commit is planned again without the
+// class.
+func TestUpdateClassStatusMergeOnlyPlanWithChangesFallsBack(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	client := mocks.NewMockGitClient(ctrl)
+	rs := mocks.NewMockStreamClient(ctrl)
+	replanner := &fakeReplanner{}
+	r := &RunStatusUpdater{cfg: config.C, client: client, rs: rs, replanner: replanner}
+	mrRef := runstream.AutoModeMRRef{VcsProvider: "gitlab", Project: testProject, MergeRequest: 101}
+	mergeOnlyRun := func(sha string) *runstream.TFRunMetadata {
+		rmd := classPlanRun("a", "run-"+sha)
+		rmd.CommitSHA = sha
+		rmd.MergeOnly = true
+		return rmd
+	}
+
+	// The first commit's plan has no changes: the MR stays in Auto Mode.
+	rs.EXPECT().RecordClassPlanResult(classPlanRef, "a", "run-abc123", "", true, false, "planned_and_finished").Return(nil, false, nil)
+	if err := r.updateClassStatus(context.Background(), &tfe.Run{Status: tfe.RunPlannedAndFinished}, mergeOnlyRun("abc123")); err != nil {
+		t.Fatal(err)
+	}
+
+	pushRef := classPlanRef
+	pushRef.CommitSHA = "def456"
+	rs.EXPECT().RecordClassPlanResult(pushRef, "a", "run-def456", "", true, true, "planned_and_finished").Return(nil, false, nil)
+	rs.EXPECT().MarkAutoModeManual(mrRef, "class tags is merge-only, and the plan for a has changes").Return(true, nil)
+	client.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.ClassStatus) error {
+		if s.State != vcs.CommitStateSkipped || s.CommitSHA != "def456" || s.Description != "Manual Mode: class tags is merge-only, and the plan for a has changes" {
+			t.Errorf("unexpected class status %+v", s)
+		}
+		return nil
+	})
+	client.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, testProject, gomock.Any()).DoAndReturn(func(_ context.Context, _ int, _, msg string) error {
+		if !strings.Contains(msg, "now runs in Manual Mode because class tags is merge-only") {
+			t.Errorf("unexpected comment %q", msg)
+		}
+		return nil
+	})
+	if err := r.updateClassStatus(context.Background(), &tfe.Run{Status: tfe.RunPlannedAndFinished, HasChanges: true}, mergeOnlyRun("def456")); err != nil {
+		t.Fatal(err)
+	}
+	if len(replanner.requests) != 1 || replanner.requests[0] != testProject+"!101@def456" {
+		t.Errorf("re-plan requests = %q, want one for the push's commit", replanner.requests)
+	}
+}
+
+// A merge-only class whose plans passed with changes never reports a passed
+// TFR/class, even when its fallback to Manual Mode did not land.
+func TestReportClassPlansFailsAMergeOnlyClassWithChanges(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	client := mocks.NewMockGitClient(ctrl)
+	rs := mocks.NewMockStreamClient(ctrl)
+	mrRef := runstream.AutoModeMRRef{VcsProvider: "gitlab", Project: testProject, MergeRequest: 101}
+	currentClassPlans(rs)
+	state := &runstream.ClassPlanState{
+		VcsProvider: "gitlab", Project: testProject, MergeRequest: 101, CommitSHA: "abc123", Class: "tags", Finished: true,
+		Workspaces: map[string]*runstream.ClassPlanWorkspace{
+			"a": {RunID: "run-a", Outcome: runstream.ClassPlanPassed, HasChanges: true},
+			"b": {RunID: "run-b", Outcome: runstream.ClassPlanPassed},
+		},
+	}
+	rs.EXPECT().IsAutoModeManual(mrRef).Return(false, "", nil)
+	client.EXPECT().SetClassStatus(gomock.Any(), vcs.ClassStatus{
+		Project: testProject, CommitSHA: "abc123", MergeRequestIID: 101,
+		State: vcs.CommitStateFailed, Description: "class tags failed: class tags is merge-only, and the plan for a has changes",
+	}).Return(nil)
+	rs.EXPECT().GetAutoModeSummaryNote(mrRef).Return(int64(0), nil)
+	client.EXPECT().CreateMergeRequestCommentWithID(gomock.Any(), 101, testProject, gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ int, _, body string) (int64, error) {
+			if !strings.Contains(body, "TFR/class` **failed**") {
+				t.Errorf("summary %q does not say the class failed", body)
+			}
+			return 1, nil
+		})
+	rs.EXPECT().SetAutoModeSummaryNote(mrRef, int64(1)).Return(nil)
+	rs.EXPECT().MarkClassPlansReported(classPlanRef, "").Return(nil)
+
+	if err := tfc_trigger.ReportClassPlans(context.Background(), client, rs, state, true); err != nil {
 		t.Fatal(err)
 	}
 }
