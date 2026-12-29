@@ -49,11 +49,11 @@ func TestPlanStatusBlocker(t *testing.T) {
 		fakeJobStatus{name: "TFR/apply/svc-a", status: "pending"},
 		fakeJobStatus{name: vcs.ClassStatusName, status: "success"},
 	}
-	if got := planStatusBlocker(green, tfbuddyUsername); got != "" {
+	if got := planStatusBlocker(green, tfbuddyUsername, nil); got != "" {
 		t.Fatalf("expected green plans and class to pass, got %q", got)
 	}
 	// GitLab usernames are case-insensitive.
-	if got := planStatusBlocker(green, "TFBuddy"); got != "" {
+	if got := planStatusBlocker(green, "TFBuddy", nil); got != "" {
 		t.Fatalf("expected TFBuddy's statuses to count whatever the case, got %q", got)
 	}
 
@@ -66,14 +66,40 @@ func TestPlanStatusBlocker(t *testing.T) {
 		fakeJobStatus{id: 3, name: "TFR/plan/svc-a", status: "success", pipelineID: 8},
 		fakeJobStatus{id: 4, name: vcs.ClassStatusName, status: "success", pipelineID: 8},
 	}
-	if got := planStatusBlocker(twoPipelines, tfbuddyUsername); got != "" {
+	if got := planStatusBlocker(twoPipelines, tfbuddyUsername, nil); got != "" {
 		t.Fatalf("expected the newest status of each name to count, got %q", got)
+	}
+
+	// Each workspace of the class plans has its own green plan status.
+	if got := planStatusBlocker(green, tfbuddyUsername, []string{"svc-a", "svc-b"}); got != "" {
+		t.Fatalf("expected every planned workspace's green status to pass, got %q", got)
 	}
 
 	tests := map[string]struct {
 		statuses []vcs.CommitJobStatus
-		want     string
+		// planned are the workspaces of the class plans.
+		planned []string
+		want    string
 	}{
+		"a planned workspace without a plan status": {
+			// Both writes of svc-b's status failed, while its outcome and
+			// TFR/class were recorded.
+			statuses: []vcs.CommitJobStatus{
+				fakeJobStatus{name: "TFR/plan/svc-a", status: "success"},
+				fakeJobStatus{name: vcs.ClassStatusName, status: "success"},
+			},
+			planned: []string{"svc-a", "svc-b", "svc-c"},
+			want:    "TFR/plan/svc-b, TFR/plan/svc-c is not set on the head commit",
+		},
+		"a planned workspace whose only plan status is someone else's": {
+			statuses: []vcs.CommitJobStatus{
+				fakeJobStatus{name: "TFR/plan/svc-a", status: "success"},
+				fakeJobStatus{name: "TFR/plan/svc-b", status: "success", author: "mallory"},
+				fakeJobStatus{name: vcs.ClassStatusName, status: "success"},
+			},
+			planned: []string{"svc-a", "svc-b"},
+			want:    "TFR/plan/svc-b on the head commit was not posted by TFBuddy",
+		},
 		"no plans": {
 			statuses: []vcs.CommitJobStatus{fakeJobStatus{name: vcs.ClassStatusName, status: "success"}},
 			want:     "no plans",
@@ -145,7 +171,7 @@ func TestPlanStatusBlocker(t *testing.T) {
 			if name == "TFBuddy's account is unknown" {
 				account = ""
 			}
-			if got := planStatusBlocker(tt.statuses, account); !strings.Contains(got, tt.want) || got == "" {
+			if got := planStatusBlocker(tt.statuses, account, tt.planned); !strings.Contains(got, tt.want) || got == "" {
 				t.Fatalf("blocker = %q, want it to mention %q", got, tt.want)
 			}
 		})
@@ -488,11 +514,43 @@ func TestAutoModeApproval_StaleEventDoesNotApply(t *testing.T) {
 	}
 }
 
+// A workspace of the class plans whose TFR/plan status is missing blocks the
+// approval, even though its outcome was recorded and TFR/class passed: both
+// writes of its status can fail while the class is reported.
+func TestAutoModeApproval_MissingPlanStatusDoesNotApply(t *testing.T) {
+	f := newAutoModeFixture(t, true)
+	f.expectMR("tags-bot")
+	plans := passedClassPlans()
+	plans.Workspaces["svc-b"] = &runstream.ClassPlanWorkspace{RunID: "run-b", Outcome: runstream.ClassPlanPassed}
+	f.stream.EXPECT().GetClassPlans(gomock.Any()).Return(plans, nil).AnyTimes()
+	// Only TFR/plan/svc-a is on the head commit.
+	f.expectGates(true, "success")
+	var comments []string
+	f.client.EXPECT().CreateMergeRequestComment(gomock.Any(), gateMRIID, gateProject, gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ int, _ string, msg string) error {
+			comments = append(comments, msg)
+			return nil
+		})
+
+	if _, err := f.worker.processMergeRequestEvent(mergeEventMsg("approved")); err != nil {
+		t.Fatal(err)
+	}
+	if applies := f.applies(); len(applies) != 0 {
+		t.Fatalf("expected no apply, but an apply trigger was built: %+v", applies[0])
+	}
+	if len(comments) != 1 || !strings.Contains(comments[0], "TFR/plan/svc-b is not set on the head commit") {
+		t.Errorf("comments = %q, want one that says TFR/plan/svc-b is not set", comments)
+	}
+}
+
 // Green TFR/* statuses that someone other than TFBuddy posted do not start an
 // apply.
 func TestAutoModeApproval_ForeignStatusesDoNotApply(t *testing.T) {
 	f := newAutoModeFixture(t, true)
 	f.expectMR("tags-bot")
+	// The gate reads the recorded plans to know which workspaces need a
+	// plan status of their own.
+	f.stream.EXPECT().GetClassPlans(gomock.Any()).Return(passedClassPlans(), nil).AnyTimes()
 	approvals := mocks.NewMockMRApproved(f.ctrl)
 	approvals.EXPECT().IsApproved().Return(true).AnyTimes()
 	f.client.EXPECT().GetMergeRequestApprovals(gomock.Any(), gateMRIID, gateProject).Return(approvals, nil)

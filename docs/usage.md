@@ -806,7 +806,9 @@ all of these hold, and otherwise says why on the MR:
    each name counts. The head commit's class plans recorded in NATS must also have finished
    and passed, with the class the apply would use: `TFR/class` is only what
    TFBuddy last wrote to GitLab, and a write that failed, or a late one from
-   plans begun again since, can leave it green.
+   plans begun again since, can leave it green. Each workspace of those class
+   plans must have a green `TFR/plan/<workspace>` status of its own: a plan
+   status whose writes all failed is missing, not green.
 4. The head commit has a CI pipeline of this MR (a merge request pipeline)
    or, without one, of its source branch (a push pipeline), and every job in
    the newest one has succeeded, whatever `TFBUDDY_REQUIRE_PIPELINE_SUCCESS`

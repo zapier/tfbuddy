@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -245,11 +246,19 @@ func (w *GitlabEventWorker) autoModeApplyBlocker(ctx context.Context, mr vcs.Det
 	if err != nil {
 		return fmt.Sprintf("could not read TFBuddy's GitLab account: %v", err)
 	}
-	if reason := planStatusBlocker(statuses, tfbuddy); reason != "" {
+	// Every workspace of class plans that passed needs its own green plan
+	// status: a status write that failed can leave one missing, while the
+	// recorded plans and TFR/class say the class passed.
+	plans, classReason := w.classPlansBlocker(proj, mrIID, headSHA, class)
+	var planned []string
+	if classReason == "" {
+		planned = slices.Sorted(maps.Keys(plans.Workspaces))
+	}
+	if reason := planStatusBlocker(statuses, tfbuddy, planned); reason != "" {
 		return reason
 	}
-	if reason := w.classPlansBlocker(proj, mrIID, headSHA, class); reason != "" {
-		return reason
+	if classReason != "" {
+		return classReason
 	}
 
 	// Unlike `tfc apply`, Auto Mode always needs a green pipeline: the review
@@ -313,31 +322,36 @@ func (w *GitlabEventWorker) autoModePipelineForCommit(ctx context.Context, proj 
 	return vcs.SelectPipelineForCommit(candidates), nil
 }
 
-// classPlansBlocker returns why the recorded class plans of the head commit do
-// not allow an Auto Mode apply with class, or "". TFR/class on GitLab is only
-// what TFBuddy last wrote there: a write that failed, or a late one from plans
-// that were begun again since, can leave it green. The recorded plans are the
-// result it reports, so the gate reads them too.
-func (w *GitlabEventWorker) classPlansBlocker(proj string, mrIID int, headSHA, class string) string {
+// classPlansBlocker returns the recorded class plans of the head commit and
+// why they do not allow an Auto Mode apply with class, or "" when they do.
+// TFR/class on GitLab is only what TFBuddy last wrote there: a write that
+// failed, or a late one from plans that were begun again since, can leave it
+// green. The recorded plans are the result it reports, so the gate reads them
+// too.
+func (w *GitlabEventWorker) classPlansBlocker(proj string, mrIID int, headSHA, class string) (*runstream.ClassPlanState, string) {
 	state, err := w.runstream.GetClassPlans(tfc_trigger.ClassPlanRef(proj, mrIID, headSHA))
 	switch {
 	case errors.Is(err, runstream.ErrClassPlansNotFound):
-		return "the head commit has no recorded class plans"
+		return nil, "the head commit has no recorded class plans"
 	case err != nil:
-		return fmt.Sprintf("could not read the head commit's class plans: %v", err)
+		return nil, fmt.Sprintf("could not read the head commit's class plans: %v", err)
+	case state == nil:
+		return nil, "the head commit has no recorded class plans"
 	case state.Class != class:
-		return fmt.Sprintf("the head commit was planned with class %s, not %s", state.Class, class)
+		return state, fmt.Sprintf("the head commit was planned with class %s, not %s", state.Class, class)
 	case !state.Finished:
-		return "the head commit's class plans have not all finished"
+		return state, "the head commit's class plans have not all finished"
 	case !state.Passed():
-		return fmt.Sprintf("the class plan for %s did not pass", strings.Join(state.FailedWorkspaces(), ", "))
+		return state, fmt.Sprintf("the class plan for %s did not pass", strings.Join(state.FailedWorkspaces(), ", "))
 	}
-	return ""
+	return state, ""
 }
 
 // planStatusBlocker returns why TFBuddy's statuses on the head commit do not
 // allow an Auto Mode apply, or "". Auto Mode runs only in runner mode, so every
 // TFR/plan/<workspace> status must be green, and TFR/class must have passed.
+// Each of planned, the workspaces of the head commit's class plans, must have
+// a TFR/plan status of its own: one that is missing blocks the apply.
 // Only statuses that tfbuddy, TFBuddy's own GitLab account, posted count: a
 // TFR/* status anyone else posts is ignored, and a name that only someone
 // else posted blocks the apply.
@@ -346,7 +360,7 @@ func (w *GitlabEventWorker) classPlansBlocker(proj string, mrIID int, headSHA, c
 // TFBuddy can post one name on two pipelines, for example a pending plan
 // before the MR pipeline exists and its result on that pipeline later, so
 // only TFBuddy's newest status of each name counts.
-func planStatusBlocker(statuses []vcs.CommitJobStatus, tfbuddy string) string {
+func planStatusBlocker(statuses []vcs.CommitJobStatus, tfbuddy string, planned []string) string {
 	if tfbuddy == "" {
 		return "TFBuddy's GitLab account is unknown, so its statuses cannot be told apart from anyone else's"
 	}
@@ -373,6 +387,12 @@ func planStatusBlocker(statuses []vcs.CommitJobStatus, tfbuddy string) string {
 		}
 	}
 	slices.Sort(foreignOnly)
+	var missing []string
+	for _, ws := range planned {
+		if _, ok := latest[planPrefix+ws]; !ok {
+			missing = append(missing, planPrefix+ws)
+		}
+	}
 	var plans int
 	var notGreen []string
 	class := ""
@@ -392,6 +412,8 @@ func planStatusBlocker(statuses []vcs.CommitJobStatus, tfbuddy string) string {
 		return fmt.Sprintf("%s on the head commit was not posted by TFBuddy", strings.Join(foreignOnly, ", "))
 	case plans == 0:
 		return "the head commit has no plans"
+	case len(missing) > 0:
+		return fmt.Sprintf("%s is not set on the head commit", strings.Join(missing, ", "))
 	case len(notGreen) > 0:
 		return "not every plan for the head commit is green: " + strings.Join(notGreen, ", ")
 	case class == "":
