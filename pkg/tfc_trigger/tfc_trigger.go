@@ -781,9 +781,12 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 	}
 	if t.cfg.AutoMode && t.GetAction() == ApplyAction && !autoMergeEligible(t.appCfg, affectedWorkspaces) {
 		// Auto Mode must merge what it applies, or live state stays ahead of the
-		// target branch with nobody watching.
+		// target branch with nobody watching. The MR falls back to Manual
+		// Mode, so a retry is a Manual Mode apply that needs a person's
+		// approval, and not this same refusal.
 		err := errors.New("refusing an Auto Mode apply: auto-merge must be enabled, and every affected workspace must use mode apply-before-merge with autoMerge enabled")
 		t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed, err.Error())
+		t.fallBackOnUnstartedAutoModeApply(ctx, autoMergeOffReason)
 		return nil, utils.CreatePermanentError(err)
 	}
 
@@ -936,6 +939,10 @@ func (t *TFCTrigger) refuseMergeOnlyApply(ctx context.Context, workspaces []*TFC
 	}
 	return utils.CreatePermanentError(fmt.Errorf("refusing an Auto Mode apply: %s, and Auto Mode never applies a merge-only class", reason))
 }
+
+// autoMergeOffReason is the Manual Mode reason of an MR whose Auto Mode apply
+// was refused because auto-merge is not enabled for it.
+const autoMergeOffReason = "Auto Mode could not merge what it applies: auto-merge is off, or an affected workspace does not use mode apply-before-merge with autoMerge enabled"
 
 // fallBackOnUnstartedAutoModeApply puts the MR in Manual Mode when an Auto
 // Mode apply stops before it starts any workspace's apply. No run event will

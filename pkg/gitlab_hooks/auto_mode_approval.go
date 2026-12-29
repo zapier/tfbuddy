@@ -31,9 +31,9 @@ const autoModeApplyBlockedMessage = ":no_entry: Auto Mode did not apply this MR 
 // applied. An MR whose class plans all passed without changes has nothing to
 // apply, and the trigger merges it instead. An MR of a merge-only class is
 // never applied: one whose class plans have changes falls back to Manual Mode
-// here. Every other merge request, and every Auto Mode merge request while
-// Auto Mode or runner mode is off, is left to the normal flow without a
-// comment.
+// here, before the gate. Every other merge request, and every Auto Mode merge
+// request while Auto Mode or runner mode is off, is left to the normal flow
+// without a comment.
 func (w *GitlabEventWorker) processAutoModeApproval(ctx context.Context, msg *MergeRequestEventMsg) error {
 	ctx, span := otel.Tracer("GitlabHandler").Start(ctx, "processAutoModeApproval")
 	defer span.End()
@@ -70,24 +70,22 @@ func (w *GitlabEventWorker) processAutoModeApproval(ctx context.Context, msg *Me
 		return nil
 	}
 
-	if reason := w.autoModeApplyBlocker(ctx, mr, proj, headSHA, class); reason != "" {
-		log.Info().Str("project", proj).Int("mergeRequestID", mrIID).Str("reason", reason).
-			Msg("Auto Mode approval did not start an apply")
-		w.postAutoModeMessage(ctx, proj, mrIID, fmt.Sprintf(autoModeApplyBlockedMessage, reason))
-		return nil
-	}
 	if autoMode.MergeOnly(class) {
+		// A merge-only class with changes falls back before the gate. The
+		// run event that saw the changes most likely put the MR in Manual
+		// Mode already, which makes this approval decide no class. When that
+		// fallback did not land, TFR/class failed for the same changes, so
+		// the gate would refuse this approval and nothing would fall back.
+		// Plans that cannot be read, or have not all finished, are left to
+		// the gate, which refuses the apply and says why. Anything else goes
+		// on to the trigger, which merges an MR whose plans all passed
+		// without changes and refuses the rest.
 		state, err := w.runstream.GetClassPlans(tfc_trigger.ClassPlanRef(proj, mrIID, headSHA))
-		if err != nil {
-			// The gate just read them; nothing starts until they can be read.
-			return fmt.Errorf("could not read the head commit's class plans: %w", err)
+		var changed []string
+		if err == nil && state != nil && state.Class == class && state.Finished {
+			changed = state.ChangedWorkspaces()
 		}
-		// Anything else goes on to the trigger, which merges an MR whose
-		// plans all passed without changes and refuses the rest.
-		if changed := state.ChangedWorkspaces(); len(changed) > 0 {
-			// The run event that saw the changes most likely put the MR in
-			// Manual Mode already, which makes this approval decide no
-			// class. This one did not: it falls back here.
+		if len(changed) > 0 {
 			reason := tfc_trigger.MergeOnlyChangesReason(class, changed)
 			log.Info().Str("project", proj).Int("mergeRequestID", mrIID).Str("class", class).Str("reason", reason).
 				Msg("Auto Mode approval of a merge-only class with changes falls back to Manual Mode")
@@ -101,6 +99,12 @@ func (w *GitlabEventWorker) processAutoModeApproval(ctx context.Context, msg *Me
 				Replan: true,
 			})
 		}
+	}
+	if reason := w.autoModeApplyBlocker(ctx, mr, proj, headSHA, class); reason != "" {
+		log.Info().Str("project", proj).Int("mergeRequestID", mrIID).Str("reason", reason).
+			Msg("Auto Mode approval did not start an apply")
+		w.postAutoModeMessage(ctx, proj, mrIID, fmt.Sprintf(autoModeApplyBlockedMessage, reason))
+		return nil
 	}
 
 	cfg, err := tfc_trigger.NewTFCTriggerConfig(&tfc_trigger.TFCTriggerOptions{

@@ -225,7 +225,10 @@ func TestTakeOverAutoModeMR_MergeOnlyAlwaysTakesTheMROver(t *testing.T) {
 // An approval of a merge-only MR never starts an apply. With class plans that
 // all passed without changes it starts the trigger, which merges the MR.
 // With a plan that has changes, which the run event most likely already
-// fell back for, the approval falls back itself, and builds no apply.
+// fell back for, the approval falls back itself, before the gate, and builds
+// no apply. That includes the case where the run event's fallback did not
+// land: TFR/class then failed for the same changes, and the gate would
+// refuse the approval without falling back.
 func TestAutoModeApproval_MergeOnly(t *testing.T) {
 	for _, tt := range []struct {
 		name         string
@@ -242,11 +245,13 @@ func TestAutoModeApproval_MergeOnly(t *testing.T) {
 			fallbacks := f.recordFallbacks(nil)
 			f.expectMR("tags-bot")
 			f.stream.EXPECT().GetClassPlans(gomock.Any()).Return(tt.plans, nil).AnyTimes()
-			f.expectGates(true, "success")
-			f.client.EXPECT().CreateMergeRequestComment(gomock.Any(), gateMRIID, gateProject, gomock.Any()).Return(nil).AnyTimes()
 			if tt.wantTrigger {
+				f.expectGates(true, "success")
 				f.trigger.EXPECT().TriggerTFCEvents(gomock.Any()).Return(&tfc_trigger.TriggeredTFCWorkspaces{}, nil)
 			}
+			// With changes there are no gate expectations: the fallback
+			// does not ask the gate, whose TFR/class failed for them.
+			f.client.EXPECT().CreateMergeRequestComment(gomock.Any(), gateMRIID, gateProject, gomock.Any()).Return(nil).AnyTimes()
 
 			if _, err := f.worker.processMergeRequestEvent(mergeEventMsg("approved")); err != nil {
 				t.Fatal(err)
@@ -260,6 +265,55 @@ func TestAutoModeApproval_MergeOnly(t *testing.T) {
 			}
 			if tt.wantFallback != "" && (len(*fallbacks) != 1 || (*fallbacks)[0] != tt.wantFallback) {
 				t.Errorf("fallbacks = %q, want one %q", *fallbacks, tt.wantFallback)
+			}
+		})
+	}
+}
+
+// An approval of a merge-only MR whose class plans cannot be read, or have
+// not all finished, does not fall back: the gate refuses the apply and says
+// why.
+func TestAutoModeApproval_MergeOnlyUnreadablePlansAreLeftToTheGate(t *testing.T) {
+	unfinished := classPlansWithChanges()
+	unfinished.Finished = false
+	otherClass := classPlansWithChanges()
+	otherClass.Class = "other"
+	for _, tt := range []struct {
+		name  string
+		plans *runstream.ClassPlanState
+		err   error
+		want  string
+	}{
+		{name: "unreadable", err: errors.New("nats: timeout"), want: "could not read the head commit's class plans: nats: timeout"},
+		{name: "missing", err: runstream.ErrClassPlansNotFound, want: "the head commit has no recorded class plans"},
+		{name: "unfinished", plans: unfinished, want: "the head commit's class plans have not all finished"},
+		{name: "another class", plans: otherClass, want: "the head commit was planned with class other, not tags"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newAutoModeFixture(t, true)
+			f.targetConfig = autoModeMergeOnlyTargetConfig
+			f.stream.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).DoAndReturn(func(_ runstream.AutoModeMRRef, reason string) (bool, error) {
+				t.Errorf("unexpected fallback %q", reason)
+				return true, nil
+			}).AnyTimes()
+			f.expectMR("tags-bot")
+			f.stream.EXPECT().GetClassPlans(gomock.Any()).Return(tt.plans, tt.err).AnyTimes()
+			f.expectGates(true, "success")
+			var comments []string
+			f.client.EXPECT().CreateMergeRequestComment(gomock.Any(), gateMRIID, gateProject, gomock.Any()).
+				DoAndReturn(func(_ context.Context, _ int, _ string, msg string) error {
+					comments = append(comments, msg)
+					return nil
+				}).AnyTimes()
+
+			if _, err := f.worker.processMergeRequestEvent(mergeEventMsg("approved")); err != nil {
+				t.Fatal(err)
+			}
+			if applies := f.applies(); len(applies) != 0 {
+				t.Fatalf("expected no apply, got %+v", applies)
+			}
+			if len(comments) != 1 || !strings.Contains(comments[0], tt.want) {
+				t.Errorf("comments = %q, want one that says %q", comments, tt.want)
 			}
 		})
 	}
@@ -290,7 +344,7 @@ func TestAutoModeApproval_MergeOnlyRedeliveryAfterFallbackStartsNothing(t *testi
 	// The redelivery reads the MR again.
 	f.client.EXPECT().GetMergeRequest(gomock.Any(), gateMRIID, gateProject).Return(f.mr, nil).AnyTimes()
 	f.stream.EXPECT().GetClassPlans(gomock.Any()).Return(classPlansWithChanges(), nil).AnyTimes()
-	f.expectGates(true, "success")
+	// No gate expectations: the fallback does not ask the gate.
 	var comments []string
 	f.client.EXPECT().CreateMergeRequestComment(gomock.Any(), gateMRIID, gateProject, gomock.Any()).
 		DoAndReturn(func(_ context.Context, _ int, _ string, msg string) error {

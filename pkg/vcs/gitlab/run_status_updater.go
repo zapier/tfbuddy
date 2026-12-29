@@ -102,8 +102,10 @@ func (p *RunStatusUpdater) eventStreamCallback(re runstream.RunEvent) bool {
 	err = p.updateCommitStatusForRun(ctx, run, re.GetMetadata())
 	classErr := p.updateClassStatus(ctx, run, re.GetMetadata())
 	if err != nil {
+		// Handled again later: a class plan's final status that was not
+		// written, or auto-merge state that was not reconciled.
 		span.RecordError(err)
-		log.Error().Err(err).Str("runID", re.GetRunID()).Msg("could not reconcile auto-merge state")
+		log.Error().Err(err).Str("runID", re.GetRunID()).Msg("could not update the commit status or reconcile auto-merge state")
 		return false
 	}
 	if classErr != nil {

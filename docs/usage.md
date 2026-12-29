@@ -654,10 +654,12 @@ autoMode:
   TFBuddy records each plan's outcome, and whether a plan that passed has
   changes, in NATS (the `AUTO_MODE_CLASS_PLANS` key-value bucket) with
   compare-and-swap, so when the last plans finish together exactly one of
-  them sees every outcome and sets the result. When an outcome or `TFR/class`
-  cannot be written, or the MR's mode cannot be read, the event is handled
-  again later, and a finished class whose `TFR/class` was not written is
-  reported by that retry. A redelivered MR event keeps the plans its first
+  them sees every outcome and sets the result. When an outcome, `TFR/class`
+  or a class plan's final `TFR/plan/<workspace>` status cannot be written, or
+  the MR's mode cannot be read, the event is handled again later, and a
+  finished class whose `TFR/class` was not written is reported by that retry.
+  The Auto Mode gate needs every `TFR/plan/<workspace>` green, so a plan
+  status left pending would block every approval. A redelivered MR event keeps the plans its first
   delivery began; a new trigger for the same commit, such as a `tfc plan`
   comment, begins them again, and the pipelines and outcomes of the plans it
   replaced no longer count; a late redelivery of the replaced trigger leaves
@@ -696,10 +698,13 @@ autoMode:
   push brings changes. TFBuddy records whether a run is merge-only when it
   starts the run, so the run's event can tell.
 * An approval never starts an apply of the class. An approval of an MR whose
-  recorded class plans have changes falls back to Manual Mode, in case the
-  run event did not, for example because the class became merge-only after
-  the plans ran. Once the MR has fallen back, an approval, or a redelivery of
-  one, decides no class and starts nothing.
+  recorded class plans have all finished, with changes, falls back to Manual
+  Mode before the Auto Mode gate, in case the run event did not: the run
+  event's fallback may not have landed, which leaves `TFR/class` failed and
+  the gate refusing, or the class became merge-only after the plans ran.
+  Plans that cannot be read or have not all finished are left to the gate,
+  which refuses the apply and says why. Once the MR has fallen back, an
+  approval, or a redelivery of one, decides no class and starts nothing.
 * A `tfc apply` comment on an MR of the class always takes the MR over, even
   when the Auto Mode gate passes (see "`tfc apply` on an Auto Mode MR"): the
   apply that follows is a Manual Mode apply, which needs a person's approval.
@@ -719,7 +724,8 @@ Manual Mode until it merges. It falls back when:
   workspace does not plan, or a plan of a merge-only class has changes;
 * an Auto Mode apply pipeline fails or is canceled, or TFBuddy cannot start
   it, for example because another MR holds a workspace's runner lock, the
-  divergence check cannot run or the repository cannot be cloned. The apply
+  divergence check cannot run, the repository cannot be cloned, or
+  auto-merge is off for the MR. The apply
   job checks the class policy again before it applies anything, and TFBuddy
   does not tell a denied class from any other failure of the job. The runner
   has no policy override, so nobody applies past a failed class policy;
@@ -816,7 +822,9 @@ all of these hold, and otherwise says why on the MR:
    no job statuses yet. TFBuddy does not check named review jobs: the
    approval bot requires them before it approves.
 5. Auto-merge is on and every affected workspace has `autoMerge: true`, because
-   Auto Mode must merge what it applies.
+   Auto Mode must merge what it applies. The apply checks this when it
+   starts. If it fails, nothing runs and the MR falls back to Manual Mode, so
+   a person can apply it with `tfc apply`, which needs a person's approval.
 
 An `approved` event for a commit that is no longer the MR's head starts
 nothing and posts nothing: the head's own approval sends its own event. The

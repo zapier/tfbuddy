@@ -307,6 +307,59 @@ func TestEventStreamCallbackRetriesAnUnrecordedClassPlan(t *testing.T) {
 	}
 }
 
+// When the final TFR/plan/<workspace> status of a class plan cannot be
+// written, the run event is not acked: the Auto Mode gate needs that status
+// green, and no later event is sure to come to write it. A failed status
+// write of a plan without a class is only logged, and its event is acked.
+func TestEventStreamCallbackRetriesAFailedClassPlanStatus(t *testing.T) {
+	for _, tt := range []struct {
+		status    tfe.RunStatus
+		class     string
+		wantRetry bool
+	}{
+		{status: tfe.RunPlannedAndFinished, class: "tags", wantRetry: true},
+		{status: tfe.RunErrored, class: "tags", wantRetry: true},
+		{status: tfe.RunCanceled, class: "tags", wantRetry: true},
+		{status: tfe.RunPlannedAndFinished, wantRetry: false},
+	} {
+		t.Run(fmt.Sprintf("%s class %q", tt.status, tt.class), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			run := testRun(tt.status)
+			run.Plan = &tfe.Plan{ID: "plan-123"}
+			tfc := mocks.NewMockApiClient(ctrl)
+			tfc.EXPECT().GetRun(gomock.Any(), "run-123").Return(run, nil)
+			tfc.EXPECT().GetPlanOutput("plan-123").Return(nil, errors.New("not found")).AnyTimes()
+			client := mocks.NewMockGitClient(ctrl)
+			client.EXPECT().GetOldRunUrls(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+			client.EXPECT().UpdateMergeRequestDiscussionNote(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+			client.EXPECT().AddMergeRequestDiscussionReply(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+			client.EXPECT().ResolveMergeRequestDiscussion(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			client.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).Return(errors.New("gitlab: 502 Bad Gateway"))
+			rs := mocks.NewMockStreamClient(ctrl)
+			re := testPlanRunEvent(tt.status)
+			if tt.class != "" {
+				re.Metadata.(*runstream.TFRunMetadata).ChangeClass = tt.class
+				passed := tt.status == tfe.RunPlannedAndFinished
+				ref := runstream.ClassPlanRef{VcsProvider: "gitlab", Project: "zapier/tfbuddy", MergeRequest: 101, CommitSHA: "commit-123"}
+				// The outcome is recorded, and the class is not finished yet.
+				rs.EXPECT().RecordClassPlanResult(ref, "service-tfbuddy", "run-123", "", passed, false, string(tt.status)).Return(nil, false, nil)
+				if !passed {
+					// The MR was already marked, so the fallback only sets TFR/class.
+					rs.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).Return(false, nil)
+					client.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).Return(nil)
+				}
+			} else {
+				rs.EXPECT().RecordRunFinished("gitlab", re)
+			}
+			r := &RunStatusUpdater{cfg: config.C, tfc: tfc, client: client, rs: rs}
+
+			if retried := !r.eventStreamCallback(re); retried != tt.wantRetry {
+				t.Fatalf("retried = %v, want %v", retried, tt.wantRetry)
+			}
+		})
+	}
+}
+
 // An Auto Mode apply pipeline that fails, for whatever reason, such as the
 // class policy denying the apply, or that is canceled, takes the same
 // fallback as a failed class check; a Manual Mode apply does not.

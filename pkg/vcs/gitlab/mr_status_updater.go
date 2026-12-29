@@ -68,8 +68,8 @@ func (p *RunStatusUpdater) updateCommitStatusForRun(ctx context.Context, run *tf
 
 	case tfe.RunCanceled:
 		// The run has been discarded. This is a final state.
-		p.updateStatus(ctx, gogitlab.Failed, rmd.GetAction(), rmd)
-		return p.fallBackOnUnfinishedAutoModeApply(ctx, rmd, "was canceled")
+		statusErr := classPlanStatusErr(rmd, p.updateStatus(ctx, gogitlab.Failed, rmd.GetAction(), rmd))
+		return errors.Join(statusErr, p.fallBackOnUnfinishedAutoModeApply(ctx, rmd, "was canceled"))
 
 	case tfe.RunDiscarded:
 		// The run has been discarded. This is a final state.
@@ -78,8 +78,8 @@ func (p *RunStatusUpdater) updateCommitStatusForRun(ctx context.Context, run *tf
 
 	case tfe.RunErrored:
 		// The run has errored. This is a final state.
-		p.updateStatus(ctx, gogitlab.Failed, rmd.GetAction(), rmd)
-		return p.fallBackOnUnfinishedAutoModeApply(ctx, rmd, "failed")
+		statusErr := classPlanStatusErr(rmd, p.updateStatus(ctx, gogitlab.Failed, rmd.GetAction(), rmd))
+		return errors.Join(statusErr, p.fallBackOnUnfinishedAutoModeApply(ctx, rmd, "failed"))
 
 	case tfe.RunPlanning:
 		// The planning phase of a run is in progress.
@@ -93,7 +93,7 @@ func (p *RunStatusUpdater) updateCommitStatusForRun(ctx context.Context, run *tf
 		// The completion of a run containing a plan only, or a run the produces a plan with no changes to apply.
 		// This is a final state.
 		log.Debug().Str("project", rmd.GetMRProjectNameWithNamespace()).Int("mergeRequestID", rmd.GetMRInternalID()).Msg("planned and finished")
-		p.updateStatus(ctx, gogitlab.Success, rmd.GetAction(), rmd)
+		statusErr := classPlanStatusErr(rmd, p.updateStatus(ctx, gogitlab.Success, rmd.GetAction(), rmd))
 		if run.HasChanges {
 			p.awaitApply(ctx, rmd)
 		} else {
@@ -102,6 +102,7 @@ func (p *RunStatusUpdater) updateCommitStatusForRun(ctx context.Context, run *tf
 				return p.mergeMRIfPossible(ctx, rmd)
 			}
 		}
+		return statusErr
 
 	case tfe.RunPolicySoftFailed:
 		// A sentinel policy has soft failed for a plan-only run. This is a final state.
@@ -139,16 +140,29 @@ func (p *RunStatusUpdater) awaitApply(ctx context.Context, rmd runstream.RunMeta
 	p.updateStatus(ctx, gogitlab.Pending, "apply", rmd)
 }
 
+// classPlanStatusErr returns err, wrapped, when it is the failed write of the
+// final TFR/plan/<workspace> status of a plan run with a class, and nil
+// otherwise. The Auto Mode gate needs every one of those statuses green, and
+// no later event is sure to come to write it, so the run event is handled
+// again. Any other failed status write is only logged.
+func classPlanStatusErr(rmd runstream.RunMetadata, err error) error {
+	if err == nil || rmd.GetChangeClass() == "" || rmd.GetAction() != runstream.PlanAction {
+		return nil
+	}
+	return fmt.Errorf("could not set the final plan status of workspace %s: %w", rmd.GetWorkspace(), err)
+}
+
 // updateStatus adapts run metadata onto the provider-agnostic status writer.
 // The status building, pipeline lookup and truncation all live in
-// GitlabClient.SetWorkspaceStatus so there is one implementation of each.
-func (p *RunStatusUpdater) updateStatus(ctx context.Context, state gogitlab.BuildStateValue, action string, rmd runstream.RunMetadata) {
-	p.updateStatusWithDescription(ctx, state, action, "", rmd)
+// GitlabClient.SetWorkspaceStatus so there is one implementation of each. A
+// failed write is logged and returned.
+func (p *RunStatusUpdater) updateStatus(ctx context.Context, state gogitlab.BuildStateValue, action string, rmd runstream.RunMetadata) error {
+	return p.updateStatusWithDescription(ctx, state, action, "", rmd)
 }
 
 // updateStatusWithDescription is updateStatus with a description; an empty
 // one falls back to the state's default.
-func (p *RunStatusUpdater) updateStatusWithDescription(ctx context.Context, state gogitlab.BuildStateValue, action, description string, rmd runstream.RunMetadata) {
+func (p *RunStatusUpdater) updateStatusWithDescription(ctx context.Context, state gogitlab.BuildStateValue, action, description string, rmd runstream.RunMetadata) error {
 	ctx, span := otel.Tracer("TFC").Start(ctx, "updateStatus")
 	defer span.End()
 
@@ -171,6 +185,7 @@ func (p *RunStatusUpdater) updateStatusWithDescription(ctx context.Context, stat
 		log.Error().Str("project", rmd.GetMRProjectNameWithNamespace()).
 			Int("mergeRequestID", rmd.GetMRInternalID()).Err(err).Msg("could not update status")
 	}
+	return err
 }
 
 // statusName builds the commit status name TFBuddy publishes. The

@@ -585,19 +585,58 @@ func TestTFCEvents_AutoModeDivergenceCheckFailsClosed(t *testing.T) {
 	}
 }
 
+// An Auto Mode apply that cannot auto-merge is refused, and the MR falls back
+// to Manual Mode, so that the next `tfc apply` is a Manual Mode apply that
+// needs a person's approval, and not this same refusal. Both an approval's
+// apply and a `tfc apply` comment that passed the gate get here.
 func TestTFCEvents_AutoModeApplyRequiresAutoMerge(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	workspaces := autoModeWorkspaces()
-	workspaces.Workspaces[0].AutoMerge = false
-	ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: workspaces}, t)
-	expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
-	ts.InitTestSuite()
+	for _, tt := range []struct {
+		name     string
+		approval bool
+		// off turns auto-merge off for the MR.
+		off func(appCfg *config.Config, workspaces *tfc_trigger.ProjectConfig)
+	}{
+		{name: "workspace autoMerge off, approval", approval: true, off: func(_ *config.Config, ws *tfc_trigger.ProjectConfig) { ws.Workspaces[0].AutoMerge = false }},
+		{name: "workspace autoMerge off, tfc apply comment", off: func(_ *config.Config, ws *tfc_trigger.ProjectConfig) { ws.Workspaces[0].AutoMerge = false }},
+		{name: "global auto-merge off, approval", approval: true, off: func(c *config.Config, _ *tfc_trigger.ProjectConfig) { c.AllowAutoMerge = false }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			appCfg := autoModeAppConfig()
+			workspaces := autoModeWorkspaces()
+			tt.off(&appCfg, workspaces)
+			ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: workspaces}, t)
+			ts.MockStreamClient.EXPECT().GetClassPlans(headClassPlanRef(ts)).Return(classPlans(ts, true), nil).AnyTimes()
+			ts.MockStreamClient.EXPECT().MarkAutoModeManual(
+				runstream.AutoModeMRRef{VcsProvider: "gitlab", Project: ts.MetaData.ProjectNameNS, MergeRequest: 101}, autoMergeOffReason).Return(true, nil)
+			ts.MockGitClient.EXPECT().CreateMergeRequestComment(gomock.Any(), 101, ts.MetaData.ProjectNameNS, gomock.Any()).Return(nil)
+			expectManualModeClass(t, ts, autoMergeOffReason)
+			expectMR(ctrl, ts, "tags-bot", autoModeTargetConfig, []string{autoModeTagsFile}, tagsBotCommits)
+			ts.InitTestSuite()
 
-	_, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.ApplyAction).TriggerTFCEvents(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "auto-merge") {
-		t.Fatalf("an Auto Mode apply that cannot auto-merge must be refused, got %v", err)
+			replanner := &fakeReplanner{}
+			trigger := newApplyCommentTrigger(appCfg, ts, amSHA)
+			if tt.approval {
+				trigger = newApprovalTrigger(appCfg, ts, amSHA)
+			}
+			trigger.SetManualModeReplanner(replanner)
+			_, err := trigger.TriggerTFCEvents(context.Background())
+			if !errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "auto-merge") {
+				t.Fatalf("an Auto Mode apply that cannot auto-merge must be refused, got %v", err)
+			}
+			if reqs := started(ts); len(reqs) != 0 {
+				t.Errorf("nothing may run, got %+v", reqs)
+			}
+			if !slices.Equal(replanner.requests, []string{"zapier/tfbuddy!101@" + amSHA}) {
+				t.Errorf("re-plan requests = %q, want one for the head", replanner.requests)
+			}
+		})
 	}
 }
+
+// autoMergeOffReason is the Manual Mode reason of an MR whose Auto Mode apply
+// was refused because auto-merge is off for it.
+const autoMergeOffReason = "Auto Mode could not merge what it applies: auto-merge is off, or an affected workspace does not use mode apply-before-merge with autoMerge enabled"
 
 // An apply an approval started runs in Auto Mode or not at all: when the MR no
 // longer fits a class by the time the apply decides, nothing runs.
