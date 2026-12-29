@@ -59,6 +59,10 @@ type MergeRequest struct {
 	ProjectID       int
 	SourceProjectID int
 	TargetBranch    string
+	// BaseSHA is the merge base the latest diff starts from: the diff shows
+	// what the branch changed after it, and nothing the target branch
+	// changed since.
+	BaseSHA string
 	// Overflow means the diff has more files than GitLab lists.
 	Overflow bool
 	// DetailedMergeStatus is GitLab's detailed_merge_status, such as
@@ -100,6 +104,11 @@ type GitLabAPI interface {
 	ListApprovalRules(ctx context.Context, project string, iid int) ([]ApprovalRule, error)
 	// Old and new paths of every file in the merge request's latest diff.
 	ListMergeRequestFiles(ctx context.Context, project string, iid int) ([]string, error)
+	// CompareFiles returns the old and new paths of every file whose content
+	// differs between commits from and to: a straight comparison of the two
+	// trees, not one from their merge base. complete is false when GitLab
+	// listed only part of them.
+	CompareFiles(ctx context.Context, project, from, to string) (files []string, complete bool, err error)
 
 	// Returns the commit the branch points at.
 	GetBranchCommit(ctx context.Context, project, branch string) (string, error)

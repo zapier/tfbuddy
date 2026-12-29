@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -35,13 +36,25 @@ type fakeGitLab struct {
 	calls []string
 	// mrs are returned in turn; the last one repeats. Empty means an open
 	// merge request at testSHA.
-	mrs           []MergeRequest
-	mrReads       int
-	mrErr         error
-	defaultBranch string // "" means "main"
-	noDefault     bool   // the project has no default branch
-	defaultErr    error
-	notApproved   bool
+	mrs     []MergeRequest
+	mrReads int
+	mrErr   error
+	// mergeBase is the BaseSHA of a merge request that reports none, and
+	// defaultTip the default branch's head; "" means mainSHA for both, a
+	// merge request up to date with the default branch. noMergeBase leaves
+	// BaseSHA empty.
+	mergeBase, defaultTip string
+	noMergeBase           bool
+	defaultTipErr         error
+	// compareFiles are what CompareFiles lists; compareIncomplete marks
+	// the list as partial.
+	compareFiles      []string
+	compareIncomplete bool
+	compareErr        error
+	defaultBranch     string // "" means "main"
+	noDefault         bool   // the project has no default branch
+	defaultErr        error
+	notApproved       bool
 	// approvals are returned in turn and override notApproved; the last
 	// one repeats.
 	approvals     []bool
@@ -126,6 +139,9 @@ func (f *fakeGitLab) GetMergeRequest(ctx context.Context, _ string, _ int) (*Mer
 	if len(f.mrs) > 0 {
 		mr = f.mrs[min(f.mrReads, len(f.mrs)-1)]
 	}
+	if mr.BaseSHA == "" && !f.noMergeBase {
+		mr.BaseSHA = cmp.Or(f.mergeBase, mainSHA)
+	}
 	f.mrReads++
 	return &mr, nil
 }
@@ -175,8 +191,16 @@ func (f *fakeGitLab) ListMergeRequestFiles(context.Context, string, int) ([]stri
 	return f.mrFiles, f.mrFilesErr
 }
 
+func (f *fakeGitLab) CompareFiles(_ context.Context, _, from, to string) ([]string, bool, error) {
+	f.calls = append(f.calls, "CompareFiles "+from+".."+to)
+	return f.compareFiles, !f.compareIncomplete, f.compareErr
+}
+
 func (f *fakeGitLab) GetBranchCommit(_ context.Context, _, branch string) (string, error) {
 	f.calls = append(f.calls, "GetBranchCommit "+branch)
+	if branch == cmp.Or(f.defaultBranch, "main") {
+		return cmp.Or(f.defaultTip, mainSHA), f.defaultTipErr
+	}
 	if f.branchErr != nil {
 		return "", f.branchErr
 	}

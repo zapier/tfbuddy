@@ -82,7 +82,7 @@ The full list of supported environment variables and flags is described below:
 |`TFBUDDY_RUNNER_WORKSPACES`|`--runner-workspaces`|Comma-separated workspaces runner mode may take over; empty or `*` means every workspace. Entries without an organization use the default Terraform Cloud organization.||
 |`TFBUDDY_RUNNER_PIPELINE_TIMEOUT`|`--runner-pipeline-timeout`|How long a runner pipeline may take before TFBuddy reports the run as errored. TFBuddy does not cancel it.|`1h0m0s`|
 |`TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN`|`--runner-apply-gitlab-token`|GitLab token of a separate identity that runner mode uses only to create the pipelines that run `terraform apply`. Plans, notes and statuses use `GITLAB_TOKEN`. When it is empty or belongs to TFBuddy's own user, every runner apply is refused.||
-|`TFBUDDY_RUNNER_GUARDED_PATHS`|`--runner-guarded-paths`|Comma-separated paths whose change keeps runner mode from planning or applying a merge request until the GitLab code owner rules covering them are approved at its head. `dir/**` is everything under dir. Empty means `.gitlab-ci.yml,.gitlab/**,scripts/tfr/**,ci/**,cells/**`.||
+|`TFBUDDY_RUNNER_GUARDED_PATHS`|`--runner-guarded-paths`|Comma-separated paths whose change keeps runner mode from planning or applying a merge request until the GitLab code owner rules covering them are approved at its head. A merge request whose branch is behind the default branch on one of them waits for a rebase too. `dir/**` is everything under dir. Empty means `.gitlab-ci.yml,.gitlab/**,scripts/tfr/**,ci/**,cells/**`.||
 |`TFBUDDY_RUNNER_GUARDED_REPOS`|`--runner-guarded-repos`|Comma-separated GitLab project paths (`group/project`, compared without regard to case) whose runner plans also wait until the merge request is approved at its head, by GitLab's verdict on all of its approval rules. Runner applies always need that. Runner plans and applies in every repository need a merge request into the default branch. Merge requests in other repositories plan before they are approved.||
 |`TFBUDDY_RUNNER_MIN_TERRAFORM_VERSION`|`--runner-min-terraform-version`|Oldest Terraform a runner job may select. A workspace root pinned below it, or with no exact pin, keeps the job's default image. Must be an exact x.y.z.|`1.10.0`|
 |`TFBUDDY_RUNNER_APPROVAL_SYNC_WAIT`|`--runner-approval-sync-wait`|How long the approval check of a repository in `TFBUDDY_RUNNER_GUARDED_REPOS` waits for GitLab to finish syncing approvals after a push. For up to about 15 seconds after a push GitLab reports the merge request as not approved (`detailed_merge_status` `approvals_syncing`), even when the push keeps the approvals. While GitLab reports that or another transient state (`checking`, `unchecked`, `preparing`), TFBuddy reads the approval and the head again with backoff, and refuses only once GitLab has settled or this time is up. 0 doesn't wait. At most 2m.|`30s`|
@@ -450,6 +450,18 @@ approval at the merge request's head. It reads the rules from GitLab's approval
 state, so CODEOWNERS on the target branch must name owners for every guarded
 path, or merge requests that change it are refused.
 
+A runner pipeline runs the branch's own copies of those files, but a merge
+request's diff shows only what its branch changed after its merge base. So
+TFBuddy also compares the default branch's head with the merge base. When the
+default branch has changed a guarded file since then, a branch cut before a
+change to the CI configuration would run the old configuration, so TFBuddy runs
+no runner plan or apply until the merge request is rebased onto the default
+branch, or a code owner rule of the merge request that names that file (not a
+catch-all) is approved at its head. GitLab makes code owner rules only for the
+files a merge request's diff changes, so in practice the branch must be
+rebased. If GitLab reports that it compared only part of the files
+(`compare_timeout`), TFBuddy refuses and asks for a rebase.
+
 #### Settings
 
 | Setting | Meaning |
@@ -458,7 +470,7 @@ path, or merge requests that change it are refused.
 | `TFBUDDY_RUNNER_WORKSPACES` | Workspaces runner mode may take over (`name` or `org/name`). Empty or `*` means every workspace with `backend "s3"`. |
 | `TFBUDDY_RUNNER_PIPELINE_TIMEOUT` | When an unfinished pipeline is reported as errored. Default `60m`. TFBuddy doesn't cancel it. |
 | `TFBUDDY_RUNNER_APPLY_GITLAB_TOKEN` | Token of a separate GitLab identity, used only to create the pipelines that run `terraform apply`. Without it, or if it belongs to TFBuddy's own user, every runner apply is refused. Set it from a secret. |
-| `TFBUDDY_RUNNER_GUARDED_PATHS` | Paths (`dir/**` or a `path.Match` pattern) whose change needs code owner approval before runner pipelines run. Default `.gitlab-ci.yml,.gitlab/**,scripts/tfr/**,ci/**,cells/**`. |
+| `TFBUDDY_RUNNER_GUARDED_PATHS` | Paths (`dir/**` or a `path.Match` pattern) whose change needs code owner approval before runner pipelines run, and that a merge request's branch must not be behind the default branch on. Default `.gitlab-ci.yml,.gitlab/**,scripts/tfr/**,ci/**,cells/**`. |
 | `TFBUDDY_RUNNER_GUARDED_REPOS` | GitLab projects whose runner plans also wait for the merge request's approval. Empty by default. |
 | `TFBUDDY_RUNNER_APPROVAL_SYNC_WAIT` | How long those projects' approval check waits for GitLab to finish syncing approvals after a push. Default `30s`, at most `2m`; `0` doesn't wait. |
 

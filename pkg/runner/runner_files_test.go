@@ -41,7 +41,7 @@ func checkFiles(gl *fakeGitLab) error {
 func TestCheckRunnerFilesWithoutRunnerFiles(t *testing.T) {
 	gl := &fakeGitLab{mrFiles: []string{"services/example/staging/us-east-1/main.tf", "scripts/other.py"}}
 	require.NoError(t, checkFiles(gl))
-	assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles", "GetMergeRequest"}, gl.calls,
+	assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles", "GetBranchCommit main", "GetMergeRequest"}, gl.calls,
 		"no approval rules are read when no runner file changed")
 }
 
@@ -166,7 +166,7 @@ func TestCheckRunnerFilesGuardedRepo(t *testing.T) {
 	require.ErrorIs(t, err, ErrRefused)
 	require.ErrorIs(t, err, ErrNotApproved)
 	assert.EqualError(t, err, "merge request !42 is not approved at 01234567, and runner plans in example/terraform wait for its approval")
-	assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles", "MergeRequestApproved", "GetMergeRequest"}, gl.calls,
+	assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles", "GetBranchCommit main", "MergeRequestApproved", "GetMergeRequest"}, gl.calls,
 		"the target is checked first, and the approval is read before the head is read again")
 
 	gl = &fakeGitLab{mrFiles: plain}
@@ -269,7 +269,7 @@ func TestCheckRunnerFilesTargetBranch(t *testing.T) {
 	// Into the default branch, an unguarded project reads no approval.
 	gl := &fakeGitLab{mrFiles: plain, notApproved: true}
 	require.NoError(t, checkFilesIn(gl, "example/other", "example/terraform"))
-	assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles", "GetMergeRequest"}, gl.calls)
+	assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles", "GetBranchCommit main", "GetMergeRequest"}, gl.calls)
 }
 
 // A merge request into a branch that already changes the runner files shows
@@ -332,7 +332,7 @@ func TestCheckRunnerFilesGuardedRepoWaitsForApprovalSync(t *testing.T) {
 	}
 	require.NoError(t, checkSync(syncClient(gl, 30*time.Second), "example/terraform"), "plans once GitLab settles the approvals it kept")
 	assert.Equal(t, []string{
-		"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles",
+		"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles", "GetBranchCommit main",
 		"MergeRequestApproved", "sleep 1s",
 		"GetMergeRequest", "MergeRequestApproved", "sleep 2s",
 		"GetMergeRequest", "MergeRequestApproved",
@@ -372,7 +372,7 @@ func TestCheckRunnerFilesGuardedRepoRefusesOnceApprovalsSettle(t *testing.T) {
 		err = checkSync(syncClient(gl, 30*time.Second), "example/terraform")
 		require.ErrorIs(t, err, ErrNotApproved, status)
 		assert.NotErrorAs(t, err, new(*ApprovalSyncError), status)
-		assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles", "MergeRequestApproved", "GetMergeRequest"}, gl.calls, status)
+		assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles", "GetBranchCommit main", "MergeRequestApproved", "GetMergeRequest"}, gl.calls, status)
 	}
 }
 
@@ -464,7 +464,7 @@ func TestCheckRunnerFilesApprovalSyncOnlyInGuardedRepos(t *testing.T) {
 	// Other repositories plan before approval, so nothing waits.
 	gl := &fakeGitLab{mrFiles: []string{"main.tf"}, mrs: mrsWithStatus(testSHA, "approvals_syncing"), notApproved: true}
 	require.NoError(t, checkSync(syncClient(gl, 30*time.Second), "example/other"))
-	assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles", "GetMergeRequest"}, gl.calls)
+	assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles", "GetBranchCommit main", "GetMergeRequest"}, gl.calls)
 }
 
 func TestCheckRunnerFilesGuardedRepoReadsCodeOwnerRulesAfterApprovalSync(t *testing.T) {
@@ -630,4 +630,140 @@ func TestCodeOwnerMatch(t *testing.T) {
 	for _, tt := range tests {
 		assert.Equal(t, tt.want, codeOwnerMatch(tt.pattern, tt.file), "%s vs %s", tt.pattern, tt.file)
 	}
+}
+
+// staleBase is a merge base the default branch has moved past.
+const staleBase = "5555555555555555555555555555555555555555"
+
+// The rule GitLab makes for a merge request that changes only a Terraform
+// file, when CODEOWNERS starts with a catch-all line.
+var catchAllOnly = []ApprovalRule{{Name: "*", Section: "codeowners", CodeOwner: true, ApprovalsRequired: 1, Approved: true, ApprovedBy: 1}}
+
+// A branch cut before the default branch changed its CI configuration runs
+// the old configuration, though its own diff changes only a Terraform file.
+func TestCheckRunnerFilesRefusesBranchBehindOnRunnerFiles(t *testing.T) {
+	gl := &fakeGitLab{
+		mrFiles:      []string{"services/example/staging/us-east-1/zz.tf"},
+		mergeBase:    staleBase,
+		compareFiles: []string{".gitlab/tfr.yml", "scripts/tfr/precheck.py", "services/other/main.tf"},
+		rules:        catchAllOnly,
+	}
+	err := checkFiles(gl)
+	require.ErrorIs(t, err, ErrRefused)
+	var ferr *RunnerFilesError
+	require.ErrorAs(t, err, &ferr)
+	assert.Empty(t, ferr.Files, "the diff changes no runner file")
+	assert.Equal(t, []string{".gitlab/tfr.yml", "scripts/tfr/precheck.py"}, ferr.Behind)
+	assert.Equal(t, []string{".gitlab/tfr.yml", "scripts/tfr/precheck.py"}, ferr.BehindUncovered,
+		"the catch-all approved for the Terraform file doesn't stand for the runner files' owners")
+	assert.EqualError(t, err, "the branch of this merge request is behind `main` on files that decide what runner pipelines run (.gitlab/tfr.yml, scripts/tfr/precheck.py): "+
+		"`main` changed them after the branch's merge base, so a runner pipeline would run their old versions. "+
+		"No code owner rule of this merge request covers .gitlab/tfr.yml, scripts/tfr/precheck.py, because its diff doesn't change them. "+
+		"Rebase onto `main`, then comment `tfc plan`")
+	assert.Equal(t, []string{"GetMergeRequest", "GetDefaultBranch", "ListMergeRequestFiles", "GetBranchCommit main",
+		"CompareFiles " + mainSHA + ".." + staleBase, "ListApprovalRules", "GetMergeRequest"}, gl.calls,
+		"compared from the default branch's head to the merge base")
+
+	// Rebased: the merge base is the default branch's head, so nothing is
+	// compared.
+	gl.mergeBase, gl.calls = mainSHA, nil
+	require.NoError(t, checkFiles(gl), "up to date with the default branch")
+	assert.NotContains(t, strings.Join(gl.calls, " "), "CompareFiles")
+}
+
+func narrowRule(name string, approved bool) []ApprovalRule {
+	r := ApprovalRule{Name: name, Section: "codeowners", CodeOwner: true, ApprovalsRequired: 1}
+	if approved {
+		r.Approved, r.ApprovedBy = true, 1
+	}
+	return append([]ApprovalRule{r}, catchAllOnly...)
+}
+
+func TestCheckRunnerFilesBehindDefaultBranch(t *testing.T) {
+	narrow := func(approved bool) []ApprovalRule { return narrowRule("/.gitlab/", approved) }
+	scriptsRule := func(approved bool) []ApprovalRule { return narrowRule("/scripts/", approved) }
+	tests := []struct {
+		name    string
+		gl      *fakeGitLab
+		wantErr string
+		// refused is false for an error that is not a refusal.
+		refused bool
+	}{
+		{name: "behind only on other files",
+			gl: &fakeGitLab{mrFiles: []string{"main.tf"}, mergeBase: staleBase, compareFiles: []string{"services/other/main.tf", "README.md"}}},
+		{name: "behind on a runner file its own code owner rule covers, approved at the head",
+			gl: &fakeGitLab{mrFiles: []string{".gitlab/fixer.yml"}, mergeBase: staleBase, compareFiles: []string{".gitlab/tfr.yml"}, rules: narrow(true)}},
+		{name: "behind on a runner file its own code owner rule covers, not approved",
+			gl:      &fakeGitLab{mrFiles: []string{".gitlab/fixer.yml"}, mergeBase: staleBase, compareFiles: []string{".gitlab/tfr.yml"}, rules: narrow(false)},
+			refused: true,
+			wantErr: "this merge request changes files that decide what runner pipelines run (.gitlab/fixer.yml), so runner plans and applies wait for their code owners. " +
+				"Its branch is behind `main` on files that decide what runner pipelines run (.gitlab/tfr.yml): `main` changed them after the branch's merge base, so a runner pipeline would run their old versions. " +
+				"At 01234567 these code owner rules are not approved: /.gitlab/. Rebase onto `main` or get the code owners to approve, then comment `tfc plan`"},
+		// A rule GitLab made for a file outside the guarded paths, which
+		// also names a runner file the branch is behind on.
+		{name: "behind on a runner file a rule made for another file covers, approved at the head",
+			gl: &fakeGitLab{mrFiles: []string{"scripts/other.py"}, mergeBase: staleBase, compareFiles: []string{"scripts/tfr/run.py"}, rules: scriptsRule(true)}},
+		{name: "behind on a runner file a rule made for another file covers, not approved",
+			gl:      &fakeGitLab{mrFiles: []string{"scripts/other.py"}, mergeBase: staleBase, compareFiles: []string{"scripts/tfr/run.py"}, rules: scriptsRule(false)},
+			refused: true,
+			wantErr: "the branch of this merge request is behind `main` on files that decide what runner pipelines run (scripts/tfr/run.py): `main` changed them after the branch's merge base, so a runner pipeline would run their old versions. " +
+				"At 01234567 these code owner rules are not approved: /scripts/. Rebase onto `main` or get the code owners to approve, then comment `tfc plan`"},
+		{name: "behind on a runner file it also changes",
+			gl:      &fakeGitLab{mrFiles: []string{".gitlab/tfr.yml"}, mergeBase: staleBase, compareFiles: []string{".gitlab/tfr.yml"}, rules: catchAllOnly},
+			refused: true,
+			wantErr: "this merge request changes files that decide what runner pipelines run (.gitlab/tfr.yml), so runner plans and applies wait for their code owners. " +
+				"Its branch is behind `main` on files that decide what runner pipelines run (.gitlab/tfr.yml): `main` changed them after the branch's merge base, so a runner pipeline would run their old versions. " +
+				"No code owner rule of this merge request covers .gitlab/tfr.yml, because its diff doesn't change them. Rebase onto `main` and get the code owners to approve, then comment `tfc plan`"},
+		{name: "behind on a renamed runner file",
+			gl:      &fakeGitLab{mrFiles: []string{"main.tf"}, mergeBase: staleBase, compareFiles: []string{"ci/new.sh", "ci/old.sh"}, rules: catchAllOnly},
+			refused: true,
+			wantErr: "the branch of this merge request is behind `main` on files that decide what runner pipelines run (ci/new.sh, ci/old.sh): `main` changed them after the branch's merge base, so a runner pipeline would run their old versions. " +
+				"No code owner rule of this merge request covers ci/new.sh, ci/old.sh, because its diff doesn't change them. Rebase onto `main`, then comment `tfc plan`"},
+		{name: "a default branch with another name",
+			gl:      &fakeGitLab{mrFiles: []string{"main.tf"}, defaultBranch: "trunk", mrs: []MergeRequest{{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: "trunk"}}, mergeBase: staleBase, compareFiles: []string{".gitlab-ci.yml"}},
+			refused: true,
+			wantErr: "the branch of this merge request is behind `trunk` on files that decide what runner pipelines run (.gitlab-ci.yml): `trunk` changed them after the branch's merge base, so a runner pipeline would run their old versions. " +
+				"No code owner rule of this merge request covers .gitlab-ci.yml, because its diff doesn't change them. Rebase onto `trunk`, then comment `tfc plan`"},
+		{name: "GitLab compared only part of the files",
+			gl:      &fakeGitLab{mrFiles: []string{"main.tf"}, mergeBase: staleBase, compareFiles: []string{"README.md"}, compareIncomplete: true},
+			refused: true,
+			wantErr: "main changed more files after the merge base of merge request !42 than GitLab compares, so TFBuddy can't tell whether its branch is behind on files that decide what runner pipelines run. Rebase onto `main`, then comment `tfc plan`"},
+		{name: "the compare fails",
+			gl:      &fakeGitLab{mrFiles: []string{"main.tf"}, mergeBase: staleBase, compareErr: errors.New("502 Bad Gateway")},
+			wantErr: "could not compare main with the merge base of merge request !42: 502 Bad Gateway"},
+		{name: "the default branch's head can't be read",
+			gl:      &fakeGitLab{mrFiles: []string{"main.tf"}, defaultTipErr: errors.New("502 Bad Gateway")},
+			wantErr: "could not read branch main: 502 Bad Gateway"},
+		{name: "GitLab reports no merge base",
+			gl:      &fakeGitLab{mrFiles: []string{"main.tf"}, noMergeBase: true},
+			wantErr: "GitLab reported no merge base for merge request !42, so TFBuddy can't tell whether its branch is behind main on runner files"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkFiles(tt.gl)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			assert.EqualError(t, err, tt.wantErr)
+			if tt.refused {
+				assert.ErrorIs(t, err, ErrRefused)
+			} else {
+				assert.NotErrorIs(t, err, ErrRefused, "a failed read is an error, not a refusal")
+			}
+		})
+	}
+}
+
+func TestCheckRunnerFilesGuardedRepoBehindDefaultBranch(t *testing.T) {
+	// An approved merge request in a guarded repository is still refused
+	// while it is behind on a runner file no rule of its own covers.
+	gl := &fakeGitLab{mrFiles: []string{"main.tf"}, mergeBase: staleBase, compareFiles: []string{"scripts/tfr/run.py"}, rules: catchAllOnly}
+	var ferr *RunnerFilesError
+	require.ErrorAs(t, checkFilesIn(gl, "example/terraform", "example/terraform"), &ferr)
+	assert.Equal(t, []string{"scripts/tfr/run.py"}, ferr.BehindUncovered)
+
+	// Not approved: the approval refusal comes first, as before.
+	gl = &fakeGitLab{mrFiles: []string{"main.tf"}, mergeBase: staleBase, compareFiles: []string{"scripts/tfr/run.py"}, notApproved: true}
+	require.ErrorIs(t, checkFilesIn(gl, "example/terraform", "example/terraform"), ErrNotApproved)
 }

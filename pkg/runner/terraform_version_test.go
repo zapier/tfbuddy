@@ -216,7 +216,7 @@ func TestWorkspaceTerraformVersionErrorsAreReported(t *testing.T) {
 
 func TestStartPipelineRefusesAVersionBelowTheConfiguredMinimum(t *testing.T) {
 	req := PipelineRequest{
-		Project: "example/terraform", Ref: "main", Action: ActionPlan,
+		Project: "example/terraform", Ref: "runner-migration", Action: ActionPlan,
 		Dir: "services/demo/staging/global-us-east-1", Organization: "zapier",
 		Workspace: exampleWS, MergeRequestIID: 42, SHA: testSHA, TerraformVersion: "1.9.9",
 	}
