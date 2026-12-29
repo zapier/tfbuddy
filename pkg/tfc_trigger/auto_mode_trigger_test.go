@@ -1820,144 +1820,51 @@ func TestTFCEvents_FallbackOfARemovedAuthorPlansWithoutAClass(t *testing.T) {
 	}
 }
 
-// renovateTargetConfig is a target branch whose Renovate class takes only
-// version bumps, and needs a lock file in every workspace's directory.
-const renovateTargetConfig = `
-workspaces:
-  - name: service-tfbuddy
-    organization: zapier-test
-autoMode:
-  authors:
-    - username: renovate-bot
-      commitEmails: [bot@example.com]
-  classes:
-    - name: renovate-safe-plan
-      authors: [renovate-bot]
-      paths: ["**/*.tf", "**/.terraform.lock.hcl"]
-      workspaces: ["service-*"]
-      allowedChanges: ["module.*.source", "module.*.version", "terraform.required_providers.*.version"]
-      requiredFiles: [".terraform.lock.hcl"]
-`
-
-const renovateBaseTF = `
-terraform {
-  required_providers {
-    aws = {
-      source  = "hashicorp/aws"
-      version = "~> 5.0"
-    }
-  }
-}
-
-module "vpc" {
-  source  = "registry.example.com/net/vpc/aws"
-  version = "1.2.3"
-}
-
-resource "aws_s3_bucket" "logs" {
-  bucket = "logs"
-  lifecycle {
-    prevent_destroy = true
-  }
-}
-`
-
-var renovateCommits = []vcs.MRCommit{{SHA: "c1", AuthorEmail: "bot@example.com", CommitterEmail: "bot@example.com"}}
-
-// A class with allowedChanges takes only the Terraform changes they allow,
-// compared block by block and attribute by attribute; anything else, such as
-// a change that weakens later plans while planning nothing today, falls back
-// to Manual Mode and says which file and address. A class with requiredFiles
-// needs them in every affected workspace's directory.
-func TestTFCEvents_AllowedChangesAndRequiredFiles(t *testing.T) {
-	withoutChecks := strings.Replace(strings.Replace(renovateTargetConfig,
-		"      allowedChanges: [\"module.*.source\", \"module.*.version\", \"terraform.required_providers.*.version\"]\n", "", 1),
-		"      requiredFiles: [\".terraform.lock.hcl\"]\n", "", 1)
-	mainTF := vcs.ChangedFile{OldPath: amDir + "/main.tf", NewPath: amDir + "/main.tf"}
-	lockFile := vcs.ChangedFile{OldPath: amDir + "/.terraform.lock.hcl", NewPath: amDir + "/.terraform.lock.hcl"}
+// A default branch whose autoMode section still sets a setting TFBuddy no
+// longer has, here allowedChanges, requiredFiles or requiredJobs, is an
+// invalid config, as any invalid autoMode value is: nothing is planned, for
+// an Auto Mode author's MR or a person's, the workspace status says why, and
+// nothing falls back to Manual Mode. TFBuddy never reads the config without
+// the setting, which would widen the class.
+func TestTFCEvents_RemovedAutoModeSettingFailsClearly(t *testing.T) {
+	classLine := "      workspaces: [\"service-*\"]\n"
 	for _, tt := range []struct {
-		name   string
-		config string
-		head   string
-		files  []vcs.ChangedFile
-		noLock bool
-		// wantReason is empty when the MR fits the class.
-		wantReason string
+		name, config, author, want string
 	}{
-		{name: "a module version bump", head: strings.Replace(renovateBaseTF, `"1.2.3"`, `"1.3.0"`, 1)},
-		{name: "a provider version bump and its lock file", head: strings.Replace(renovateBaseTF, `"~> 5.0"`, `"~> 6.0"`, 1),
-			files: []vcs.ChangedFile{mainTF, lockFile}},
-		{name: "a comment", head: strings.Replace(renovateBaseTF, `bucket = "logs"`, "bucket = \"logs\" # access logs", 1)},
-		{name: "ignore_changes = all", head: strings.Replace(renovateBaseTF, "prevent_destroy = true", "prevent_destroy = true\n    ignore_changes = all", 1),
-			wantReason: "but it adds `resource.aws_s3_bucket.logs.lifecycle.ignore_changes` in `" + amDir + "/main.tf`, which the class does not allow"},
-		{name: "removing prevent_destroy", head: strings.Replace(renovateBaseTF, "prevent_destroy = true", "", 1),
-			wantReason: "but it removes `resource.aws_s3_bucket.logs.lifecycle.prevent_destroy` in `" + amDir + "/main.tf`"},
-		{name: `adding data "external"`, head: renovateBaseTF + "\ndata \"external\" \"x\" {\n  program = [\"sh\"]\n}\n",
-			wantReason: "but it adds the block `data.external.x` in `" + amDir + "/main.tf`"},
-		{name: "a new file", head: renovateBaseTF,
-			files:      []vcs.ChangedFile{{OldPath: amDir + "/extra.tf", NewPath: amDir + "/extra.tf", New: true}},
-			wantReason: "but it adds the file `" + amDir + "/extra.tf`"},
-		{name: "a missing lock file", head: strings.Replace(renovateBaseTF, `"1.2.3"`, `"1.3.0"`, 1), noLock: true,
-			wantReason: "but workspace service-tfbuddy has no `" + amDir + "/.terraform.lock.hcl` at commit abcd1223"},
-		{name: "a parse error", head: renovateBaseTF + "\nresource \"x\" {\n",
-			wantReason: "but it changes `" + amDir + "/main.tf`, which cannot be parsed"},
-		{name: "a class without either field is unchanged", config: withoutChecks,
-			head: strings.Replace(renovateBaseTF, "prevent_destroy = true", "prevent_destroy = true\n    ignore_changes = all", 1)},
+		{name: "allowedChanges", author: "tags-bot", want: `class "tags" sets allowedChanges, which is no longer supported`,
+			config: strings.Replace(autoModeTargetConfig, classLine, classLine+"      allowedChanges: [\"module.*.version\"]\n", 1)},
+		{name: "requiredFiles", author: "tags-bot", want: `class "tags" sets requiredFiles, which is no longer supported`,
+			config: strings.Replace(autoModeTargetConfig, classLine, classLine+"      requiredFiles: [.terraform.lock.hcl]\n", 1)},
+		{name: "requiredJobs", author: "tags-bot", want: "requiredJobs is no longer supported",
+			config: strings.Replace(autoModeTargetConfig, "  classes:", "  requiredJobs: [review]\n  classes:", 1)},
+		{name: "a person's MR", author: "alice", want: "requiredJobs is no longer supported",
+			config: strings.Replace(autoModeTargetConfig, "  classes:", "  requiredJobs: [review]\n  classes:", 1)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			ts := mocks.CreateTestSuite(ctrl, mocks.TestOverrides{ProjectConfig: autoModeWorkspaces()}, t)
-			config := tt.config
-			if config == "" {
-				config = renovateTargetConfig
-			}
-			files := tt.files
-			if files == nil {
-				files = []vcs.ChangedFile{mainTF}
-			}
-			paths := make([]string, 0, len(files))
-			for _, f := range files {
-				paths = append(paths, f.NewPath)
-			}
-			// One snapshot of the diff decides the workspaces and the class,
-			// with or without allowedChanges and requiredFiles.
-			var reads int
-			ts.MockGitClient.EXPECT().GetMergeRequestChanges(gomock.Any(), 101, ts.MetaData.ProjectNameNS).
-				DoAndReturn(func(context.Context, int, string) (*vcs.MRChanges, error) {
-					reads++
-					return &vcs.MRChanges{BaseSHA: "base1", HeadSHA: amSHA, Files: files}, nil
-				}).AnyTimes()
-			t.Cleanup(func() {
-				if reads != 1 {
-					t.Errorf("the MR's diff was read %d times, want once", reads)
+			ts.MockStreamClient.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).Times(0)
+			ts.MockStreamClient.EXPECT().BeginClassPlans(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			ts.MockGitClient.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).Times(0)
+			var failed []vcs.WorkspaceStatus
+			ts.MockGitClient.EXPECT().SetWorkspaceStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, s vcs.WorkspaceStatus) error {
+				if s.State == vcs.CommitStateFailed {
+					failed = append(failed, s)
 				}
-			})
-			if tt.config == "" {
-				var lockErr error
-				if tt.noLock {
-					lockErr = utils.CreatePermanentError(errors.New("404 File Not Found"))
-				}
-				ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, amDir+"/.terraform.lock.hcl", amSHA).
-					Return([]byte("# lock"), lockErr).MaxTimes(1)
-				ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, amDir+"/main.tf", "base1").Return([]byte(renovateBaseTF), nil).AnyTimes()
-				ts.MockGitClient.EXPECT().GetRepoFile(gomock.Any(), ts.MetaData.ProjectNameNS, amDir+"/main.tf", amSHA).Return([]byte(tt.head), nil).AnyTimes()
-			}
-			if tt.wantReason != "" {
-				expectManualModeClass(t, ts, tt.wantReason)
-			} else {
-				ts.MockGitClient.EXPECT().SetClassStatus(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-			}
-			expectMR(ctrl, ts, "renovate-bot", config, paths, renovateCommits)
-			capturePlanRun(ctrl, ts)
+				return nil
+			}).AnyTimes()
+			expectMR(ctrl, ts, tt.author, tt.config, []string{autoModeTagsFile}, tagsBotCommits)
 			ts.InitTestSuite()
 
-			if _, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background()); err != nil {
-				t.Fatal(err)
+			_, err := newAutoModeTrigger(autoModeAppConfig(), ts, tfc_trigger.PlanAction).TriggerTFCEvents(context.Background())
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("expected the plan to fail with %q, got %v", tt.want, err)
 			}
-			wantClass := tt.wantReason == ""
-			class, gotClass := classVariable(onlyPipeline(t, ts))
-			if gotClass != wantClass || (wantClass && class != "renovate-safe-plan") {
-				t.Errorf("TFR_CLASS = %q (%v), want renovate-safe-plan %v", class, gotClass, wantClass)
+			if reqs := started(ts); len(reqs) != 0 {
+				t.Errorf("nothing may run, got %+v", reqs)
+			}
+			if len(failed) != 1 || failed[0].Workspace != "service-tfbuddy" || !strings.Contains(failed[0].Description, tt.want) {
+				t.Errorf("want one failed workspace status that says %q, got %+v", tt.want, failed)
 			}
 		})
 	}

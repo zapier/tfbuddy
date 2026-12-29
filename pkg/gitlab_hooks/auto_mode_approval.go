@@ -70,7 +70,7 @@ func (w *GitlabEventWorker) processAutoModeApproval(ctx context.Context, msg *Me
 		return nil
 	}
 
-	if reason := w.autoModeApplyBlocker(ctx, mr, proj, headSHA, class, autoMode.RequiredJobs); reason != "" {
+	if reason := w.autoModeApplyBlocker(ctx, mr, proj, headSHA, class); reason != "" {
 		log.Info().Str("project", proj).Int("mergeRequestID", mrIID).Str("reason", reason).
 			Msg("Auto Mode approval did not start an apply")
 		w.postAutoModeMessage(ctx, proj, mrIID, fmt.Sprintf(autoModeApplyBlockedMessage, reason))
@@ -181,7 +181,7 @@ func (w *GitlabEventWorker) takeOverAutoModeMR(ctx context.Context, proj string,
 		// Auto Mode never applies a merge-only class, whatever the gate says.
 		reason = fmt.Sprintf(mergeOnlyTakeoverReason, class)
 	} else {
-		blocked := w.autoModeApplyBlocker(ctx, mr, proj, mr.GetHeadSHA(), class, autoMode.RequiredJobs)
+		blocked := w.autoModeApplyBlocker(ctx, mr, proj, mr.GetHeadSHA(), class)
 		if blocked == "" {
 			return nil
 		}
@@ -201,11 +201,12 @@ func (w *GitlabEventWorker) takeOverAutoModeMR(ctx context.Context, proj string,
 }
 
 // autoModeApplyBlocker returns why an approved Auto Mode merge request must not
-// apply yet, or "" when it may. class is the change class it would apply with,
-// and requiredJobs are the CI jobs that must have succeeded. Lock and
-// divergence checks are not here: the apply path itself runs them, failing
-// closed for Auto Mode.
-func (w *GitlabEventWorker) autoModeApplyBlocker(ctx context.Context, mr vcs.DetailedMR, proj, headSHA, class string, requiredJobs []string) string {
+// apply yet, or "" when it may. class is the change class it would apply
+// with. Lock and divergence checks are not here: the apply path itself runs
+// them, failing closed for Auto Mode. Which review jobs an Auto Mode MR needs
+// is for the approval bot, which approves only once they passed; this gate
+// needs the MR's own pipeline to have succeeded.
+func (w *GitlabEventWorker) autoModeApplyBlocker(ctx context.Context, mr vcs.DetailedMR, proj, headSHA, class string) string {
 	switch {
 	case mr.GetState() != "opened":
 		return "the MR is not open"
@@ -255,10 +256,7 @@ func (w *GitlabEventWorker) autoModeApplyBlocker(ctx context.Context, mr vcs.Det
 	if pipeline == nil {
 		return "the head commit has no CI pipeline of this MR or its source branch"
 	}
-	if reason := w.autoModePipelineBlocker(pipeline, statuses); reason != "" {
-		return reason
-	}
-	return w.requiredJobsBlocker(ctx, proj, pipeline, requiredJobs)
+	return w.autoModePipelineBlocker(pipeline, statuses)
 }
 
 // autoModePipelineBlocker returns why pipeline does not allow an Auto Mode
@@ -309,46 +307,6 @@ func (w *GitlabEventWorker) autoModePipelineForCommit(ctx context.Context, proj 
 		candidates = append(candidates, p)
 	}
 	return vcs.SelectPipelineForCommit(candidates), nil
-}
-
-// requiredJobsBlocker returns why the required CI jobs of pipeline do not
-// allow an Auto Mode apply, or "". The pipeline gate above lets manual,
-// skipped and allowed-to-fail jobs through, so a review job that did not run
-// would pass it; a required job must be in the pipeline, and its latest run
-// must have succeeded. The jobs come from the pipeline jobs API, which lists
-// only jobs the pipeline ran, so a commit status with a job's name, which
-// anyone with Developer access can post, cannot stand in for one.
-func (w *GitlabEventWorker) requiredJobsBlocker(ctx context.Context, proj string, pipeline vcs.ProjectPipeline, requiredJobs []string) string {
-	if len(requiredJobs) == 0 {
-		return ""
-	}
-	jobs, err := w.gl.GetPipelineJobs(ctx, proj, pipeline.GetID())
-	if err != nil {
-		return fmt.Sprintf("could not list the jobs of %s: %v", vcs.DescribePipeline(pipeline), err)
-	}
-	var missing, notSucceeded []string
-	for _, name := range requiredJobs {
-		found := false
-		for _, job := range jobs {
-			if job.GetName() != name {
-				continue
-			}
-			found = true
-			if job.GetStatus() != "success" {
-				notSucceeded = append(notSucceeded, fmt.Sprintf("%s (%s)", name, job.GetStatus()))
-			}
-		}
-		if !found {
-			missing = append(missing, name)
-		}
-	}
-	switch {
-	case len(missing) > 0:
-		return fmt.Sprintf("%s has no required job %s", vcs.DescribePipeline(pipeline), strings.Join(missing, ", "))
-	case len(notSucceeded) > 0:
-		return fmt.Sprintf("a required job in %s has not succeeded: %s", vcs.DescribePipeline(pipeline), strings.Join(notSucceeded, ", "))
-	}
-	return ""
 }
 
 // classPlansBlocker returns why the recorded class plans of the head commit do

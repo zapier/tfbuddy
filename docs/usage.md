@@ -526,6 +526,15 @@ it to a mandatory class policy, which fails the job when the plan does more
 than the class allows. Pipelines of Manual Mode merge requests get no
 `TFR_CLASS`, so they get only the policies every job enforces.
 
+TFBuddy picks an MR's class and runs the mechanics: the class plans,
+`TFR/class`, the apply on approval, the merge without changes, the fallbacks
+to Manual Mode and the locks. It picks the class from the MR's author, the
+files it changes and the workspaces it affects, not from how those files
+change. Whether the diff is exactly the class's shape, such as only a version
+bump, is for the approval bot's diff rules, and the approval bot also
+requires the review jobs before it approves. What the plan does is for the
+class policy.
+
 In a repository that is not on `TFBUDDY_RUN_REPO_ALLOW_LIST`, Auto Mode does
 nothing either: an approval starts no apply and TFBuddy plans nothing again,
 as for any merge request there.
@@ -548,9 +557,6 @@ autoMode:
   # Users whose approval is automatic, such as an approval bot. See
   # "Falling back to Manual Mode".
   automaticApprovers: [approver-bot]
-  # CI jobs that must have succeeded before an approval applies the MR, such
-  # as an AI review job.
-  requiredJobs: ["<AI review job>"]
   # More directories, at any depth, that no Auto Mode MR may change, on top of
   # `.gitlab/` and `.gitlab-ci.yml`: for example, the directory that holds an
   # AI review's prompts.
@@ -566,11 +572,6 @@ autoMode:
     # Only Terraform files and lock files.
     paths: ["services/**/*.tf", "services/**/.terraform.lock.hcl", "workspaces/**/*.tf", "workspaces/**/.terraform.lock.hcl"]
     workspaces: ["app-*", "workspaces-app-*"]
-    # The only Terraform changes the class takes: version bumps. See
-    # "Terraform-aware classes".
-    allowedChanges: ["module.*.source", "module.*.version", "terraform.required_providers.*.version"]
-    # Files that must exist in the directory of every affected workspace.
-    requiredFiles: [.terraform.lock.hcl]
 ```
 
 * TFBuddy reads `autoMode` only from the project's **default** branch, and
@@ -601,11 +602,18 @@ autoMode:
   always would. A workspace whose backend TFBuddy cannot read decides nothing:
   the event fails, as for any runner workspace, and the MR's mode is decided
   again on its next event.
-* A class can also limit the Terraform changes it takes with
-  `allowedChanges`, and the files its workspaces must have with
-  `requiredFiles`; see "Terraform-aware classes" below. With
-  `mergeOnly: true`, Auto Mode never applies it; see "Merge-only classes"
-  below.
+* With `mergeOnly: true`, Auto Mode never applies the class; see
+  "Merge-only classes" below.
+* `allowedChanges`, `requiredFiles` and `requiredJobs` are no longer
+  settings. The approval bot's diff rules check the diff's shape, the
+  approval bot requires the review jobs, and the runner's `tfr` jobs enforce
+  lock files with a precheck and `terraform init -lockfile=readonly`. Each
+  setting narrowed what Auto Mode applies, so TFBuddy never reads a config
+  as if it did not set them. A default branch `autoMode` section that still
+  sets one is invalid, and the error names it. Like any invalid `autoMode`
+  section, it fails each plan and apply of the project's MRs, people's too,
+  with a failed workspace status that says why, until the default branch is
+  fixed. Nothing falls back to Manual Mode because of it.
 * Whatever the classes say, a merge request that changes any file under a
   `.gitlab/` directory or a directory listed in `protectedDirs`, or any file
   named `.gitlab-ci.yml` or `.tfbuddy.yaml`, at any depth, or any file in
@@ -616,6 +624,15 @@ autoMode:
   `protectedDirs`. `.tfbuddy.yaml`, which TFBuddy reads from the MR's own
   branch, maps the MR's files to workspaces and their organizations. Names
   under `protectedDirs` match case-insensitively.
+* TFBuddy reads the MR's diff through the GitLab API once per decision, and
+  uses it only when the diff's head is the commit it decides for. That one
+  diff gives the MR's workspaces and the class path, denied path and guarded
+  file checks. A renamed file counts at its old path too, as in the MR's
+  file list: moving a file out of `.gitlab/` changes `.gitlab/`. GitLab
+  updates an MR's diff shortly after a push and serves the last commit's
+  until then, so TFBuddy reads it again a few times within a few seconds. A
+  diff that is still another commit's decides nothing: no plan runs, no
+  status or fallback is recorded, and the event is handled again later.
 * TFBuddy refuses to create an Auto Mode pipeline without a valid class, and
   a pipeline with a class for a Manual Mode MR: the runner checks both before
   it creates the pipeline. A class name uses only lowercase letters, digits
@@ -649,52 +666,6 @@ autoMode:
   updates that same comment for later commits, with the class, the head SHA,
   each workspace's plan pipeline, its result and whether it has changes, and,
   for an MR in Manual Mode, why.
-
-#### Terraform-aware classes
-
-A class's `paths` say which files an MR may change, not how. A `.tf` edit
-whose plan is empty, such as `lifecycle { ignore_changes = all }`, a removed
-`prevent_destroy` or a new `data "external"`, changes nothing today but
-weakens every later plan. `allowedChanges` closes that gap:
-
-* For every `.tf` file the MR changes, TFBuddy parses its version at the
-  MR's merge base and at the head commit, and compares them block by block
-  and attribute by attribute. Expressions are compared token by token, so
-  whitespace, line breaks and comments are not changes.
-* An address is the block type and its labels, then each nested block's type
-  and labels, then the attribute name and, for an object value with plain
-  keys, the key, joined by dots: `module.vpc.version`,
-  `resource.aws_s3_bucket.logs.lifecycle.prevent_destroy`, and
-  `terraform.required_providers.aws.version` for the `version` of the `aws`
-  entry in `required_providers`. Repeated blocks get an index, such as
-  `ingress[1]`. In a pattern, `*` stands for one segment, or part of one.
-* The MR fits the class only when every difference is a changed value of an
-  attribute present at both commits, at an address one of the patterns
-  matches. Anything else does not fit, and the MR falls back to Manual Mode
-  with a reason that names the file and the address: an added, removed or
-  relabelled block, an added or removed attribute, any other changed
-  attribute, a new, deleted or renamed `.tf` file, a `.tf` file that does not
-  parse, and any changed `.tf.json` file, which is not compared.
-* Other files the class paths allow, such as lock files and `*.tfvars.json`,
-  are not parsed, and fit by their path as before.
-* `requiredFiles` are file names that must exist at the head commit in the
-  directory of every workspace the MR affects, such as `.terraform.lock.hcl`
-  for a class that bumps provider versions. A missing one does not fit
-  either.
-* TFBuddy reads the files through the GitLab API. For every class, with or
-  without `allowedChanges`, it reads the MR's diff once per decision and uses
-  it only when the diff's head is the commit it decides for. That one diff
-  gives the MR's workspaces, the class path and guarded file checks, and the
-  Terraform changes `allowedChanges` compares. A renamed file counts at its
-  old path too, as in the MR's file list: moving a file out of `.gitlab/`
-  changes `.gitlab/`. GitLab updates an MR's diff
-  shortly after a push and serves the last commit's until then, so TFBuddy
-  reads it again a few times within a few seconds. A diff that is still
-  another commit's decides nothing: no plan runs, no status or fallback is
-  recorded, and the event is handled again later.
-
-These checks look at the MR's files. What its plan does is for the class
-policy, which sees the plan.
 
 #### Merge-only classes
 
@@ -842,21 +813,9 @@ all of these hold, and otherwise says why on the MR:
    do not block. TFBuddy picks the pipeline before it reads the commit's
    statuses, so that they include its jobs. A failed or canceled pipeline
    never passes, even when none of its jobs blocks, and neither does one with
-   no job statuses yet.
-5. Every job listed under `autoMode.requiredJobs` is in that pipeline, and its
-   latest run has succeeded. Here a `manual`, `skipped` or allowed-to-fail job
-   does not count: a review job that never ran does not pass. TFBuddy reads
-   the jobs from GitLab's pipeline jobs API, which lists only jobs the pipeline
-   ran from its CI config, so a commit status posted with a job's name cannot
-   stand in for one. A job in a child pipeline is not seen, and so blocks. With
-   no `requiredJobs`, nothing beyond step 4 is required, so list the review
-   jobs an automatic approver relies on, such as an AI review job:
-
-   ```yaml
-   autoMode:
-     requiredJobs: ["<AI review job>"]
-   ```
-6. Auto-merge is on and every affected workspace has `autoMerge: true`, because
+   no job statuses yet. TFBuddy does not check named review jobs: the
+   approval bot requires them before it approves.
+5. Auto-merge is on and every affected workspace has `autoMerge: true`, because
    Auto Mode must merge what it applies.
 
 An `approved` event for a commit that is no longer the MR's head starts

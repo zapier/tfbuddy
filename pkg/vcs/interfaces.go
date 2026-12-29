@@ -56,17 +56,6 @@ type GitClient interface {
 	// SetClassStatus publishes the TFR/class commit status of an Auto Mode
 	// merge request.
 	SetClassStatus(ctx context.Context, status ClassStatus) error
-	// GetPipelineJobs returns the latest run of every CI job in a pipeline.
-	// Commit statuses posted through the API, TFBuddy's own included, are not
-	// jobs and are not returned.
-	GetPipelineJobs(ctx context.Context, projectWithNS string, pipelineID int) ([]PipelineJob, error)
-}
-
-// PipelineJob is one CI job of a pipeline, as GitLab ran it.
-type PipelineJob interface {
-	GetID() int
-	GetName() string
-	GetStatus() string
 }
 type GitRepo interface {
 	FetchUpstreamBranch(string) error

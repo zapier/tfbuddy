@@ -265,21 +265,6 @@ func (mr *MockGitClientMockRecorder) GetOldRunUrls(ctx, mrIID, project, rootComm
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetOldRunUrls", reflect.TypeOf((*MockGitClient)(nil).GetOldRunUrls), ctx, mrIID, project, rootCommentID, runID, workspace, action)
 }
 
-// GetPipelineJobs mocks base method.
-func (m *MockGitClient) GetPipelineJobs(ctx context.Context, projectWithNS string, pipelineID int) ([]vcs.PipelineJob, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetPipelineJobs", ctx, projectWithNS, pipelineID)
-	ret0, _ := ret[0].([]vcs.PipelineJob)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// GetPipelineJobs indicates an expected call of GetPipelineJobs.
-func (mr *MockGitClientMockRecorder) GetPipelineJobs(ctx, projectWithNS, pipelineID any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPipelineJobs", reflect.TypeOf((*MockGitClient)(nil).GetPipelineJobs), ctx, projectWithNS, pipelineID)
-}
-
 // GetPipelinesForCommit mocks base method.
 func (m *MockGitClient) GetPipelinesForCommit(ctx context.Context, projectWithNS, commitSHA string) ([]vcs.ProjectPipeline, error) {
 	m.ctrl.T.Helper()
@@ -494,72 +479,6 @@ func (m *MockGitClient) UpdateMergeRequestDiscussionNote(ctx context.Context, mr
 func (mr *MockGitClientMockRecorder) UpdateMergeRequestDiscussionNote(ctx, mrIID, noteID, project, discussionID, comment any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateMergeRequestDiscussionNote", reflect.TypeOf((*MockGitClient)(nil).UpdateMergeRequestDiscussionNote), ctx, mrIID, noteID, project, discussionID, comment)
-}
-
-// MockPipelineJob is a mock of PipelineJob interface.
-type MockPipelineJob struct {
-	ctrl     *gomock.Controller
-	recorder *MockPipelineJobMockRecorder
-	isgomock struct{}
-}
-
-// MockPipelineJobMockRecorder is the mock recorder for MockPipelineJob.
-type MockPipelineJobMockRecorder struct {
-	mock *MockPipelineJob
-}
-
-// NewMockPipelineJob creates a new mock instance.
-func NewMockPipelineJob(ctrl *gomock.Controller) *MockPipelineJob {
-	mock := &MockPipelineJob{ctrl: ctrl}
-	mock.recorder = &MockPipelineJobMockRecorder{mock}
-	return mock
-}
-
-// EXPECT returns an object that allows the caller to indicate expected use.
-func (m *MockPipelineJob) EXPECT() *MockPipelineJobMockRecorder {
-	return m.recorder
-}
-
-// GetID mocks base method.
-func (m *MockPipelineJob) GetID() int {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetID")
-	ret0, _ := ret[0].(int)
-	return ret0
-}
-
-// GetID indicates an expected call of GetID.
-func (mr *MockPipelineJobMockRecorder) GetID() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetID", reflect.TypeOf((*MockPipelineJob)(nil).GetID))
-}
-
-// GetName mocks base method.
-func (m *MockPipelineJob) GetName() string {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetName")
-	ret0, _ := ret[0].(string)
-	return ret0
-}
-
-// GetName indicates an expected call of GetName.
-func (mr *MockPipelineJobMockRecorder) GetName() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetName", reflect.TypeOf((*MockPipelineJob)(nil).GetName))
-}
-
-// GetStatus mocks base method.
-func (m *MockPipelineJob) GetStatus() string {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetStatus")
-	ret0, _ := ret[0].(string)
-	return ret0
-}
-
-// GetStatus indicates an expected call of GetStatus.
-func (mr *MockPipelineJobMockRecorder) GetStatus() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetStatus", reflect.TypeOf((*MockPipelineJob)(nil).GetStatus))
 }
 
 // MockGitRepo is a mock of GitRepo interface.

@@ -2,7 +2,6 @@ package tfc_trigger
 
 import (
 	"errors"
-	"slices"
 	"strings"
 	"testing"
 
@@ -367,30 +366,38 @@ func TestAutoModePersonApprover(t *testing.T) {
 	if _, err := parseAutoModeConfig([]byte("autoMode:\n  automaticApprovers: [\"\"]\n")); err == nil {
 		t.Error("an empty automatic approver must be refused")
 	}
-	if _, err := parseAutoModeConfig([]byte("autoMode:\n  requiredJobs: [\" \"]\n")); err == nil {
-		t.Error("an empty required job must be refused")
-	}
 }
 
-func TestAutoModeConfig_AllowedChangesAndRequiredFilesValidation(t *testing.T) {
+// allowedChanges, requiredFiles and requiredJobs are no longer settings.
+// Each narrowed what Auto Mode applies, so a config that still sets one, even
+// to an empty list, is refused with a reason that names it, rather than read
+// without it, which would widen the class.
+func TestAutoModeConfig_RemovedSettingsAreRefused(t *testing.T) {
 	class := func(extra string) string {
-		return "autoMode:\n  classes:\n  - name: c\n    authors: [bot]\n    paths: [\"**\"]\n" + extra
+		return "autoMode:\n  classes:\n  - name: c\n    authors: [bot]\n    paths: [\"**\"]\n    workspaces: [\"*\"]\n" + extra
 	}
-	for _, bad := range []string{
-		"    allowedChanges: [\"\"]\n",
-		"    allowedChanges: [\"module..version\"]\n",
-		"    allowedChanges: [\"module.[.version\"]\n",
-		"    requiredFiles: [\"\"]\n",
-		"    requiredFiles: [\"dir/.terraform.lock.hcl\"]\n",
-		"    requiredFiles: [\"..\"]\n",
+	for _, tt := range []struct {
+		config, want string
+	}{
+		{config: class("    allowedChanges: [\"module.*.version\"]\n"), want: `class "c" sets allowedChanges, which is no longer supported`},
+		{config: class("    allowedChanges: []\n"), want: `class "c" sets allowedChanges`},
+		{config: class("    requiredFiles: [.terraform.lock.hcl]\n"), want: `class "c" sets requiredFiles, which is no longer supported`},
+		{config: "autoMode:\n  requiredJobs: [\"review\"]\n", want: "requiredJobs is no longer supported"},
+		{config: "autoMode:\n  requiredJobs: []\n" + strings.TrimPrefix(class(""), "autoMode:\n"), want: "requiredJobs is no longer supported"},
 	} {
-		if _, err := parseAutoModeConfig([]byte(class(bad))); err == nil {
-			t.Errorf("expected %q to be refused", bad)
+		_, err := parseAutoModeConfig([]byte(tt.config))
+		if err == nil || !strings.Contains(err.Error(), tt.want) || !errors.Is(err, utils.ErrPermanent) {
+			t.Errorf("parseAutoModeConfig(%q) = %v, want a permanent error that says %q", tt.config, err, tt.want)
 		}
 	}
-	cfg, err := parseAutoModeConfig([]byte(class("    allowedChanges: [\"module.*.version\"]\n    requiredFiles: [.terraform.lock.hcl]\n")))
-	if err != nil || !slices.Equal(cfg.Classes[0].AllowedChanges, []string{"module.*.version"}) || !slices.Equal(cfg.Classes[0].RequiredFiles, []string{".terraform.lock.hcl"}) {
-		t.Fatalf("expected a valid class, got %+v, %v", cfg, err)
+	// A null value sets nothing, and a key outside autoMode is not read.
+	for _, ok := range []string{
+		class("    allowedChanges:\n    requiredFiles: ~\n"),
+		"requiredJobs: [review]\n" + class(""),
+	} {
+		if _, err := parseAutoModeConfig([]byte(ok)); err != nil {
+			t.Errorf("parseAutoModeConfig(%q) = %v, want no error", ok, err)
+		}
 	}
 }
 

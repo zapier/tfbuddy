@@ -40,11 +40,6 @@ type AutoModeConfig struct {
 	// their approval nor an Auto Mode author's counts: `tfc apply` needs one
 	// from anyone else.
 	AutomaticApprovers []string `yaml:"automaticApprovers"`
-	// RequiredJobs are CI jobs that must be in the head commit's pipeline,
-	// and whose latest run must have succeeded, before an approval applies
-	// an Auto Mode MR. A manual, skipped or allowed-to-fail job does not
-	// count as succeeded. List the review jobs an automatic approver relies on.
-	RequiredJobs []string `yaml:"requiredJobs"`
 	// ProtectedDirs are more directory names that no Auto Mode merge request
 	// may change, at any depth, on top of the built-in `.gitlab` directory and
 	// `.gitlab-ci.yml` files. List the directories that configure the review
@@ -65,7 +60,9 @@ type AutoModeAuthor struct {
 
 // AutoModeClass is a change class: a merge request has it when its author is one
 // of Authors, every file it changes matches one of Paths, and every workspace
-// it affects matches one of Workspaces.
+// it affects matches one of Workspaces. TFBuddy checks which files change,
+// not how: whether the diff is exactly the class's shape is for the approval
+// bot's diff rules, and what the plan does is for the class policy.
 type AutoModeClass struct {
 	Name    string   `yaml:"name"`
 	Authors []string `yaml:"authors"`
@@ -73,18 +70,6 @@ type AutoModeClass struct {
 	// Workspaces are doublestar globs over workspace names, such as
 	// `services-*`. A class without any matches no merge request.
 	Workspaces []string `yaml:"workspaces"`
-	// AllowedChanges, when set, are the only Terraform changes the class
-	// takes: address patterns such as `module.*.version` (see
-	// diffTerraformFile for addresses). Every changed attribute of every
-	// changed `.tf` file must have a value change at an address one of them
-	// matches; an added or removed block or attribute, and an added,
-	// deleted, renamed or unparsable `.tf` file, never fits. Other files the
-	// paths allow are not compared.
-	AllowedChanges []string `yaml:"allowedChanges"`
-	// RequiredFiles are file names, such as `.terraform.lock.hcl`, that must
-	// exist at the head commit in the directory of every workspace the MR
-	// affects.
-	RequiredFiles []string `yaml:"requiredFiles"`
 	// MergeOnly makes the class one that Auto Mode never applies. An
 	// approved MR whose class plans all passed without changes is merged
 	// without an apply, as for any class. A class plan with changes puts the
@@ -186,10 +171,50 @@ func parseAutoModeConfig(b []byte) (*AutoModeConfig, error) {
 	if file.AutoMode == nil {
 		return nil, nil
 	}
-	if err := file.AutoMode.validate(); err != nil {
+	err := removedAutoModeSetting(b)
+	if err == nil {
+		err = file.AutoMode.validate()
+	}
+	if err != nil {
 		return nil, utils.CreatePermanentError(fmt.Errorf("invalid Auto Mode section in %s: %w", ProjectConfigFilename, err))
 	}
 	return file.AutoMode, nil
+}
+
+// removedAutoModeSetting returns an error naming the first setting of b's
+// Auto Mode section that TFBuddy no longer has, or nil when it sets none.
+// Each of them narrowed what Auto Mode applies, so a config that still sets
+// one is refused rather than read without it: TFBuddy must not widen a class
+// while its config says otherwise. The approval bot now checks a diff's
+// shape and requires the review jobs, and the runner's jobs enforce lock
+// files.
+func removedAutoModeSetting(b []byte) error {
+	var file struct {
+		AutoMode struct {
+			RequiredJobs any `yaml:"requiredJobs"`
+			Classes      []*struct {
+				Name           string `yaml:"name"`
+				AllowedChanges any    `yaml:"allowedChanges"`
+				RequiredFiles  any    `yaml:"requiredFiles"`
+			} `yaml:"classes"`
+		} `yaml:"autoMode"`
+	}
+	if err := yaml.Unmarshal(b, &file); err != nil {
+		return err
+	}
+	if file.AutoMode.RequiredJobs != nil {
+		return errors.New("requiredJobs is no longer supported: remove it, and have the approval bot require the review jobs")
+	}
+	for _, class := range file.AutoMode.Classes {
+		switch {
+		case class == nil:
+		case class.AllowedChanges != nil:
+			return fmt.Errorf("class %q sets allowedChanges, which is no longer supported: remove it, and check the diff's shape with the approval bot's diff rules", class.Name)
+		case class.RequiredFiles != nil:
+			return fmt.Errorf("class %q sets requiredFiles, which is no longer supported: remove it", class.Name)
+		}
+	}
+	return nil
 }
 
 func (c *AutoModeConfig) validate() error {
@@ -201,11 +226,6 @@ func (c *AutoModeConfig) validate() error {
 	for i, u := range c.AutomaticApprovers {
 		if strings.TrimSpace(u) == "" {
 			return fmt.Errorf("automaticApprovers[%d] is empty", i)
-		}
-	}
-	for i, j := range c.RequiredJobs {
-		if strings.TrimSpace(j) == "" {
-			return fmt.Errorf("requiredJobs[%d] is empty", i)
 		}
 	}
 	for i, d := range c.ProtectedDirs {
@@ -236,16 +256,6 @@ func (c *AutoModeConfig) validate() error {
 		for _, p := range class.Workspaces {
 			if !doublestar.ValidatePattern(p) {
 				return fmt.Errorf("class %q has an invalid workspace pattern %q", class.Name, p)
-			}
-		}
-		for _, p := range class.AllowedChanges {
-			if why := validAddressPattern(p); why != "" {
-				return fmt.Errorf("class %q allowedChanges pattern %q %s", class.Name, p, why)
-			}
-		}
-		for _, f := range class.RequiredFiles {
-			if name := strings.TrimSpace(f); name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
-				return fmt.Errorf("class %q requiredFiles entry %q must be a file name", class.Name, f)
 			}
 		}
 	}
@@ -313,25 +323,22 @@ func AutoModeDeniedPath(file string, protectedDirs []string) bool {
 }
 
 // ClassFor returns the change class of a merge request by author that changes
-// changedFiles in commits and affects workspaces, judged by authors, paths
-// and workspaces only: resolveAutoMode also checks a class's allowedChanges
-// and requiredFiles. The first class whose authors include author, whose
-// paths match every changed file and whose workspaces match every affected
-// workspace wins. Anything else, including a commit that does not carry
-// author's commit emails, a change to a denied path (see AutoModeDeniedPath)
-// and a merge request that affects no workspace, is ClassNone, and then
-// reason says why.
+// changedFiles in commits and affects workspaces. The first class whose
+// authors include author, whose paths match every changed file and whose
+// workspaces match every affected workspace wins. Anything else, including a
+// commit that does not carry author's commit emails, a change to a denied
+// path (see AutoModeDeniedPath) and a merge request that affects no
+// workspace, is ClassNone, and then reason says why.
 func (c *AutoModeConfig) ClassFor(author *AutoModeAuthor, changedFiles []string, commits []vcs.MRCommit, workspaces []string) (class, reason string) {
-	candidates, reason := c.classCandidates(author, changedFiles, commits, workspaces)
-	if len(candidates) == 0 {
+	match, reason := c.classFor(author, changedFiles, commits, workspaces)
+	if match == nil {
 		return ClassNone, reason
 	}
-	return candidates[0].Name, ""
+	return match.Name, ""
 }
 
-// classCandidates returns, in order, every class that ClassFor would accept,
-// or none and why.
-func (c *AutoModeConfig) classCandidates(author *AutoModeAuthor, changedFiles []string, commits []vcs.MRCommit, workspaces []string) ([]*AutoModeClass, string) {
+// classFor returns the class ClassFor picks, or nil and why there is none.
+func (c *AutoModeConfig) classFor(author *AutoModeAuthor, changedFiles []string, commits []vcs.MRCommit, workspaces []string) (*AutoModeClass, string) {
 	if len(changedFiles) == 0 {
 		return nil, "it changes no files"
 	}
@@ -344,17 +351,13 @@ func (c *AutoModeConfig) classCandidates(author *AutoModeAuthor, changedFiles []
 	if i := slices.IndexFunc(changedFiles, func(f string) bool { return AutoModeDeniedPath(f, c.ProtectedDirs) }); i >= 0 {
 		return nil, fmt.Sprintf("it changes `%s`, and Auto Mode never applies a change to CI, review or TFBuddy config", changedFiles[i])
 	}
-	var candidates []*AutoModeClass
 	for _, class := range c.Classes {
 		if slices.ContainsFunc(class.Authors, func(a string) bool { return strings.EqualFold(a, author.Username) }) &&
 			matchAll(class.Paths, changedFiles) && matchAll(class.Workspaces, workspaces) {
-			candidates = append(candidates, class)
+			return class, ""
 		}
 	}
-	if len(candidates) == 0 {
-		return nil, fmt.Sprintf("its changed files and affected workspaces fit none of %s's Auto Mode classes", author.Username)
-	}
-	return candidates, ""
+	return nil, fmt.Sprintf("its changed files and affected workspaces fit none of %s's Auto Mode classes", author.Username)
 }
 
 // notMadeBy returns why commits are not all a's, or "" when every commit
@@ -469,13 +472,12 @@ func mrChangesBackOff() *backoff.ExponentialBackOff {
 var errStaleMRDiff = errors.New("GitLab has not updated the MR's diff for the commit yet")
 
 // autoModeChanges returns the one snapshot of the MR's diff that decides its
-// class: its workspaces, the class path and guarded file checks, and the
-// Terraform changes allowedChanges compares. GitLab updates an MR's diff
-// shortly after a push and serves the last commit's diff until then, so a
-// snapshot is only used when its head is the trigger's commit. It is read
-// again while it is not, a few times; after that it returns an error that is
-// not permanent, and nothing is decided until the MR's event is handled
-// again.
+// class: its workspaces, and the class path, denied path and guarded file
+// checks. GitLab updates an MR's diff shortly after a push and serves the
+// last commit's diff until then, so a snapshot is only used when its head is
+// the trigger's commit. It is read again while it is not, a few times; after
+// that it returns an error that is not permanent, and nothing is decided
+// until the MR's event is handled again.
 func (t *TFCTrigger) autoModeChanges(ctx context.Context) (*vcs.MRChanges, error) {
 	if t.mrChanges != nil {
 		return t.mrChanges, nil
@@ -589,33 +591,17 @@ func (t *TFCTrigger) resolveAutoMode(ctx context.Context, mr vcs.DetailedMR, tri
 			runWorkspaces = append(runWorkspaces, ws)
 		}
 	}
-	candidates, reason := autoMode.classCandidates(author, files, commits, workspaces)
-	if len(candidates) > 0 {
+	class, reason := autoMode.classFor(author, files, commits, workspaces)
+	if class != nil {
 		why, err := t.autoModeRunnerBlocker(ctx, files, runWorkspaces)
 		if err != nil {
 			return err
 		}
 		if why != "" {
-			candidates, reason = nil, why
+			class, reason = nil, why
 		}
 	}
-	class := ClassNone
-	mergeOnly := false
-	content := &classContentCheck{t: t, affected: affected}
-	for _, c := range candidates {
-		why, err := content.blocker(ctx, c)
-		if err != nil {
-			return fmt.Errorf("could not check the MR's changes for class %s. %w", c.Name, err)
-		}
-		if why == "" {
-			class, mergeOnly, reason = c.Name, c.MergeOnly, ""
-			break
-		}
-		if reason == "" {
-			reason = fmt.Sprintf("it fits the paths of class %s, but %s", c.Name, why)
-		}
-	}
-	if class == ClassNone {
+	if class == nil {
 		log.Info().Str("project", t.GetProjectNameWithNamespace()).Int("mergeRequestID", t.GetMergeRequestIID()).
 			Str("author", author.Username).Str("reason", reason).Msg("merge request fits no Auto Mode class, falls back to Manual Mode")
 		// The mark keeps it there: a later push that makes the MR fit again
@@ -627,8 +613,8 @@ func (t *TFCTrigger) resolveAutoMode(ctx context.Context, mr vcs.DetailedMR, tri
 	}
 	t.cfg.AutoMode = true
 	t.cfg.AutoModeAuthor = author.Username
-	t.cfg.ChangeClass = class
-	t.cfg.MergeOnly = mergeOnly
+	t.cfg.ChangeClass = class.Name
+	t.cfg.MergeOnly = class.MergeOnly
 	t.cfg.ClassWorkspaces = make([]string, 0, len(affected))
 	for _, ws := range affected {
 		t.cfg.ClassWorkspaces = append(t.cfg.ClassWorkspaces, ws.Name)
@@ -690,8 +676,8 @@ func (t *TFCTrigger) readFallbackOfUnlistedAuthor(ctx context.Context, autoMode 
 // AutoModeClassForMR returns the change class that a plan or apply of mr in
 // project would run with right now, or ClassNone when it would run in Manual
 // Mode, and the Auto Mode config it decided with: for a class, the one read
-// that decided it, so the class's settings, such as mergeOnly, and the
-// required jobs come from the same config. It decides through the same
+// that decided it, so the class's settings, such as mergeOnly, come from the
+// same config. It decides through the same
 // code as TriggerTFCEvents, so an approval and the apply it starts reach the
 // same answer. The apply decides again, and refuses to run outside Auto Mode,
 // so this is a filter, not the gate. d.TFC must be the runner router: Auto

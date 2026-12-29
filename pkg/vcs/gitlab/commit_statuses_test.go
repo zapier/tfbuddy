@@ -279,40 +279,6 @@ func TestGetMergeRequestApprovalsReadsApprovers(t *testing.T) {
 	}
 }
 
-// The required-jobs gate reads the pipeline's CI jobs, across pages, and only
-// their latest runs.
-func TestGetPipelineJobsPaginates(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.RawPath
-		if path == "" {
-			path = r.URL.Path
-		}
-		if !strings.HasSuffix(path, "/pipelines/900/jobs") {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		if r.URL.Query().Get("include_retried") != "false" {
-			t.Errorf("include_retried = %q, want false", r.URL.Query().Get("include_retried"))
-		}
-		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Query().Get("page") == "2" {
-			json.NewEncoder(w).Encode([]map[string]any{{"id": 2, "name": "aa:code-review", "status": "manual"}})
-			return
-		}
-		w.Header().Set("X-Next-Page", "2")
-		json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "name": "lint", "status": "success"}})
-	}))
-	defer srv.Close()
-
-	jobs, err := newTestClient(t, srv.URL).GetPipelineJobs(context.Background(), testProject, 900)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(jobs) != 2 || jobs[1].GetName() != "aa:code-review" || jobs[1].GetStatus() != "manual" || jobs[0].GetID() != 1 {
-		t.Fatalf("unexpected jobs %+v", jobs)
-	}
-}
-
 // GetMergeRequestChanges lists every changed file across pages, with the
 // merge base and head of the diff they belong to. When a push moves the diff
 // while it is read, it reads it again, so the files never belong to other

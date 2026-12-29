@@ -685,10 +685,6 @@ func (c *Client) GetMergeRequestCommits(ctx context.Context, mrIID int, project 
 	return nil, errAutoModeUnsupported
 }
 
-func (c *Client) GetPipelineJobs(ctx context.Context, projectWithNS string, pipelineID int) ([]vcs.PipelineJob, error) {
-	return nil, errAutoModeUnsupported
-}
-
 func (c *Client) GetMergeRequestChanges(ctx context.Context, mrIID int, project string) (*vcs.MRChanges, error) {
 	return nil, errAutoModeUnsupported
 }

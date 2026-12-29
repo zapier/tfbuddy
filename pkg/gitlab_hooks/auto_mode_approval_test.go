@@ -164,7 +164,7 @@ type autoModeFixture struct {
 	// unless a test sets others.
 	changedFiles []string
 	// targetConfig is the default branch's .tfbuddy.yaml; empty means
-	// autoModeTargetConfig, which requires no CI job.
+	// autoModeTargetConfig.
 	targetConfig string
 	// created holds the options of every trigger the worker built.
 	created []*tfc_trigger.TFCTriggerOptions
@@ -571,57 +571,25 @@ func TestManualModeReplanEvent(t *testing.T) {
 	}
 }
 
-type fakePipelineJob struct {
-	name, status string
-}
+// The gate no longer reads named CI jobs: the approval bot requires the
+// review jobs. A default branch that still sets requiredJobs is an invalid
+// config, so an approval decides no class, starts nothing, posts nothing and
+// puts nothing in Manual Mode, rather than apply without the jobs it names.
+func TestAutoModeApproval_RemovedRequiredJobsStartsNothing(t *testing.T) {
+	f := newAutoModeFixture(t, true)
+	f.targetConfig = strings.Replace(autoModeTargetConfig, "  classes:", "  requiredJobs: [\"aa:code-review\"]\n  classes:", 1)
+	f.stream.EXPECT().MarkAutoModeManual(gomock.Any(), gomock.Any()).DoAndReturn(func(runstream.AutoModeMRRef, string) (bool, error) {
+		t.Error("an invalid config must not put the MR in Manual Mode")
+		return false, nil
+	}).AnyTimes()
+	f.expectMR("tags-bot")
 
-func (f fakePipelineJob) GetID() int        { return 1 }
-func (f fakePipelineJob) GetName() string   { return f.name }
-func (f fakePipelineJob) GetStatus() string { return f.status }
-
-// A required job must be in the head pipeline and its latest run must have
-// succeeded. The pipeline gate lets manual, skipped and allowed-to-fail jobs
-// through; a required job gets no such exemption.
-func TestAutoModeApproval_RequiredJobs(t *testing.T) {
-	withRequired := strings.Replace(autoModeTargetConfig, "  classes:", "  requiredJobs: [\"aa:code-review\"]\n  classes:", 1)
-	for _, tt := range []struct {
-		name        string
-		jobs        []vcs.PipelineJob
-		wantComment string
-	}{
-		{name: "the job succeeded", jobs: []vcs.PipelineJob{fakePipelineJob{"lint", "success"}, fakePipelineJob{"aa:code-review", "success"}}},
-		{name: "the job is missing", jobs: []vcs.PipelineJob{fakePipelineJob{"lint", "success"}}, wantComment: "has no required job aa:code-review"},
-		{name: "the job is manual", jobs: []vcs.PipelineJob{fakePipelineJob{"aa:code-review", "manual"}}, wantComment: "has not succeeded: aa:code-review (manual)"},
-		{name: "the job was skipped", jobs: []vcs.PipelineJob{fakePipelineJob{"aa:code-review", "skipped"}}, wantComment: "aa:code-review (skipped)"},
-		{name: "the job failed but may", jobs: []vcs.PipelineJob{fakePipelineJob{"aa:code-review", "failed"}}, wantComment: "aa:code-review (failed)"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			f := newAutoModeFixture(t, true)
-			f.targetConfig = withRequired
-			f.expectMR("tags-bot")
-			// The job's commit status is green, as a manual job's or an
-			// allowed failure's is to the pipeline gate.
-			f.expectGates(true, "success")
-			f.client.EXPECT().GetPipelineJobs(gomock.Any(), gateProject, 900).Return(tt.jobs, nil)
-			if tt.wantComment == "" {
-				f.trigger.EXPECT().TriggerTFCEvents(gomock.Any()).Return(&tfc_trigger.TriggeredTFCWorkspaces{}, nil)
-			} else {
-				f.client.EXPECT().CreateMergeRequestComment(gomock.Any(), gateMRIID, gateProject, gomock.Any()).
-					DoAndReturn(func(_ context.Context, _ int, _ string, msg string) error {
-						if !strings.Contains(msg, tt.wantComment) {
-							t.Errorf("comment = %q, want it to mention %q", msg, tt.wantComment)
-						}
-						return nil
-					})
-			}
-
-			if _, err := f.worker.processMergeRequestEvent(mergeEventMsg("approved")); err != nil {
-				t.Fatal(err)
-			}
-			if applied := len(f.created) == 1; applied != (tt.wantComment == "") {
-				t.Fatalf("applied = %v, want %v", applied, tt.wantComment == "")
-			}
-		})
+	_, err := f.worker.processMergeRequestEvent(mergeEventMsg("approved"))
+	if err == nil || !errors.Is(err, utils.ErrPermanent) || !strings.Contains(err.Error(), "requiredJobs is no longer supported") {
+		t.Fatalf("expected a permanent error that names requiredJobs, got %v", err)
+	}
+	if applies := f.applies(); len(applies) != 0 {
+		t.Fatalf("expected no apply, but an apply trigger was built: %+v", applies[0])
 	}
 }
 
