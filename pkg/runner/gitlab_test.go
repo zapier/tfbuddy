@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const testSHA = "0123456789abcdef0123456789abcdef01234567"
@@ -103,5 +104,42 @@ func TestPipelineRequestValidateTerraformVersion(t *testing.T) {
 		req := validRequest()
 		req.TerraformVersion = version
 		assert.Error(t, req.Validate(), name)
+	}
+}
+
+func TestPipelineVariablesCarryTheAutoModeClass(t *testing.T) {
+	req := validRequest()
+	req.AutoMode = true
+	req.Class = "tags"
+	require.NoError(t, req.Validate())
+	assert.Contains(t, req.Variables(), Variable{Key: "TFR_CLASS", Value: "tags"})
+
+	req.Action = ActionApply
+	assert.Contains(t, req.Variables(), Variable{Key: "TFR_CLASS", Value: "tags"}, "an Auto Mode apply carries the class too")
+
+	// A Manual Mode pipeline has no TFR_CLASS at all, not an empty one.
+	for _, v := range validRequest().Variables() {
+		assert.NotEqual(t, "TFR_CLASS", v.Key)
+	}
+}
+
+func TestPipelineRequestValidateClass(t *testing.T) {
+	for name, tt := range map[string]struct {
+		autoMode bool
+		class    string
+	}{
+		"an Auto Mode pipeline without a class": {autoMode: true},
+		"a class on a Manual Mode pipeline":     {class: "tags"},
+		"an upper-case class":                   {autoMode: true, class: "Tags"},
+		"a class with a space":                  {autoMode: true, class: "tags safe"},
+		"a class with a newline":                {autoMode: true, class: "tags\nTFR_ACTION=apply"},
+		"a class starting with a dash":          {autoMode: true, class: "-tags"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := validRequest()
+			req.AutoMode = tt.autoMode
+			req.Class = tt.class
+			assert.Error(t, req.Validate())
+		})
 	}
 }

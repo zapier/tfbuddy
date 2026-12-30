@@ -2,6 +2,9 @@ package tfc_trigger
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync"
@@ -191,6 +194,13 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 		return &runnerDispatchError{err: err}
 	}
 
+	// Before the lock, so a pipeline TFBuddy refuses never holds the
+	// workspace. StartPipeline refuses it again.
+	class, err := t.runnerClass(cfgWS)
+	if err != nil {
+		return fail(err)
+	}
+
 	if t.GetAction() == ApplyAction {
 		// Never fall back to TFBuddy's own token for an apply.
 		if err := b.CanApply(); err != nil {
@@ -203,7 +213,12 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 		return fail(t.runnerRefusal(cfgWS, err))
 	}
 	if t.GetAction() == ApplyAction {
-		if err := t.acquireRunnerLock(ctx, b.Locks(), cfgWS); err != nil {
+		if err := t.acquireRunnerLock(ctx, b.Locks(), cfgWS, forApply); err != nil {
+			if errors.Is(err, errMergeReserved) {
+				// The merge owns the skipped apply status. A competing comment
+				// must not turn it red and strand GitLab auto-merge.
+				return err
+			}
 			return fail(err)
 		}
 	}
@@ -232,6 +247,8 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 		MergeRequestIID:  t.GetMergeRequestIID(),
 		SHA:              t.GetCommitSHA(),
 		TerraformVersion: root.TerraformVersion,
+		AutoMode:         t.cfg.AutoMode,
+		Class:            class,
 	})
 	if err != nil {
 		if errors.Is(err, runner.ErrRefused) {
@@ -254,17 +271,41 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 	return nil
 }
 
+// runnerClass returns the change class a runner pipeline of this trigger
+// gets as TFR_CLASS: the MR's class in Auto Mode, and none in Manual Mode. It
+// refuses an Auto Mode pipeline without a valid class: the job would run
+// only the policies every job enforces, not the class policy.
+func (t *TFCTrigger) runnerClass(ws *TFCWorkspace) (string, error) {
+	if !t.cfg.AutoMode {
+		return "", nil
+	}
+	if !runner.ClassPattern.MatchString(t.cfg.ChangeClass) {
+		return "", fmt.Errorf("refusing to start an Auto Mode runner %v for workspace %s without a valid change class (got %q). %w",
+			t.GetAction(), ws.Name, t.cfg.ChangeClass, utils.ErrPermanent)
+	}
+	return t.cfg.ChangeClass, nil
+}
+
 func (t *TFCTrigger) postRunnerWorkspaceStatus(ctx context.Context, ws *TFCWorkspace, state vcs.CommitState, description string) {
 	t.postRunnerStatusForAction(ctx, ws, t.GetAction(), state, description)
 }
 
 func (t *TFCTrigger) postRunnerStatusForAction(ctx context.Context, ws *TFCWorkspace, action TriggerAction, state vcs.CommitState, description string) {
+	if err := t.setRunnerStatusForAction(ctx, ws, action, state, description); err != nil {
+		log.Error().Err(err).Str("ws", ws.Name).Str("state", string(state)).
+			Msg("could not set runner workspace commit status")
+	}
+}
+
+// setRunnerStatusForAction is postRunnerStatusForAction for a caller that
+// must know whether the status was written.
+func (t *TFCTrigger) setRunnerStatusForAction(ctx context.Context, ws *TFCWorkspace, action TriggerAction, state vcs.CommitState, description string) error {
 	if action != PlanAction && action != ApplyAction {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, statusWriteBudget)
 	defer cancel()
-	if err := t.gl.SetWorkspaceStatus(ctx, vcs.WorkspaceStatus{
+	return t.gl.SetWorkspaceStatus(ctx, vcs.WorkspaceStatus{
 		Project:         t.GetProjectNameWithNamespace(),
 		CommitSHA:       t.GetCommitSHA(),
 		MergeRequestIID: t.GetMergeRequestIID(),
@@ -273,16 +314,28 @@ func (t *TFCTrigger) postRunnerStatusForAction(ctx context.Context, ws *TFCWorks
 		State:           state,
 		Description:     description,
 		StatusPrefix:    runner.StatusPrefix,
-	}); err != nil {
-		log.Error().Err(err).Str("ws", ws.Name).Str("state", string(state)).
-			Msg("could not set runner workspace commit status")
-	}
+	})
 }
 
-// A lock held by a merged or closed MR is stale. Anything unreadable refuses
-// the apply.
-func (t *TFCTrigger) acquireRunnerLock(ctx context.Context, locks runner.LockStore, ws *TFCWorkspace) error {
-	me := runner.MRHolder(t.GetProjectNameWithNamespace(), t.GetMergeRequestIID())
+type runnerLockUse int
+
+const (
+	forApply runnerLockUse = iota
+	forMerge
+)
+
+var errMergeReserved = errors.New("this MR already holds a no-change merge reservation")
+
+// A merge must win an atomic Create on every workspace. Only an apply can
+// reuse an apply lock, even on the same MR and SHA. No attempt may reuse a
+// merge reservation: GitLab can merge long after the request returns.
+func (t *TFCTrigger) acquireRunnerLock(ctx context.Context, locks runner.LockStore, ws *TFCWorkspace, use runnerLockUse) error {
+	project, iid := t.GetProjectNameWithNamespace(), t.GetMergeRequestIID()
+	apply, merge := runner.MRHolder(project, iid), runner.MergeHolder(project, iid)
+	holder := apply
+	if use == forMerge {
+		holder = merge
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		held, revision, err := locks.Get(ws.Organization, ws.Name)
 		if err != nil {
@@ -290,11 +343,12 @@ func (t *TFCTrigger) acquireRunnerLock(ctx context.Context, locks runner.LockSto
 		}
 		if held == nil {
 			created, err := locks.Create(ws.Organization, ws.Name, runner.Lock{
-				Holder:          me,
-				Project:         t.GetProjectNameWithNamespace(),
-				MergeRequestIID: t.GetMergeRequestIID(),
+				Holder:          holder,
+				Project:         project,
+				MergeRequestIID: iid,
 				CommitSHA:       t.GetCommitSHA(),
 				AcquiredAt:      time.Now().UTC(),
+				Attempt:         t.runnerLockAttempt(),
 			})
 			if err != nil {
 				return fmt.Errorf("could not take the runner lock, so not applying. %v. %w", err, utils.ErrPermanent)
@@ -304,8 +358,23 @@ func (t *TFCTrigger) acquireRunnerLock(ctx context.Context, locks runner.LockSto
 			}
 			continue // someone took it in between; read it again
 		}
-		if held.Holder == me {
-			return nil
+		if held.Holder == merge {
+			return fmt.Errorf("%w on %s. Wait for the MR to merge or close. %w", errMergeReserved, ws.Name, utils.ErrPermanent)
+		}
+		if held.Holder == apply {
+			if use == forMerge {
+				return fmt.Errorf("an apply of this MR already holds the runner lock on %s. %w", ws.Name, utils.ErrPermanent)
+			}
+			relied := *held
+			relied.Attempt = t.runnerLockAttempt()
+			updated, err := locks.Update(ws.Organization, ws.Name, relied, revision)
+			if err != nil {
+				return fmt.Errorf("could not take the runner lock, so not applying. %v. %w", err, utils.ErrPermanent)
+			}
+			if updated {
+				return nil
+			}
+			continue // it changed or was released in between; read it again
 		}
 		if !held.IsMergeRequest() {
 			return fmt.Errorf("refusing to Apply changes: workspace %s is locked by %s. %w", ws.Name, held.Holder, utils.ErrPermanent)
@@ -325,12 +394,54 @@ func (t *TFCTrigger) acquireRunnerLock(ctx context.Context, locks runner.LockSto
 	return fmt.Errorf("could not take the runner lock on %s: it kept changing. Retry the apply. %w", ws.Name, utils.ErrPermanent)
 }
 
+// runnerLockAttempt returns the attempt this trigger marks the runner locks
+// it takes or relies on with.
+func (t *TFCTrigger) runnerLockAttempt() string {
+	if t.lockAttempt == "" {
+		b := make([]byte, 8)
+		if _, err := rand.Read(b); err != nil {
+			// Unique enough: it only tells two attempts of one MR apart.
+			binary.BigEndian.PutUint64(b, uint64(time.Now().UnixNano()))
+		}
+		t.lockAttempt = hex.EncodeToString(b)
+	}
+	return t.lockAttempt
+}
+
+func (t *TFCTrigger) ownsMergeReservation(held *runner.Lock) bool {
+	return held != nil && held.Holder == runner.MergeHolder(t.GetProjectNameWithNamespace(), t.GetMergeRequestIID()) &&
+		held.Attempt == t.runnerLockAttempt()
+}
+
+// Rollback must never release another attempt's lock, even on this same MR.
+func (t *TFCTrigger) releaseMergeReservation(locks runner.LockStore, ws *TFCWorkspace) error {
+	held, revision, err := locks.Get(ws.Organization, ws.Name)
+	if err != nil || !t.ownsMergeReservation(held) {
+		return err
+	}
+	return locks.Delete(ws.Organization, ws.Name, revision)
+}
+
+func (t *TFCTrigger) checkMergeReservations(locks runner.LockStore, workspaces []*TFCWorkspace) error {
+	for _, ws := range workspaces {
+		held, _, err := locks.Get(ws.Organization, ws.Name)
+		if err != nil {
+			return fmt.Errorf("could not read the runner locks, so this MR was not merged: %w", err)
+		}
+		if !t.ownsMergeReservation(held) {
+			return fmt.Errorf("refusing to merge this MR without an apply: lost the merge reservation on %s", ws.Name)
+		}
+	}
+	return nil
+}
+
 func (t *TFCTrigger) releaseRunnerLock(locks runner.LockStore, ws *TFCWorkspace, mrIID int) (bool, error) {
 	held, revision, err := locks.Get(ws.Organization, ws.Name)
 	if err != nil {
 		return false, err
 	}
-	if held == nil || held.Holder != runner.MRHolder(t.GetProjectNameWithNamespace(), mrIID) {
+	project := t.GetProjectNameWithNamespace()
+	if held == nil || (held.Holder != runner.MRHolder(project, mrIID) && held.Holder != runner.MergeHolder(project, mrIID)) {
 		return false, nil
 	}
 	if err := locks.Delete(ws.Organization, ws.Name, revision); err != nil {
@@ -339,7 +450,8 @@ func (t *TFCTrigger) releaseRunnerLock(locks runner.LockStore, ws *TFCWorkspace,
 	return true, nil
 }
 
-// Like the Terraform Cloud unlock, this releases the lock whoever holds it.
+// A scheduled merge can still run after an unlock. Only terminal MR cleanup
+// or stale lock recovery can remove its reservation.
 func (t *TFCTrigger) unlockRunnerWorkspace(ctx context.Context, locks runner.LockStore, ws *TFCWorkspace, mr vcs.DetailedMR) error {
 	held, revision, err := locks.Get(ws.Organization, ws.Name)
 	if err != nil {
@@ -347,6 +459,9 @@ func (t *TFCTrigger) unlockRunnerWorkspace(ctx context.Context, locks runner.Loc
 	}
 	msg := fmt.Sprintf("Runner workspace `%s/%s` was not locked.", ws.Organization, ws.Name)
 	if held != nil {
+		if held.IsMergeReservation() {
+			return fmt.Errorf("cannot unlock %s: %s reserved it for a no-change merge. Wait for that MR to merge or close. %w", ws.Name, held.Holder, utils.ErrPermanent)
+		}
 		if err := locks.Delete(ws.Organization, ws.Name, revision); err != nil {
 			return fmt.Errorf("could not release the runner lock. %w", err)
 		}
@@ -373,6 +488,9 @@ func (t *TFCTrigger) checkRunnerLockForTFCApply(ctx context.Context, b runner.Ba
 	}
 	if held == nil || held.Holder == runner.MRHolder(t.GetProjectNameWithNamespace(), t.GetMergeRequestIID()) {
 		return nil
+	}
+	if held.Holder == runner.MergeHolder(t.GetProjectNameWithNamespace(), t.GetMergeRequestIID()) {
+		return fmt.Errorf("%w on %s. Wait for the MR to merge or close. %w", errMergeReserved, ws.Name, utils.ErrPermanent)
 	}
 	if !held.IsMergeRequest() {
 		return fmt.Errorf("refusing to Apply changes: workspace %s is locked in runner mode by %s. %w", ws.Name, held.Holder, utils.ErrPermanent)

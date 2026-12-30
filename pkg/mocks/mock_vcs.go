@@ -145,6 +145,21 @@ func (mr *MockGitClientMockRecorder) GetAuthenticatedAccountName(ctx any) *gomoc
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAuthenticatedAccountName", reflect.TypeOf((*MockGitClient)(nil).GetAuthenticatedAccountName), ctx)
 }
 
+// GetAuthenticatedUsername mocks base method.
+func (m *MockGitClient) GetAuthenticatedUsername(ctx context.Context) (string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetAuthenticatedUsername", ctx)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetAuthenticatedUsername indicates an expected call of GetAuthenticatedUsername.
+func (mr *MockGitClientMockRecorder) GetAuthenticatedUsername(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAuthenticatedUsername", reflect.TypeOf((*MockGitClient)(nil).GetAuthenticatedUsername), ctx)
+}
+
 // GetCommitJobStatuses mocks base method.
 func (m *MockGitClient) GetCommitJobStatuses(ctx context.Context, projectWithNS, commitSHA string) ([]vcs.CommitJobStatus, error) {
 	m.ctrl.T.Helper()
@@ -188,6 +203,36 @@ func (m *MockGitClient) GetMergeRequestApprovals(ctx context.Context, id int, pr
 func (mr *MockGitClientMockRecorder) GetMergeRequestApprovals(ctx, id, project any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetMergeRequestApprovals", reflect.TypeOf((*MockGitClient)(nil).GetMergeRequestApprovals), ctx, id, project)
+}
+
+// GetMergeRequestChanges mocks base method.
+func (m *MockGitClient) GetMergeRequestChanges(ctx context.Context, mrIID int, project string) (*vcs.MRChanges, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetMergeRequestChanges", ctx, mrIID, project)
+	ret0, _ := ret[0].(*vcs.MRChanges)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetMergeRequestChanges indicates an expected call of GetMergeRequestChanges.
+func (mr *MockGitClientMockRecorder) GetMergeRequestChanges(ctx, mrIID, project any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetMergeRequestChanges", reflect.TypeOf((*MockGitClient)(nil).GetMergeRequestChanges), ctx, mrIID, project)
+}
+
+// GetMergeRequestCommits mocks base method.
+func (m *MockGitClient) GetMergeRequestCommits(ctx context.Context, mrIID int, project string) ([]vcs.MRCommit, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetMergeRequestCommits", ctx, mrIID, project)
+	ret0, _ := ret[0].([]vcs.MRCommit)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetMergeRequestCommits indicates an expected call of GetMergeRequestCommits.
+func (mr *MockGitClientMockRecorder) GetMergeRequestCommits(ctx, mrIID, project any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetMergeRequestCommits", reflect.TypeOf((*MockGitClient)(nil).GetMergeRequestCommits), ctx, mrIID, project)
 }
 
 // GetMergeRequestModifiedFiles mocks base method.
@@ -334,6 +379,20 @@ func (m *MockGitClient) ResolveMergeRequestDiscussions(ctx context.Context, proj
 func (mr *MockGitClientMockRecorder) ResolveMergeRequestDiscussions(ctx, project, mrIID, workspace, action any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResolveMergeRequestDiscussions", reflect.TypeOf((*MockGitClient)(nil).ResolveMergeRequestDiscussions), ctx, project, mrIID, workspace, action)
+}
+
+// SetClassStatus mocks base method.
+func (m *MockGitClient) SetClassStatus(ctx context.Context, status vcs.ClassStatus) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetClassStatus", ctx, status)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetClassStatus indicates an expected call of SetClassStatus.
+func (mr *MockGitClientMockRecorder) SetClassStatus(ctx, status any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetClassStatus", reflect.TypeOf((*MockGitClient)(nil).SetClassStatus), ctx, status)
 }
 
 // SetCommitStatus mocks base method.
@@ -526,6 +585,20 @@ func NewMockMRApproved(ctrl *gomock.Controller) *MockMRApproved {
 // EXPECT returns an object that allows the caller to indicate expected use.
 func (m *MockMRApproved) EXPECT() *MockMRApprovedMockRecorder {
 	return m.recorder
+}
+
+// GetApprovers mocks base method.
+func (m *MockMRApproved) GetApprovers() []string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetApprovers")
+	ret0, _ := ret[0].([]string)
+	return ret0
+}
+
+// GetApprovers indicates an expected call of GetApprovers.
+func (mr *MockMRApprovedMockRecorder) GetApprovers() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetApprovers", reflect.TypeOf((*MockMRApproved)(nil).GetApprovers))
 }
 
 // IsApproved mocks base method.
@@ -1188,6 +1261,20 @@ func (mr *MockProjectPipelineMockRecorder) GetID() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetID", reflect.TypeOf((*MockProjectPipeline)(nil).GetID))
 }
 
+// GetRef mocks base method.
+func (m *MockProjectPipeline) GetRef() string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetRef")
+	ret0, _ := ret[0].(string)
+	return ret0
+}
+
+// GetRef indicates an expected call of GetRef.
+func (mr *MockProjectPipelineMockRecorder) GetRef() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetRef", reflect.TypeOf((*MockProjectPipeline)(nil).GetRef))
+}
+
 // GetSource mocks base method.
 func (m *MockProjectPipeline) GetSource() string {
 	m.ctrl.T.Helper()
@@ -1254,6 +1341,20 @@ func (m *MockProjectSettings) EXPECT() *MockProjectSettingsMockRecorder {
 	return m.recorder
 }
 
+// GetDefaultBranch mocks base method.
+func (m *MockProjectSettings) GetDefaultBranch() string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetDefaultBranch")
+	ret0, _ := ret[0].(string)
+	return ret0
+}
+
+// GetDefaultBranch indicates an expected call of GetDefaultBranch.
+func (mr *MockProjectSettingsMockRecorder) GetDefaultBranch() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetDefaultBranch", reflect.TypeOf((*MockProjectSettings)(nil).GetDefaultBranch))
+}
+
 // OnlyAllowMergeIfPipelineSucceeds mocks base method.
 func (m *MockProjectSettings) OnlyAllowMergeIfPipelineSucceeds() bool {
 	m.ctrl.T.Helper()
@@ -1304,6 +1405,34 @@ func (m *MockCommitJobStatus) GetAllowFailure() bool {
 func (mr *MockCommitJobStatusMockRecorder) GetAllowFailure() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAllowFailure", reflect.TypeOf((*MockCommitJobStatus)(nil).GetAllowFailure))
+}
+
+// GetAuthor mocks base method.
+func (m *MockCommitJobStatus) GetAuthor() string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetAuthor")
+	ret0, _ := ret[0].(string)
+	return ret0
+}
+
+// GetAuthor indicates an expected call of GetAuthor.
+func (mr *MockCommitJobStatusMockRecorder) GetAuthor() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAuthor", reflect.TypeOf((*MockCommitJobStatus)(nil).GetAuthor))
+}
+
+// GetID mocks base method.
+func (m *MockCommitJobStatus) GetID() int {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetID")
+	ret0, _ := ret[0].(int)
+	return ret0
+}
+
+// GetID indicates an expected call of GetID.
+func (mr *MockCommitJobStatusMockRecorder) GetID() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetID", reflect.TypeOf((*MockCommitJobStatus)(nil).GetID))
 }
 
 // GetName mocks base method.

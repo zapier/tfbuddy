@@ -65,8 +65,27 @@ func TestNATSLockStore(t *testing.T) {
 	assert.True(t, held.IsMergeRequest())
 	assert.Equal(t, 1, held.MergeRequestIID)
 
+	relied := mrLock(1)
+	relied.Attempt = "attempt-2"
+	updated, err := store.Update("zapier", exampleWS, relied, rev+5)
+	require.NoError(t, err)
+	assert.False(t, updated, "an update for a revision that is not the current one changes nothing")
+	updated, err = store.Update("zapier", exampleWS, relied, rev)
+	require.NoError(t, err)
+	assert.True(t, updated)
+	held, newRev, err := store.Get("zapier", exampleWS)
+	require.NoError(t, err)
+	require.NotNil(t, held)
+	assert.Equal(t, "attempt-2", held.Attempt)
+	assert.Error(t, store.Delete("zapier", exampleWS, rev), "a delete for the revision before an update fails")
+	rev = newRev
+
 	assert.Error(t, store.Delete("zapier", exampleWS, rev+5), "a delete for a revision that is not the current one fails")
 	require.NoError(t, store.Delete("zapier", exampleWS, rev))
+
+	updated, err = store.Update("zapier", exampleWS, relied, rev)
+	require.NoError(t, err)
+	assert.False(t, updated, "a released lock is not updated")
 
 	held, _, err = store.Get("zapier", exampleWS)
 	require.NoError(t, err)

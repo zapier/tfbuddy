@@ -43,10 +43,29 @@ type fakeRunner struct {
 	filesErr  error
 	locks     *memLocks
 
-	mu          sync.Mutex
-	detected    []string
-	started     []runner.PipelineRequest
-	filesChecks []string
+	// approvedHeadErr is what CheckApprovedHead returns.
+	approvedHeadErr error
+
+	mu            sync.Mutex
+	detected      []string
+	started       []runner.PipelineRequest
+	filesChecks   []string
+	approvedHeads []string
+}
+
+func (f *fakeRunner) CheckApprovedHead(_ context.Context, project string, iid int, sha string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.approvedHeads = append(f.approvedHeads, fmt.Sprintf("%s!%d@%s", project, iid, sha))
+	return f.approvedHeadErr
+}
+
+func (f *fakeRunner) GuardedFiles(files []string) []string {
+	settings := runner.Settings{GuardedPaths: runner.DefaultGuardedPaths}
+	if f.settings != nil {
+		settings = *f.settings
+	}
+	return settings.Guarded(files)
 }
 
 func (f *fakeRunner) CheckRunnerFiles(_ context.Context, project string, iid int, sha string) error {
@@ -135,6 +154,21 @@ func (m *memLocks) Create(org, ws string, l runner.Lock) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.locks[org+"/"+ws]; ok {
+		return false, nil
+	}
+	m.next++
+	m.locks[org+"/"+ws] = l
+	m.revs[org+"/"+ws] = m.next
+	return true, nil
+}
+
+func (m *memLocks) Update(org, ws string, l runner.Lock, rev uint64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return false, m.err
+	}
+	if _, ok := m.locks[org+"/"+ws]; !ok || m.revs[org+"/"+ws] != rev {
 		return false, nil
 	}
 	m.next++
@@ -350,25 +384,27 @@ func TestRunnerMode_ApplyRefusedWhileOpenMRHoldsLock(t *testing.T) {
 }
 
 func TestRunnerMode_ApplyReleasesStaleLock(t *testing.T) {
-	rt := newRunnerTest(t)
-	rt.noTFC()
-	rt.expectStart("apply")
-	_, _ = rt.fake.locks.Create("zapier-test", "service-tfbuddy", runner.Lock{
-		Holder: runner.MRHolder("zapier/tfbuddy", 99), Project: "zapier/tfbuddy", MergeRequestIID: 99,
-	})
-	other := mocks.NewMockDetailedMR(rt.ctrl)
-	other.EXPECT().GetState().Return("merged")
-	rt.suite.MockGitClient.EXPECT().GetMergeRequest(gomock.Any(), 99, "zapier/tfbuddy").Return(other, nil)
-	task := mocks.NewMockRunPollingTask(rt.ctrl)
-	task.EXPECT().Schedule(gomock.Any()).Return(nil)
-	rt.suite.MockStreamClient.EXPECT().NewTFRunPollingTask(gomock.Any(), time.Second).Return(task)
+	for _, holder := range []func(string, int) string{runner.MRHolder, runner.MergeHolder} {
+		rt := newRunnerTest(t)
+		rt.noTFC()
+		rt.expectStart("apply")
+		_, _ = rt.fake.locks.Create(mocks.TF_ORGANIZATION_NAME, mocks.TF_WORKSPACE_NAME, runner.Lock{
+			Holder: holder(rt.suite.MetaData.ProjectNameNS, 99), Project: rt.suite.MetaData.ProjectNameNS, MergeRequestIID: 99,
+		})
+		other := mocks.NewMockDetailedMR(rt.ctrl)
+		other.EXPECT().GetState().Return("merged")
+		rt.suite.MockGitClient.EXPECT().GetMergeRequest(gomock.Any(), 99, "zapier/tfbuddy").Return(other, nil)
+		task := mocks.NewMockRunPollingTask(rt.ctrl)
+		task.EXPECT().Schedule(gomock.Any()).Return(nil)
+		rt.suite.MockStreamClient.EXPECT().NewTFRunPollingTask(gomock.Any(), time.Second).Return(task)
 
-	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.ApplyAction, TriggerSource: tfc_trigger.CommentTrigger}).
-		TriggerTFCEvents(context.Background())
-	require.NoError(t, err)
-	assert.Empty(t, result.Errored)
-	assert.Len(t, rt.fake.started, 1)
-	assert.Equal(t, "mr:zapier/tfbuddy!101", rt.fake.locks.holder("zapier-test", "service-tfbuddy"))
+		result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.ApplyAction, TriggerSource: tfc_trigger.CommentTrigger}).
+			TriggerTFCEvents(context.Background())
+		require.NoError(t, err)
+		assert.Empty(t, result.Errored)
+		assert.Len(t, rt.fake.started, 1)
+		assert.Equal(t, runner.MRHolder(rt.suite.MetaData.ProjectNameNS, rt.suite.MetaData.MRIID), rt.fake.locks.holder(mocks.TF_ORGANIZATION_NAME, mocks.TF_WORKSPACE_NAME))
+	}
 }
 
 func TestRunnerMode_PipelineCreateFailureIsANote(t *testing.T) {
@@ -729,7 +765,20 @@ func TestRunnerMode_GitHubNeverUsesRunner(t *testing.T) {
 	assert.Empty(t, rt.fake.detected)
 }
 
-func TestRunnerMode_UnlockReleasesAnyHolder(t *testing.T) {
+func TestRunnerMode_UnlockCannotFreeAMergeReservation(t *testing.T) {
+	rt := newRunnerTest(t)
+	rt.noTFC()
+	holder := runner.MergeHolder(rt.suite.MetaData.ProjectNameNS, rt.suite.MetaData.MRIID)
+	_, _ = rt.fake.locks.Create(mocks.TF_ORGANIZATION_NAME, mocks.TF_WORKSPACE_NAME, runner.Lock{Holder: holder})
+	result, err := rt.trigger(tfc_trigger.TFCTriggerOptions{Action: tfc_trigger.UnlockAction, TriggerSource: tfc_trigger.CommentTrigger}).
+		TriggerTFCEvents(t.Context())
+	require.NoError(t, err)
+	require.Len(t, result.Errored, 1)
+	assert.Contains(t, result.Errored[0].Error, "reserved it for a no-change merge")
+	assert.Equal(t, holder, rt.fake.locks.holder(mocks.TF_ORGANIZATION_NAME, mocks.TF_WORKSPACE_NAME))
+}
+
+func TestRunnerMode_UnlockReleasesAnApplyLock(t *testing.T) {
 	rt := newRunnerTest(t)
 	rt.noTFC()
 	_, _ = rt.fake.locks.Create("zapier-test", "service-tfbuddy", runner.Lock{Holder: runner.MRHolder("zapier/tfbuddy", 99)})

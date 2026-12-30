@@ -49,6 +49,7 @@ const (
 	KeyRunnerGuardedRepos        = "runner-guarded-repos"
 	KeyRunnerMinTerraformVersion = "runner-min-terraform-version"
 	KeyRunnerApprovalSyncWait    = "runner-approval-sync-wait"
+	KeyAutoModeEnabled           = "auto-mode-enabled"
 )
 
 type Config struct {
@@ -89,6 +90,7 @@ type Config struct {
 	RunnerGuardedRepos        []string      `mapstructure:"runner-guarded-repos"`
 	RunnerApprovalSyncWait    time.Duration `mapstructure:"runner-approval-sync-wait"`
 	RunnerMinTerraformVersion string        `mapstructure:"runner-min-terraform-version"`
+	AutoModeEnabled           bool          `mapstructure:"auto-mode-enabled"`
 }
 
 // DefaultMinTerraformVersion is the oldest Terraform a runner job selects unless
@@ -158,6 +160,7 @@ var bindings = []binding{
 	{key: KeyRunnerGuardedRepos, defaultValue: []string{}, description: "Comma-separated GitLab project paths (`group/project`, compared without regard to case) whose runner plans wait until the merge request targets the default branch and is approved at its head, by GitLab's verdict on all of its approval rules. Runner applies always need both. Merge requests in other repositories plan before they are approved."},
 	{key: KeyRunnerMinTerraformVersion, defaultValue: DefaultMinTerraformVersion, description: "Oldest Terraform a runner job may select. A workspace root pinned below it, or with no exact pin, keeps the job's default image. Must be an exact x.y.z."},
 	{key: KeyRunnerApprovalSyncWait, defaultValue: 30 * time.Second, description: "How long the approval check of a repository in `TFBUDDY_RUNNER_GUARDED_REPOS` waits for GitLab to finish syncing approvals after a push. For up to about 15 seconds after a push GitLab reports the merge request as not approved (`detailed_merge_status` `approvals_syncing`), even when the push keeps the approvals. While GitLab reports that or another transient state (`checking`, `unchecked`, `preparing`), TFBuddy reads the approval and the head again with backoff, and refuses only once GitLab has settled or this time is up. 0 doesn't wait. At most 2m."},
+	{key: KeyAutoModeEnabled, defaultValue: false, description: "Proof of concept, runner mode only. Merge requests whose author is listed under `autoMode` in the default branch's .tfbuddy.yaml run their runner pipelines with their change class in `TFR_CLASS`, and are applied through the runner apply path of `tfc apply` once they are approved at their head, or merged when no plan has changes. Needs `TFBUDDY_RUNNER_ENABLED`. When either is off, those merge requests take Manual Mode, the normal `tfc apply` flow. See Auto Mode."},
 }
 
 func init() {

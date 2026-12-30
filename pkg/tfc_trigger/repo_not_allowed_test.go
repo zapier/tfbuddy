@@ -22,10 +22,12 @@ const (
 
 type declineJobStatus struct{ name, status string }
 
+func (s declineJobStatus) GetID() int            { return 1 }
 func (s declineJobStatus) GetName() string       { return s.name }
 func (s declineJobStatus) GetStatus() string     { return s.status }
 func (s declineJobStatus) GetPipelineID() int    { return 900 }
 func (s declineJobStatus) GetAllowFailure() bool { return false }
+func (s declineJobStatus) GetAuthor() string     { return "tfbuddy" }
 
 // declineSuite sets up only what workspace discovery reads, unlike
 // InitTestSuite. Any clone, TFC call or other VCS write the test doesn't

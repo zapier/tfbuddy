@@ -16,31 +16,51 @@ const LockBucket = "RUNNER_LOCKS"
 
 // Lock records which merge request holds a runner workspace.
 type Lock struct {
-	// Holder is "mr:<project>!<iid>" for a merge request.
+	// Holder distinguishes an MR's apply lock from its exclusive no-change merge.
 	Holder          string    `json:"holder"`
 	Project         string    `json:"project,omitempty"`
 	MergeRequestIID int       `json:"merge_request_iid,omitempty"`
 	CommitSHA       string    `json:"commit_sha,omitempty"`
 	AcquiredAt      time.Time `json:"acquired_at"`
+	// Attempt names the TFBuddy attempt of the merge request, an apply or a
+	// merge, that took the lock or last relied on it. An attempt that took
+	// a lock and then gives up releases it only while it is still its own,
+	// so it never frees a lock another attempt of the same merge request
+	// still needs.
+	Attempt string `json:"attempt,omitempty"`
 }
 
-// MRHolder is the Holder of a lock held by a merge request.
+// MRHolder is the holder of an apply lock, reusable by the MR's apply retries.
 func MRHolder(project string, iid int) string {
 	return fmt.Sprintf("mr:%s!%d", project, iid)
 }
 
-// IsMergeRequest reports whether a merge request holds the lock.
-func (l Lock) IsMergeRequest() bool {
-	return strings.HasPrefix(l.Holder, "mr:") && l.Project != "" && l.MergeRequestIID > 0
+// MergeHolder reserves a workspace exclusively for a no-change merge. Use a
+// distinct holder, not just a new JSON field: older workers must not mistake
+// the reservation for an apply lock they can reuse during a rolling upgrade.
+func MergeHolder(project string, iid int) string {
+	return fmt.Sprintf("merge:%s!%d", project, iid)
 }
 
-// LockStore keeps runner workspace locks. Create is atomic, and Delete only
-// removes the revision it read.
+func (l Lock) IsMergeReservation() bool {
+	return strings.HasPrefix(l.Holder, "merge:")
+}
+
+// IsMergeRequest reports whether a merge request holds the lock.
+func (l Lock) IsMergeRequest() bool {
+	return (strings.HasPrefix(l.Holder, "mr:") || l.IsMergeReservation()) && l.Project != "" && l.MergeRequestIID > 0
+}
+
+// LockStore keeps runner workspace locks. Create is atomic, and Update and
+// Delete only change the revision they read.
 type LockStore interface {
 	// Get returns nil when the workspace is free.
 	Get(org, workspace string) (*Lock, uint64, error)
 	// Create returns false when someone holds the workspace.
 	Create(org, workspace string, lock Lock) (bool, error)
+	// Update replaces the lock, and returns false if it changed or was
+	// released since revision.
+	Update(org, workspace string, lock Lock, revision uint64) (bool, error)
 	// Delete fails if the lock changed since revision.
 	Delete(org, workspace string, revision uint64) error
 }
@@ -114,6 +134,26 @@ func (s *natsLockStore) Create(org, workspace string, lock Lock) (bool, error) {
 	return true, nil
 }
 
+func (s *natsLockStore) Update(org, workspace string, lock Lock, revision uint64) (bool, error) {
+	key, err := lockKey(org, workspace)
+	if err != nil {
+		return false, err
+	}
+	b, err := json.Marshal(lock)
+	if err != nil {
+		return false, err
+	}
+	if _, err := s.kv.Update(key, b, revision); err != nil {
+		// The key's last revision is not revision: the lock changed or was
+		// released.
+		if errors.Is(err, nats.ErrKeyExists) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 func (s *natsLockStore) Delete(org, workspace string, revision uint64) error {
 	key, err := lockKey(org, workspace)
 	if err != nil {
@@ -133,6 +173,10 @@ func (s UnavailableLockStore) Get(string, string) (*Lock, uint64, error) {
 }
 
 func (s UnavailableLockStore) Create(string, string, Lock) (bool, error) {
+	return false, s.Err
+}
+
+func (s UnavailableLockStore) Update(string, string, Lock, uint64) (bool, error) {
 	return false, s.Err
 }
 

@@ -366,6 +366,62 @@ func TestStartPipelineApplyUsesApplyIdentity(t *testing.T) {
 	assert.Equal(t, "tfr/apply/42-0123456789ab-a1b2c3d4", apply.created[0].ref, "an apply runs on a branch pinned to the commit")
 }
 
+func TestStartPipelineAutoModeApplyCarriesTheClass(t *testing.T) {
+	gl := &fakeGitLab{}
+	apply := &fakeApplyAPI{}
+	req := validRequest()
+	req.Action = ActionApply
+	req.AutoMode = true
+	req.Class = "tags"
+
+	_, err := newTestClientWithApply(gl, apply, ActionApply).StartPipeline(context.Background(), req)
+	require.NoError(t, err)
+	require.Len(t, apply.created, 1)
+	assert.Contains(t, apply.created[0].vars, Variable{Key: "TFR_CLASS", Value: "tags"},
+		"the apply pipeline gets the class through the same apply path as `tfc apply`")
+}
+
+func TestStartPipelineRefusesAnAutoModePipelineWithoutAClass(t *testing.T) {
+	for _, action := range []string{ActionPlan, ActionApply} {
+		t.Run(action, func(t *testing.T) {
+			gl := &fakeGitLab{}
+			apply := &fakeApplyAPI{}
+			req := validRequest()
+			req.Action = action
+			req.AutoMode = true
+
+			_, err := newTestClientWithApply(gl, apply, action).StartPipeline(context.Background(), req)
+			require.ErrorContains(t, err, "needs a change class")
+			assert.Empty(t, gl.created)
+			assert.Empty(t, apply.created)
+			assert.Empty(t, gl.calls, "nothing is read or created for a refused request")
+		})
+	}
+}
+
+func TestCheckApprovedHead(t *testing.T) {
+	ok := &fakeGitLab{}
+	require.NoError(t, newTestClient(ok, ActionApply).CheckApprovedHead(context.Background(), "example/terraform", 42, testSHA))
+
+	for name, gl := range map[string]*fakeGitLab{
+		"not approved":   {notApproved: true},
+		"head moved":     {mrs: []MergeRequest{{State: "opened", SHA: strings.Repeat("f", 40), ProjectID: 123, SourceProjectID: 123, TargetBranch: "main"}}},
+		"other target":   {mrs: []MergeRequest{{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: "release"}}},
+		"merged already": {mrs: []MergeRequest{{State: "merged", SHA: testSHA, ProjectID: 123, SourceProjectID: 123, TargetBranch: "main"}}},
+		"from a fork":    {mrs: []MergeRequest{{State: "opened", SHA: testSHA, ProjectID: 123, SourceProjectID: 9, TargetBranch: "main"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := newTestClient(gl, ActionApply).CheckApprovedHead(context.Background(), "example/terraform", 42, testSHA)
+			require.ErrorIs(t, err, ErrRefused)
+		})
+	}
+
+	readErr := &fakeGitLab{approvedErr: errors.New("502 Bad Gateway")}
+	err := newTestClient(readErr, ActionApply).CheckApprovedHead(context.Background(), "example/terraform", 42, testSHA)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrRefused, "a read GitLab did not answer is not a refusal")
+}
+
 func TestStartPipelineApplyWithoutApplyIdentityIsRefused(t *testing.T) {
 	gl := &fakeGitLab{}
 	c := newTestClientWithApply(gl, nil, ActionApply)
@@ -819,6 +875,16 @@ func TestRouterWithRunnerModeOff(t *testing.T) {
 	_, err = r.StartPipeline(ctx, validRequest())
 	require.ErrorIs(t, err, ErrRunnerOff)
 	assert.Empty(t, gl.created)
+	require.ErrorIs(t, r.CheckApprovedHead(ctx, "example/terraform", 42, testSHA), ErrRunnerOff,
+		"nothing runner mode decides proceeds while it is off")
+}
+
+func TestRouterGuardedFiles(t *testing.T) {
+	settings := Settings{Enabled: true, AllWorkspaces: true, PipelineTimeout: time.Hour, GuardedPaths: DefaultGuardedPaths}
+	r := NewRouter(&fakeTFC{}, newTestClient(&fakeGitLab{}, ActionPlan), UnavailableLockStore{Err: errors.New("x")}, settings)
+	assert.Equal(t, []string{".gitlab-ci.yml", "scripts/tfr/plan.sh"},
+		r.GuardedFiles([]string{"services/a/tags.auto.tfvars.json", ".gitlab-ci.yml", "scripts/tfr/plan.sh"}))
+	assert.Empty(t, r.GuardedFiles([]string{"services/a/main.tf"}))
 }
 
 func TestGetRunTimeoutIsStable(t *testing.T) {

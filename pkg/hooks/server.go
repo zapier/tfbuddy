@@ -100,7 +100,7 @@ func StartServer(cfg config.Config) {
 	defer ghep.Close()
 
 	// Gitlab Run Events Processor
-	grsp := gitlab.NewRunStatusProcessor(cfg, gl, rs, gitlabTFC)
+	grsp := gitlab.NewRunStatusProcessor(cfg, gl, rs, gitlabTFC, gitlabGroupHandler)
 	defer grsp.Close()
 
 	if err := e.Start(":8080"); err != nil {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -25,26 +26,61 @@ import (
 var glExternalStageName = "external"
 
 type GitlabClient struct {
-	client    *gogitlab.Client
-	token     string
-	tokenUser string
-	cfg       config.Config
+	client      *gogitlab.Client
+	mergeClient *gogitlab.Client
+	token       string
+	tokenUser   string
+	cfg         config.Config
+
+	// currentUser caches the token's account, which does not change while
+	// TFBuddy runs. Only a successful read is cached, so a failed one is
+	// retried on the next call.
+	currentUserMu sync.Mutex
+	currentUser   *gogitlab.User
 }
 
 func (c *GitlabClient) SupportsAggregateAutoMerge() bool {
 	return true
 }
 
-func (c *GitlabClient) GetAuthenticatedAccountName(ctx context.Context) (string, error) {
+// authenticatedUser returns the account TFBuddy's token belongs to.
+func (c *GitlabClient) authenticatedUser(ctx context.Context) (*gogitlab.User, error) {
+	c.currentUserMu.Lock()
+	defer c.currentUserMu.Unlock()
+	if c.currentUser != nil {
+		return c.currentUser, nil
+	}
 	user, err := backoff.RetryWithData(func() (*gogitlab.User, error) {
 		user, resp, err := c.client.Users.CurrentUser(gogitlab.WithContext(ctx))
 		return user, permanentError(resp, err)
 	}, createBackOffWithRetries(ctx))
 	if err != nil {
+		return nil, err
+	}
+	if user == nil || user.Username == "" {
+		return nil, errors.New("GitLab returned no username for TFBuddy's token")
+	}
+	c.currentUser = user
+	return user, nil
+}
+
+func (c *GitlabClient) GetAuthenticatedAccountName(ctx context.Context) (string, error) {
+	user, err := c.authenticatedUser(ctx)
+	if err != nil {
 		return "", err
 	}
 	if user.Name != "" {
 		return user.Name, nil
+	}
+	return user.Username, nil
+}
+
+// GetAuthenticatedUsername returns the username of TFBuddy's GitLab account,
+// which GitLab records as the author of every commit status TFBuddy posts.
+func (c *GitlabClient) GetAuthenticatedUsername(ctx context.Context) (string, error) {
+	user, err := c.authenticatedUser(ctx)
+	if err != nil {
+		return "", err
 	}
 	return user.Username, nil
 }
@@ -83,8 +119,21 @@ func NewGitlabClient(cfg config.Config) *GitlabClient {
 		log.Fatal().Msgf("Failed to create client: %v", err)
 	}
 
-	return &GitlabClient{client: glClient, token: token, tokenUser: tokenUser, cfg: cfg}
+	mergeClient, err := newMergeClient(token, glClient)
+	if err != nil {
+		log.Fatal().Msgf("Failed to create merge client: %v", err)
+	}
+	return &GitlabClient{client: glClient, mergeClient: mergeClient, token: token, tokenUser: tokenUser, cfg: cfg}
 }
+
+// The SDK retries 5xx by default. Use a separate client for pinned merges;
+// WithRequestRetry in this SDK drops the configured HTTP client. Do not
+// follow redirects that could replay the PUT against a second endpoint.
+func newMergeClient(token string, primary *gogitlab.Client) (*gogitlab.Client, error) {
+	return gogitlab.NewClient(token, gogitlab.WithBaseURL(primary.BaseURL().String()), gogitlab.WithoutRetries(),
+		gogitlab.WithHTTPClient(&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}))
+}
+
 func (c *GitlabClient) ResolveMergeRequestDiscussion(ctx context.Context, projectWithNamespace string, mrIID int, discussionID string) error {
 	_, span := otel.Tracer("TFC").Start(ctx, "ResolveMergeRequestDiscussion")
 	defer span.End()
@@ -267,19 +316,20 @@ func (c *GitlabClient) MergeMR(ctx context.Context, mrIID int, project string) e
 func (c *GitlabClient) MergeMRAtSHA(ctx context.Context, mrIID int, project, expectedSHA string) error {
 	_, span := otel.Tracer("TFC").Start(ctx, "MergeMRAtSHA")
 	defer span.End()
-	return backoff.Retry(func() error {
-		_, resp, err := c.client.MergeRequests.AcceptMergeRequest(project, mrIID, &gogitlab.AcceptMergeRequestOptions{
-			MergeWhenPipelineSucceeds: ptr(true),
-			SHA:                       &expectedSHA,
-		}, gogitlab.WithContext(ctx))
-		if resp == nil {
-			if err == nil {
-				return errors.New("GitLab merge response was nil")
-			}
-			return err
-		}
+	// Never retry an ambiguous merge here or in the HTTP client: a refusal
+	// on the second request does not prove the first wasn't scheduled. The
+	// no-change merge releases its reservations on ErrPermanent only.
+	_, resp, err := c.mergeClient.MergeRequests.AcceptMergeRequest(project, mrIID, &gogitlab.AcceptMergeRequestOptions{
+		MergeWhenPipelineSucceeds: ptr(true),
+		SHA:                       &expectedSHA,
+	}, gogitlab.WithContext(ctx))
+	if resp == nil && err == nil {
+		return errors.New("GitLab merge response was nil")
+	}
+	if resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout {
 		return utils.CreatePermanentHTTPError(resp.StatusCode, err)
-	}, createBackOffWithRetries(ctx))
+	}
+	return err
 }
 
 // GetOldRunUrls crawls MR discussion threads authored by the bot, collects
@@ -756,6 +806,15 @@ type GitlabMRApproval struct {
 func (gm *GitlabMRApproval) IsApproved() bool {
 	return gm.Approved
 }
+func (gm *GitlabMRApproval) GetApprovers() []string {
+	var approvers []string
+	for _, a := range gm.ApprovedBy {
+		if a != nil && a.User != nil && a.User.Username != "" {
+			approvers = append(approvers, a.User.Username)
+		}
+	}
+	return approvers
+}
 func (g *GitlabClient) GetMergeRequestApprovals(ctx context.Context, mrIID int, project string) (vcs.MRApproved, error) {
 	_, span := otel.Tracer("TFC").Start(ctx, "GetMergeRequestApprovals")
 	defer span.End()
@@ -776,6 +835,9 @@ type GitlabPipeline struct {
 
 func (gP *GitlabPipeline) GetSource() string {
 	return gP.Source
+}
+func (gP *GitlabPipeline) GetRef() string {
+	return gP.Ref
 }
 func (gP *GitlabPipeline) GetID() int {
 	return gP.ID
@@ -844,6 +906,9 @@ type GitlabProjectSettings struct {
 func (gP *GitlabProjectSettings) OnlyAllowMergeIfPipelineSucceeds() bool {
 	return gP.Project.OnlyAllowMergeIfPipelineSucceeds
 }
+func (gP *GitlabProjectSettings) GetDefaultBranch() string {
+	return gP.Project.DefaultBranch
+}
 
 func (g *GitlabClient) GetProjectSettings(ctx context.Context, project string) (vcs.ProjectSettings, error) {
 	_, span := otel.Tracer("TFC").Start(ctx, "GetProjectSettings")
@@ -862,6 +927,9 @@ type GitlabCommitJobStatus struct {
 	*gogitlab.CommitStatus
 }
 
+func (gS *GitlabCommitJobStatus) GetID() int {
+	return gS.ID
+}
 func (gS *GitlabCommitJobStatus) GetName() string {
 	return gS.Name
 }
@@ -873,6 +941,9 @@ func (gS *GitlabCommitJobStatus) GetPipelineID() int {
 }
 func (gS *GitlabCommitJobStatus) GetAllowFailure() bool {
 	return gS.AllowFailure
+}
+func (gS *GitlabCommitJobStatus) GetAuthor() string {
+	return gS.Author.Username
 }
 
 // GetCommitJobStatuses returns the latest status per job name for a commit,

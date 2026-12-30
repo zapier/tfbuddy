@@ -104,11 +104,35 @@ type TFCTrigger struct {
 	runstream runstream.StreamClient
 
 	runnerFiles runnerFilesCheck
+	// lockAttempt names this trigger in the runner locks it takes or relies
+	// on. It is set on first use.
+	lockAttempt string
+	// defaultConfig is the default branch's Auto Mode config, once read.
+	defaultConfig *defaultBranchConfig
+	// mrChanges is the snapshot of the MR's diff, checked to be the
+	// trigger's commit's, that decides its class. workspacesFromChanges is
+	// set when the trigger's workspaces were found from it.
+	mrChanges             *vcs.MRChanges
+	workspacesFromChanges bool
 	// discovered is set once workspace discovery has read the project's
 	// .tfbuddy.yaml and finished without an error. Discovery also returns no
 	// workspaces, without an error, for an automatic event in a project with
 	// no readable .tfbuddy.yaml; this tells the two apart.
 	discovered bool
+	// replanner asks for the Manual Mode re-plan of an Auto Mode MR whose
+	// class check fails.
+	replanner ManualModeReplanner
+	// autoModeConfig is the Auto Mode config resolveAutoMode read for an
+	// Auto Mode author's MR, and fellBack whether that MR is in Manual Mode
+	// for good.
+	autoModeConfig *AutoModeConfig
+	fellBack       bool
+}
+
+// SetManualModeReplanner sets what asks for the Manual Mode re-plan of an Auto
+// Mode MR that falls back.
+func (t *TFCTrigger) SetManualModeReplanner(r ManualModeReplanner) {
+	t.replanner = r
 }
 
 type TFCTriggerOptions struct {
@@ -134,6 +158,26 @@ type TFCTriggerOptions struct {
 	TFVersion         string `short:"v" long:"tf_version" description:"A specific terraform version to use" required:"false"`
 	Target            string `short:"t" long:"target" description:"A specific terraform target to use" required:"false"`
 	AllowEmptyRun     bool   `short:"e" long:"allow_empty_run" description:"A specific terraform AllowEmptyRun" required:"false"`
+
+	// AutoMode marks a merge request whose author runs in Auto Mode,
+	// AutoModeAuthor is that author, ChangeClass is its change class, which
+	// every runner pipeline of the MR gets as TFR_CLASS, ClassWorkspaces
+	// the workspaces whose plans decide TFR/class, and MergeOnly whether the
+	// class is merge-only, so that Auto Mode never applies it. TFBuddy sets
+	// all five from the default branch's .tfbuddy.yaml; they have no flags,
+	// so no comment can set them.
+	AutoMode        bool
+	AutoModeAuthor  string
+	ChangeClass     string
+	ClassWorkspaces []string
+	MergeOnly       bool
+	// ClassPlan marks an Auto Mode plan of every affected workspace: its runs
+	// decide TFR/class.
+	ClassPlan bool
+	// AutoModeApproval marks an apply that an Auto Mode approval started. It
+	// must run in Auto Mode or not at all: the trigger decides the mode again,
+	// and refuses the apply when the MR no longer fits a class.
+	AutoModeApproval bool
 }
 
 func NewTFCTriggerConfig(opts *TFCTriggerOptions) (*TFCTriggerOptions, error) {
@@ -541,6 +585,34 @@ func (t *TFCTrigger) getTriggeredWorkspacesForRequest(ctx context.Context, mr vc
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get a list of modified files. %w", err)
 	}
+	return t.getTriggeredWorkspacesForFiles(ctx, mr, mrModifiedFiles, forCleanup)
+}
+
+// getTriggeredWorkspacesForRun is getTriggeredWorkspacesForRequest for a plan
+// or an apply, whose mode Auto Mode may decide. For an MR whose class it may
+// decide, the workspaces come from the same checked snapshot of the MR's diff
+// that decides the class (autoModeChanges): a diff GitLab has not updated
+// for the commit yet would name another commit's workspaces.
+func (t *TFCTrigger) getTriggeredWorkspacesForRun(ctx context.Context, mr vcs.DetailedMR) ([]*TFCWorkspace, []*TFCWorkspace, error) {
+	if !t.autoModeCandidate(ctx, mr) {
+		return t.getTriggeredWorkspacesForRequest(ctx, mr, false)
+	}
+	ctx, span := otel.Tracer(t.tracerName()).Start(ctx, "getTriggeredWorkspacesForRun")
+	defer span.End()
+
+	mrc, err := t.autoModeChanges(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	triggered, affected, err := t.getTriggeredWorkspacesForFiles(ctx, mr, mrc.Paths(), false)
+	if err != nil {
+		return nil, nil, err
+	}
+	t.workspacesFromChanges = true
+	return triggered, affected, nil
+}
+
+func (t *TFCTrigger) getTriggeredWorkspacesForFiles(ctx context.Context, mr vcs.MR, mrModifiedFiles []string, forCleanup bool) ([]*TFCWorkspace, []*TFCWorkspace, error) {
 	log.Debug().Str("project", t.GetProjectNameWithNamespace()).Int("mergeRequestID", mr.GetInternalID()).Strs("modifiedFiles", mrModifiedFiles).Msg("modified files")
 	discoverRefs := func() []string {
 		refs := []string{mr.GetSourceBranch()}
@@ -616,6 +688,10 @@ func (t *TFCTrigger) beginAutoMergeApply(workspaces []*TFCWorkspace) error {
 		case t.cfg.AutoMergeSequence > 0:
 			t.cfg.AutoMergeGeneration = fmt.Sprintf("gitlab-note-%d", t.cfg.AutoMergeSequence)
 		default:
+			if t.cfg.AutoMode {
+				// Auto Mode must merge what it applies.
+				return errors.New("an Auto Mode apply needs auto-merge, and this apply has no stable GitLab delivery or note ID")
+			}
 			log.Warn().Msg("auto-merge disabled for apply without a stable GitLab delivery or note ID")
 			return nil
 		}
@@ -653,7 +729,13 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 	if err != nil {
 		return nil, fmt.Errorf("could not read MergeRequest data from VCS API: %w", err)
 	}
-	triggeredWorkspaces, affectedWorkspaces, err := t.getTriggeredWorkspacesForRequest(ctx, mr, false)
+	if t.cfg.AutoModeApproval && !strings.EqualFold(mr.GetHeadSHA(), t.GetCommitSHA()) {
+		// The MR moved on after its approval was checked. The approval and
+		// the gates were for another commit, so nothing runs.
+		return nil, utils.CreatePermanentError(fmt.Errorf("refusing the apply an approval started: it is for commit %s, but the MR's head is now %s",
+			shortSHA(t.GetCommitSHA()), shortSHA(mr.GetHeadSHA())))
+	}
+	triggeredWorkspaces, affectedWorkspaces, err := t.getTriggeredWorkspacesForRun(ctx, mr)
 	if err != nil {
 		return nil, fmt.Errorf("could not read triggered workspaces. %w", err)
 	}
@@ -668,10 +750,51 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 		return &TriggeredTFCWorkspaces{}, nil
 	}
 
+	if err := t.resolveAutoMode(ctx, mr, triggeredWorkspaces, affectedWorkspaces); err != nil {
+		t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed,
+			fmt.Sprintf("could not decide whether this MR runs in Auto Mode: %v", err))
+		return nil, fmt.Errorf("could not decide whether this MR runs in Auto Mode: %w", err)
+	}
+	if t.cfg.AutoModeApproval && (!t.cfg.AutoMode || t.GetAction() != ApplyAction) {
+		// The approval handler decided that the MR runs in Auto Mode, but this
+		// decision, made again just now, did not. An approval is not a person
+		// asking for a Manual Mode apply, so nothing runs.
+		err := errors.New("refusing the apply an approval started: the MR does not run in Auto Mode")
+		t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed, err.Error())
+		return nil, utils.CreatePermanentError(err)
+	}
+	if t.fellBack && t.GetAction() == ApplyAction {
+		// The approvals are for the MR's head. With an automation author,
+		// an older commit may be one nobody approved, or a newer push may
+		// have reset the approvals since.
+		if head := mr.GetHeadSHA(); !strings.EqualFold(head, t.GetCommitSHA()) {
+			err := utils.CreatePermanentError(fmt.Errorf("refusing `tfc apply` of commit %s: the MR's head is now %s. Review the new commit and comment `tfc apply` again",
+				shortSHA(t.GetCommitSHA()), shortSHA(head)))
+			t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed, "refused: the MR's head moved on")
+			return nil, err
+		}
+		if err := t.requirePersonApproval(ctx); err != nil {
+			t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed,
+				"refused: a fallen-back Auto Mode MR needs a person's approval")
+			return nil, err
+		}
+	}
+	if t.cfg.AutoMode && t.GetAction() == ApplyAction && !autoMergeEligible(t.appCfg, affectedWorkspaces) {
+		// Auto Mode must merge what it applies, or live state stays ahead of the
+		// target branch with nobody watching. The MR falls back to Manual
+		// Mode, so a retry is a Manual Mode apply that needs a person's
+		// approval, and not this same refusal.
+		err := errors.New("refusing an Auto Mode apply: auto-merge must be enabled, and every affected workspace must use mode apply-before-merge with autoMerge enabled")
+		t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed, err.Error())
+		t.fallBackOnUnstartedAutoModeApply(ctx, autoMergeOffReason)
+		return nil, utils.CreatePermanentError(err)
+	}
+
 	repo, err := t.cloneGitRepo(ctx, mr)
 	if err != nil {
 		t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed,
 			fmt.Sprintf("could not clone the repository: %v", err))
+		t.fallBackOnUnstartedAutoModeApply(ctx, "TFBuddy could not clone the repository")
 		return nil, err
 	}
 	defer func() {
@@ -681,24 +804,158 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 	}()
 
 	blocked, err := t.getModifiedWorkspacesOnTargetBranch(ctx, mr, repo, triggeredWorkspaces)
+	if err != nil && t.cfg.AutoMode {
+		// Auto Mode has nobody reading a warning, so a divergence check that
+		// cannot run blocks every workspace instead. For a plan that is a
+		// failed class check. An apply that cannot start sends no run event
+		// to fall back on, so it falls back here: a retry is then a Manual
+		// Mode apply, which needs a person's approval.
+		t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed,
+			"blocked: could not check the target branch for changes to workspace paths")
+		if ferr := t.fallBackToManualMode(ctx, "TFBuddy could not check the target branch for changes to workspace paths", true); ferr != nil {
+			log.Error().Err(ferr).Msg("could not fall back to Manual Mode")
+		}
+		return nil, utils.CreatePermanentError(fmt.Errorf("could not check the target branch for an Auto Mode MR: %w", err))
+	}
 	if err != nil {
 		if err := t.postUpdate(ctx, MRCommentTargetBranchEvalFailed); err != nil {
 			log.Error().Err(err).Msg("could not update MR with message")
 		}
 	}
 
+	if t.cfg.AutoModeApproval {
+		// An approved MR whose class plans all passed without changes has
+		// nothing to apply: it is merged instead.
+		recheck := func(ctx context.Context) (map[string]struct{}, error) {
+			return t.getModifiedWorkspacesOnTargetBranch(ctx, mr, repo, triggeredWorkspaces)
+		}
+		if merged, err := t.mergeUnchangedAutoModeMR(ctx, affectedWorkspaces, blocked, recheck); merged || err != nil {
+			return &TriggeredTFCWorkspaces{Errored: []*ErroredWorkspace{}, Executed: []string{}}, err
+		}
+	}
+	if t.cfg.AutoMode && t.cfg.MergeOnly && t.GetAction() == ApplyAction {
+		// Auto Mode never applies a merge-only class: an approval only
+		// merges an MR with nothing to apply, and a `tfc apply` comment
+		// takes the MR over before it gets here. Whatever got here instead
+		// puts the MR in Manual Mode, where a person reviews and applies it.
+		return nil, t.refuseMergeOnlyApply(ctx, triggeredWorkspaces)
+	}
+
 	if err := t.ensureAutoMergeState(affectedWorkspaces); err != nil {
 		t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed,
 			fmt.Sprintf("could not initialize auto-merge state: %v", err))
+		t.fallBackOnUnstartedAutoModeApply(ctx, "TFBuddy could not initialize its auto-merge state")
 		return nil, fmt.Errorf("could not initialize auto-merge state: %w", err)
 	}
 	if err := t.beginAutoMergeApply(triggeredWorkspaces); err != nil {
 		t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed,
 			fmt.Sprintf("could not initialize apply generation: %v", err))
+		t.fallBackOnUnstartedAutoModeApply(ctx, "TFBuddy could not initialize its apply generation")
 		return nil, fmt.Errorf("could not initialize apply generation: %w", err)
 	}
 
-	return t.dispatchWorkspaces(ctx, triggeredWorkspaces, blocked, mr, repo), nil
+	classPlan := t.cfg.AutoMode && t.GetAction() == PlanAction && t.GetWorkspace() == ""
+	classPlansStarted := false
+	if classPlan {
+		// Every class workspace is pending until its run reports, so a plan
+		// that is still running keeps TFR/class pending, and one that never
+		// starts fails it below. A redelivery of this trigger keeps the
+		// plans it began: its dispatch claims start no new run, so the runs
+		// registered so far are the ones that count.
+		started, err := t.runstream.BeginClassPlans(t.classPlanRef(), t.cfg.ChangeClass, t.cfg.ClassWorkspaces, t.dispatchTrigger())
+		if err != nil {
+			t.postWorkspaceStatusForAll(ctx, triggeredWorkspaces, vcs.CommitStateFailed,
+				fmt.Sprintf("could not initialize the class plans: %v", err))
+			return nil, fmt.Errorf("could not initialize the class plans: %w", err)
+		}
+		t.cfg.ClassPlan = true
+		classPlansStarted = started
+		if started {
+			t.postClassStatus(ctx, vcs.CommitStatePending, fmt.Sprintf("class %s: waiting for plans", t.cfg.ChangeClass))
+		}
+	}
+
+	status, dispatchErr := t.dispatchWorkspaces(ctx, triggeredWorkspaces, blocked, mr, repo)
+	if t.cfg.AutoMode && t.GetAction() == ApplyAction && len(status.Errored) > 0 {
+		// A workspace whose apply never started sends no run event, so no
+		// run event can put the MR in Manual Mode for it. Without this, a
+		// retry would be another Auto Mode apply.
+		names := make([]string, 0, len(status.Errored))
+		for _, ws := range status.Errored {
+			names = append(names, "`"+ws.Name+"`")
+		}
+		if err := t.fallBackToManualMode(ctx, fmt.Sprintf("its apply of %s could not be started", strings.Join(names, ", ")), true); err != nil {
+			log.Error().Err(err).Msg("could not fall back to Manual Mode")
+		}
+	}
+	if classPlan {
+		// A workspace that did not plan never counts as a clean one, and no
+		// run event will arrive for it to fail the class later.
+		notPlanned, finished := t.recordUnplannedWorkspaces(status)
+		if len(notPlanned) > 0 {
+			if err := t.fallBackToManualMode(ctx, fmt.Sprintf("%s did not plan", strings.Join(notPlanned, ", ")), true); err != nil {
+				log.Error().Err(err).Msg("could not fall back to Manual Mode")
+			}
+		}
+		if finished == nil && !classPlansStarted {
+			// A redelivery: its first delivery may have finished the class
+			// without reporting it, and no run event will come to report it.
+			// (A delivery that also recorded its fallback is planned in
+			// Manual Mode instead, which sets TFR/class to skipped.)
+			state, err := t.runstream.GetClassPlans(t.classPlanRef())
+			switch {
+			case errors.Is(err, runstream.ErrClassPlansNotFound):
+			case err != nil:
+				return status, fmt.Errorf("could not read the class plans: %w", err)
+			case state.Finished && !state.Reported:
+				finished = state
+			}
+		}
+		if finished != nil {
+			if err := ReportClassPlans(ctx, t.gl, t.runstream, finished, t.cfg.MergeOnly); err != nil {
+				// The redelivery reports the finished class.
+				return status, fmt.Errorf("could not report the class plans: %w", err)
+			}
+		}
+	}
+	return status, dispatchErr
+}
+
+// refuseMergeOnlyApply refuses an Auto Mode apply of a merge-only class and
+// puts the MR in Manual Mode. Its plans carried TFR_CLASS, so the head is
+// planned again without it. It returns the permanent error the apply ends
+// with.
+func (t *TFCTrigger) refuseMergeOnlyApply(ctx context.Context, workspaces []*TFCWorkspace) error {
+	class := t.cfg.ChangeClass
+	reason := fmt.Sprintf("class %s is merge-only, and the class plans of commit %s do not show that it has nothing to apply", class, shortSHA(t.GetCommitSHA()))
+	state, err := t.runstream.GetClassPlans(t.classPlanRef())
+	if err == nil && state.Class == class && state.Finished && state.Passed() && !state.NoChanges() {
+		reason = MergeOnlyChangesReason(class, state.ChangedWorkspaces())
+	}
+	t.postWorkspaceStatusForAll(ctx, workspaces, vcs.CommitStateFailed, "refused: Auto Mode never applies a merge-only class")
+	if ferr := t.fallBackToManualMode(ctx, reason, true); ferr != nil {
+		log.Error().Err(ferr).Str("project", t.GetProjectNameWithNamespace()).Int("mergeRequestID", t.GetMergeRequestIID()).
+			Msg("could not fall back to Manual Mode")
+	}
+	return utils.CreatePermanentError(fmt.Errorf("refusing an Auto Mode apply: %s, and Auto Mode never applies a merge-only class", reason))
+}
+
+// autoMergeOffReason is the Manual Mode reason of an MR whose Auto Mode apply
+// was refused because auto-merge is not enabled for it.
+const autoMergeOffReason = "Auto Mode could not merge what it applies: auto-merge is off, or an affected workspace does not use mode apply-before-merge with autoMerge enabled"
+
+// fallBackOnUnstartedAutoModeApply puts the MR in Manual Mode when an Auto
+// Mode apply stops before it starts any workspace's apply. No run event will
+// come to fall back on, so a retry would otherwise be another Auto Mode
+// apply without a person's approval.
+func (t *TFCTrigger) fallBackOnUnstartedAutoModeApply(ctx context.Context, reason string) {
+	if !t.cfg.AutoMode || t.GetAction() != ApplyAction {
+		return
+	}
+	if err := t.fallBackToManualMode(ctx, reason, true); err != nil {
+		log.Error().Err(err).Str("project", t.GetProjectNameWithNamespace()).Int("mergeRequestID", t.GetMergeRequestIID()).
+			Msg("could not fall back to Manual Mode")
+	}
 }
 
 // SkipTFCEvents discovers the same workspaces TriggerTFCEvents would trigger
@@ -917,7 +1174,7 @@ func (t *TFCTrigger) postWorkspaceStatus(ctx context.Context, ws *TFCWorkspace, 
 	}
 }
 
-func (t *TFCTrigger) dispatchWorkspaces(ctx context.Context, workspaces []*TFCWorkspace, blocked map[string]struct{}, mr vcs.DetailedMR, repo vcs.GitRepo) *TriggeredTFCWorkspaces {
+func (t *TFCTrigger) dispatchWorkspaces(ctx context.Context, workspaces []*TFCWorkspace, blocked map[string]struct{}, mr vcs.DetailedMR, repo vcs.GitRepo) (*TriggeredTFCWorkspaces, error) {
 	status := &TriggeredTFCWorkspaces{
 		Errored:  make([]*ErroredWorkspace, 0),
 		Executed: make([]string, 0),
@@ -945,6 +1202,11 @@ func (t *TFCTrigger) dispatchWorkspaces(ctx context.Context, workspaces []*TFCWo
 			continue
 		}
 		if err := t.triggerRunForWorkspace(ctx, ws, mr, repo.GetLocalDirectory()); err != nil {
+			if errors.Is(err, errMergeReserved) {
+				// This MR is already merging. Refuse the competing command
+				// without overwriting the merge's statuses or forcing a replan.
+				return status, err
+			}
 			log.Error().Err(err).Str("ws", ws.Name).Msg("could not trigger Run for Workspace")
 			runnerHandled := isRunnerDispatchError(err)
 			err = fmt.Errorf("could not trigger Run for Workspace. %w", err)
@@ -956,7 +1218,7 @@ func (t *TFCTrigger) dispatchWorkspaces(ctx context.Context, workspaces []*TFCWo
 		}
 		status.Executed = append(status.Executed, ws.Name)
 	}
-	return status
+	return status, nil
 }
 
 func (t *TFCTrigger) TriggerCleanupEvent(ctx context.Context) error {
@@ -967,7 +1229,15 @@ func (t *TFCTrigger) TriggerCleanupEvent(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("could not read MergeRequest data from VCS API: %w", err)
 	}
+	if t.GetVcsProvider() == "gitlab" {
+		// A delayed close webhook can arrive after a reopen. Do not release
+		// the new attempt's locks while the MR is open.
+		if state := mr.GetState(); state != "merged" && state != "closed" {
+			return nil
+		}
+	}
 	t.recordAutoMergeResult(mr)
+	t.forgetAutoModeState(mr)
 	triggeredWorkspaces, _, err := t.getTriggeredWorkspacesForRequest(ctx, mr, true)
 	if err != nil {
 		return fmt.Errorf("could not determine workspaces for merge cleanup. %w", err)
@@ -1040,6 +1310,18 @@ func (t *TFCTrigger) TriggerCleanupEvent(ctx context.Context) error {
 		return fmt.Errorf("could not create MR discussion thread for TFC run status updates. %w", err)
 	}
 	return nil
+}
+
+// forgetAutoModeState drops a merged MR's Auto Mode state. A closed MR keeps
+// it: reopening it must not bring Auto Mode back.
+func (t *TFCTrigger) forgetAutoModeState(mr vcs.DetailedMR) {
+	if !t.appCfg.AutoModeEnabled || t.GetVcsProvider() != "gitlab" || mr.GetState() != "merged" {
+		return
+	}
+	if err := t.runstream.DeleteAutoModeMRState(t.autoModeRef()); err != nil {
+		log.Warn().Err(err).Str("project", t.GetProjectNameWithNamespace()).Int("mergeRequestID", t.GetMergeRequestIID()).
+			Msg("could not delete a merged MR's Auto Mode state")
+	}
 }
 
 func (t *TFCTrigger) recordAutoMergeResult(mr vcs.DetailedMR) {
@@ -1167,6 +1449,13 @@ func (t *TFCTrigger) triggerRunForWorkspace(ctx context.Context, cfgWS *TFCWorks
 				return err
 			}
 		}
+	}
+	if t.cfg.AutoMode {
+		// resolveAutoMode puts only runner workspaces in a class. Nothing
+		// passes the class to Terraform Cloud, so an Auto Mode run there
+		// would get only the global policies.
+		return fmt.Errorf("refusing an Auto Mode %v of workspace %s outside runner mode: Auto Mode runs only in runner mode. %w",
+			t.GetAction(), cfgWS.Name, utils.ErrPermanent)
 	}
 
 	// retrieve TFC workspace details, so we can sanity check this request.
@@ -1356,6 +1645,11 @@ func (t *TFCTrigger) publishRunToStream(ctx context.Context, run *tfe.Run, cfgWS
 		AutoMergeGeneration:                  t.cfg.AutoMergeGeneration,
 		AutoMergeSequence:                    t.cfg.AutoMergeSequence,
 	}
+	if t.cfg.AutoMode {
+		rmd.ChangeClass = t.cfg.ChangeClass
+		rmd.ClassWorkspaces = t.cfg.ClassWorkspaces
+		rmd.MergeOnly = t.cfg.MergeOnly
+	}
 	//disable Auto Merge and log if the mode is not apply-before-merge
 	if cfgWS.Mode != "apply-before-merge" && cfgWS.AutoMerge {
 		log.Info().Str("RunID", run.ID).
@@ -1368,6 +1662,21 @@ func (t *TFCTrigger) publishRunToStream(ctx context.Context, run *tfe.Run, cfgWS
 			Str("Org", run.Workspace.Organization.Name).
 			Str("WS", run.Workspace.Name).Msg("auto-merge cannot be enabled since the feature is globally disabled")
 		rmd.AutoMerge = false
+	}
+	if t.cfg.ClassPlan && t.GetAction() == PlanAction {
+		rmd.ClassTrigger = t.dispatchTrigger()
+		// Before the metadata, so that the run's events, which wait for the
+		// metadata, always find the run registered.
+		err := t.runstream.RegisterClassPlanRun(t.classPlanRef(), run.Workspace.Name, run.ID, t.dispatchTrigger())
+		switch {
+		case errors.Is(err, runstream.ErrClassPlansSuperseded):
+			// Another trigger planned the commit again meanwhile; its own
+			// runs decide TFR/class.
+			log.Info().Str("RunID", run.ID).Str("WS", run.Workspace.Name).
+				Msg("class plans were begun again by another trigger; this run does not count")
+		case err != nil:
+			return fmt.Errorf("could not register the run for the class plans. %w", err)
+		}
 	}
 	// waitForTFRunMetadata reads this back before any run event is routed, so
 	// without it nothing will ever report on the run.
