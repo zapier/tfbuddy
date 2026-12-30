@@ -26,10 +26,11 @@ import (
 var glExternalStageName = "external"
 
 type GitlabClient struct {
-	client    *gogitlab.Client
-	token     string
-	tokenUser string
-	cfg       config.Config
+	client      *gogitlab.Client
+	mergeClient *gogitlab.Client
+	token       string
+	tokenUser   string
+	cfg         config.Config
 
 	// currentUser caches the token's account, which does not change while
 	// TFBuddy runs. Only a successful read is cached, so a failed one is
@@ -118,8 +119,21 @@ func NewGitlabClient(cfg config.Config) *GitlabClient {
 		log.Fatal().Msgf("Failed to create client: %v", err)
 	}
 
-	return &GitlabClient{client: glClient, token: token, tokenUser: tokenUser, cfg: cfg}
+	mergeClient, err := newMergeClient(token, glClient)
+	if err != nil {
+		log.Fatal().Msgf("Failed to create merge client: %v", err)
+	}
+	return &GitlabClient{client: glClient, mergeClient: mergeClient, token: token, tokenUser: tokenUser, cfg: cfg}
 }
+
+// The SDK retries 5xx by default. Use a separate client for pinned merges;
+// WithRequestRetry in this SDK drops the configured HTTP client. Do not
+// follow redirects that could replay the PUT against a second endpoint.
+func newMergeClient(token string, primary *gogitlab.Client) (*gogitlab.Client, error) {
+	return gogitlab.NewClient(token, gogitlab.WithBaseURL(primary.BaseURL().String()), gogitlab.WithoutRetries(),
+		gogitlab.WithHTTPClient(&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}))
+}
+
 func (c *GitlabClient) ResolveMergeRequestDiscussion(ctx context.Context, projectWithNamespace string, mrIID int, discussionID string) error {
 	_, span := otel.Tracer("TFC").Start(ctx, "ResolveMergeRequestDiscussion")
 	defer span.End()
@@ -302,19 +316,20 @@ func (c *GitlabClient) MergeMR(ctx context.Context, mrIID int, project string) e
 func (c *GitlabClient) MergeMRAtSHA(ctx context.Context, mrIID int, project, expectedSHA string) error {
 	_, span := otel.Tracer("TFC").Start(ctx, "MergeMRAtSHA")
 	defer span.End()
-	return backoff.Retry(func() error {
-		_, resp, err := c.client.MergeRequests.AcceptMergeRequest(project, mrIID, &gogitlab.AcceptMergeRequestOptions{
-			MergeWhenPipelineSucceeds: ptr(true),
-			SHA:                       &expectedSHA,
-		}, gogitlab.WithContext(ctx))
-		if resp == nil {
-			if err == nil {
-				return errors.New("GitLab merge response was nil")
-			}
-			return err
-		}
+	// Never retry an ambiguous merge here or in the HTTP client: a refusal
+	// on the second request does not prove the first wasn't scheduled. The
+	// no-change merge releases its reservations on ErrPermanent only.
+	_, resp, err := c.mergeClient.MergeRequests.AcceptMergeRequest(project, mrIID, &gogitlab.AcceptMergeRequestOptions{
+		MergeWhenPipelineSucceeds: ptr(true),
+		SHA:                       &expectedSHA,
+	}, gogitlab.WithContext(ctx))
+	if resp == nil && err == nil {
+		return errors.New("GitLab merge response was nil")
+	}
+	if resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout {
 		return utils.CreatePermanentHTTPError(resp.StatusCode, err)
-	}, createBackOffWithRetries(ctx))
+	}
+	return err
 }
 
 // GetOldRunUrls crawls MR discussion threads authored by the bot, collects

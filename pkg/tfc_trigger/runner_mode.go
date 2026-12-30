@@ -213,7 +213,12 @@ func (t *TFCTrigger) triggerRunnerRunForWorkspace(ctx context.Context, b runner.
 		return fail(t.runnerRefusal(cfgWS, err))
 	}
 	if t.GetAction() == ApplyAction {
-		if _, err := t.acquireRunnerLock(ctx, b.Locks(), cfgWS); err != nil {
+		if err := t.acquireRunnerLock(ctx, b.Locks(), cfgWS, forApply); err != nil {
+			if errors.Is(err, errMergeReserved) {
+				// The merge owns the skipped apply status. A competing comment
+				// must not turn it red and strand GitLab auto-merge.
+				return err
+			}
 			return fail(err)
 		}
 	}
@@ -312,63 +317,81 @@ func (t *TFCTrigger) setRunnerStatusForAction(ctx context.Context, ws *TFCWorksp
 	})
 }
 
-// A lock held by a merged or closed MR is stale. Anything unreadable refuses
-// the apply. It reports whether this call took the lock: false when the MR
-// already held it. A lock the MR already held is marked with this trigger's
-// attempt, so that the attempt that took it does not release it under this
-// one.
-func (t *TFCTrigger) acquireRunnerLock(ctx context.Context, locks runner.LockStore, ws *TFCWorkspace) (bool, error) {
-	me := runner.MRHolder(t.GetProjectNameWithNamespace(), t.GetMergeRequestIID())
+type runnerLockUse int
+
+const (
+	forApply runnerLockUse = iota
+	forMerge
+)
+
+var errMergeReserved = errors.New("this MR already holds a no-change merge reservation")
+
+// A merge must win an atomic Create on every workspace. Only an apply can
+// reuse an apply lock, even on the same MR and SHA. No attempt may reuse a
+// merge reservation: GitLab can merge long after the request returns.
+func (t *TFCTrigger) acquireRunnerLock(ctx context.Context, locks runner.LockStore, ws *TFCWorkspace, use runnerLockUse) error {
+	project, iid := t.GetProjectNameWithNamespace(), t.GetMergeRequestIID()
+	apply, merge := runner.MRHolder(project, iid), runner.MergeHolder(project, iid)
+	holder := apply
+	if use == forMerge {
+		holder = merge
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		held, revision, err := locks.Get(ws.Organization, ws.Name)
 		if err != nil {
-			return false, fmt.Errorf("could not read the runner lock, so not applying. %v. %w", err, utils.ErrPermanent)
+			return fmt.Errorf("could not read the runner lock, so not applying. %v. %w", err, utils.ErrPermanent)
 		}
 		if held == nil {
 			created, err := locks.Create(ws.Organization, ws.Name, runner.Lock{
-				Holder:          me,
-				Project:         t.GetProjectNameWithNamespace(),
-				MergeRequestIID: t.GetMergeRequestIID(),
+				Holder:          holder,
+				Project:         project,
+				MergeRequestIID: iid,
 				CommitSHA:       t.GetCommitSHA(),
 				AcquiredAt:      time.Now().UTC(),
 				Attempt:         t.runnerLockAttempt(),
 			})
 			if err != nil {
-				return false, fmt.Errorf("could not take the runner lock, so not applying. %v. %w", err, utils.ErrPermanent)
+				return fmt.Errorf("could not take the runner lock, so not applying. %v. %w", err, utils.ErrPermanent)
 			}
 			if created {
-				return true, nil
+				return nil
 			}
 			continue // someone took it in between; read it again
 		}
-		if held.Holder == me {
+		if held.Holder == merge {
+			return fmt.Errorf("%w on %s. Wait for the MR to merge or close. %w", errMergeReserved, ws.Name, utils.ErrPermanent)
+		}
+		if held.Holder == apply {
+			if use == forMerge {
+				return fmt.Errorf("an apply of this MR already holds the runner lock on %s. %w", ws.Name, utils.ErrPermanent)
+			}
 			relied := *held
 			relied.Attempt = t.runnerLockAttempt()
 			updated, err := locks.Update(ws.Organization, ws.Name, relied, revision)
 			if err != nil {
-				return false, fmt.Errorf("could not take the runner lock, so not applying. %v. %w", err, utils.ErrPermanent)
+				return fmt.Errorf("could not take the runner lock, so not applying. %v. %w", err, utils.ErrPermanent)
 			}
 			if updated {
-				return false, nil
+				return nil
 			}
 			continue // it changed or was released in between; read it again
 		}
 		if !held.IsMergeRequest() {
-			return false, fmt.Errorf("refusing to Apply changes: workspace %s is locked by %s. %w", ws.Name, held.Holder, utils.ErrPermanent)
+			return fmt.Errorf("refusing to Apply changes: workspace %s is locked by %s. %w", ws.Name, held.Holder, utils.ErrPermanent)
 		}
 		other, err := t.gl.GetMergeRequest(ctx, held.MergeRequestIID, held.Project)
 		if err != nil {
-			return false, fmt.Errorf("workspace is locked by another MR! %s!%d. %w", held.Project, held.MergeRequestIID, utils.ErrPermanent)
+			return fmt.Errorf("workspace is locked by another MR! %s!%d. %w", held.Project, held.MergeRequestIID, utils.ErrPermanent)
 		}
 		if state := other.GetState(); state != "merged" && state != "closed" {
-			return false, fmt.Errorf("workspace is locked by another MR! %s. %w", other.GetWebURL(), utils.ErrPermanent)
+			return fmt.Errorf("workspace is locked by another MR! %s. %w", other.GetWebURL(), utils.ErrPermanent)
 		}
 		log.Warn().Str("workspace", ws.Name).Str("holder", held.Holder).Msg("releasing stale runner lock of a merged/closed MR")
 		if err := locks.Delete(ws.Organization, ws.Name, revision); err != nil {
 			log.Warn().Err(err).Str("workspace", ws.Name).Msg("could not release stale runner lock; reading it again")
 		}
 	}
-	return false, fmt.Errorf("could not take the runner lock on %s: it kept changing. Retry the apply. %w", ws.Name, utils.ErrPermanent)
+	return fmt.Errorf("could not take the runner lock on %s: it kept changing. Retry the apply. %w", ws.Name, utils.ErrPermanent)
 }
 
 // runnerLockAttempt returns the attempt this trigger marks the runner locks
@@ -385,37 +408,31 @@ func (t *TFCTrigger) runnerLockAttempt() string {
 	return t.lockAttempt
 }
 
-// releaseOwnRunnerLock releases ws's runner lock only while it is still the
-// one this trigger took or last relied on. It reports whether it released it.
-func (t *TFCTrigger) releaseOwnRunnerLock(locks runner.LockStore, ws *TFCWorkspace) (bool, error) {
-	held, revision, err := locks.Get(ws.Organization, ws.Name)
-	if err != nil {
-		return false, err
-	}
-	if held == nil || held.Holder != runner.MRHolder(t.GetProjectNameWithNamespace(), t.GetMergeRequestIID()) ||
-		held.Attempt != t.runnerLockAttempt() {
-		return false, nil
-	}
-	if err := locks.Delete(ws.Organization, ws.Name, revision); err != nil {
-		return false, err
-	}
-	return true, nil
+func (t *TFCTrigger) ownsMergeReservation(held *runner.Lock) bool {
+	return held != nil && held.Holder == runner.MergeHolder(t.GetProjectNameWithNamespace(), t.GetMergeRequestIID()) &&
+		held.Attempt == t.runnerLockAttempt()
 }
 
-// runnerLocksNotOwn returns the first of workspaces whose runner lock is not
-// held by this trigger's attempt, or "" when this attempt holds every one.
-func (t *TFCTrigger) runnerLocksNotOwn(locks runner.LockStore, workspaces []*TFCWorkspace) (string, error) {
-	me := runner.MRHolder(t.GetProjectNameWithNamespace(), t.GetMergeRequestIID())
+// Rollback must never release another attempt's lock, even on this same MR.
+func (t *TFCTrigger) releaseMergeReservation(locks runner.LockStore, ws *TFCWorkspace) error {
+	held, revision, err := locks.Get(ws.Organization, ws.Name)
+	if err != nil || !t.ownsMergeReservation(held) {
+		return err
+	}
+	return locks.Delete(ws.Organization, ws.Name, revision)
+}
+
+func (t *TFCTrigger) checkMergeReservations(locks runner.LockStore, workspaces []*TFCWorkspace) error {
 	for _, ws := range workspaces {
 		held, _, err := locks.Get(ws.Organization, ws.Name)
 		if err != nil {
-			return "", err
+			return fmt.Errorf("could not read the runner locks, so this MR was not merged: %w", err)
 		}
-		if held == nil || held.Holder != me || held.Attempt != t.runnerLockAttempt() {
-			return ws.Name, nil
+		if !t.ownsMergeReservation(held) {
+			return fmt.Errorf("refusing to merge this MR without an apply: lost the merge reservation on %s", ws.Name)
 		}
 	}
-	return "", nil
+	return nil
 }
 
 func (t *TFCTrigger) releaseRunnerLock(locks runner.LockStore, ws *TFCWorkspace, mrIID int) (bool, error) {
@@ -423,7 +440,8 @@ func (t *TFCTrigger) releaseRunnerLock(locks runner.LockStore, ws *TFCWorkspace,
 	if err != nil {
 		return false, err
 	}
-	if held == nil || held.Holder != runner.MRHolder(t.GetProjectNameWithNamespace(), mrIID) {
+	project := t.GetProjectNameWithNamespace()
+	if held == nil || (held.Holder != runner.MRHolder(project, mrIID) && held.Holder != runner.MergeHolder(project, mrIID)) {
 		return false, nil
 	}
 	if err := locks.Delete(ws.Organization, ws.Name, revision); err != nil {
@@ -432,7 +450,8 @@ func (t *TFCTrigger) releaseRunnerLock(locks runner.LockStore, ws *TFCWorkspace,
 	return true, nil
 }
 
-// Like the Terraform Cloud unlock, this releases the lock whoever holds it.
+// A scheduled merge can still run after an unlock. Only terminal MR cleanup
+// or stale lock recovery can remove its reservation.
 func (t *TFCTrigger) unlockRunnerWorkspace(ctx context.Context, locks runner.LockStore, ws *TFCWorkspace, mr vcs.DetailedMR) error {
 	held, revision, err := locks.Get(ws.Organization, ws.Name)
 	if err != nil {
@@ -440,6 +459,9 @@ func (t *TFCTrigger) unlockRunnerWorkspace(ctx context.Context, locks runner.Loc
 	}
 	msg := fmt.Sprintf("Runner workspace `%s/%s` was not locked.", ws.Organization, ws.Name)
 	if held != nil {
+		if held.IsMergeReservation() {
+			return fmt.Errorf("cannot unlock %s: %s reserved it for a no-change merge. Wait for that MR to merge or close. %w", ws.Name, held.Holder, utils.ErrPermanent)
+		}
 		if err := locks.Delete(ws.Organization, ws.Name, revision); err != nil {
 			return fmt.Errorf("could not release the runner lock. %w", err)
 		}
@@ -466,6 +488,9 @@ func (t *TFCTrigger) checkRunnerLockForTFCApply(ctx context.Context, b runner.Ba
 	}
 	if held == nil || held.Holder == runner.MRHolder(t.GetProjectNameWithNamespace(), t.GetMergeRequestIID()) {
 		return nil
+	}
+	if held.Holder == runner.MergeHolder(t.GetProjectNameWithNamespace(), t.GetMergeRequestIID()) {
+		return fmt.Errorf("%w on %s. Wait for the MR to merge or close. %w", errMergeReserved, ws.Name, utils.ErrPermanent)
 	}
 	if !held.IsMergeRequest() {
 		return fmt.Errorf("refusing to Apply changes: workspace %s is locked in runner mode by %s. %w", ws.Name, held.Holder, utils.ErrPermanent)

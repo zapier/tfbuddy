@@ -16,7 +16,7 @@ const LockBucket = "RUNNER_LOCKS"
 
 // Lock records which merge request holds a runner workspace.
 type Lock struct {
-	// Holder is "mr:<project>!<iid>" for a merge request.
+	// Holder distinguishes an MR's apply lock from its exclusive no-change merge.
 	Holder          string    `json:"holder"`
 	Project         string    `json:"project,omitempty"`
 	MergeRequestIID int       `json:"merge_request_iid,omitempty"`
@@ -30,14 +30,25 @@ type Lock struct {
 	Attempt string `json:"attempt,omitempty"`
 }
 
-// MRHolder is the Holder of a lock held by a merge request.
+// MRHolder is the holder of an apply lock, reusable by the MR's apply retries.
 func MRHolder(project string, iid int) string {
 	return fmt.Sprintf("mr:%s!%d", project, iid)
 }
 
+// MergeHolder reserves a workspace exclusively for a no-change merge. Use a
+// distinct holder, not just a new JSON field: older workers must not mistake
+// the reservation for an apply lock they can reuse during a rolling upgrade.
+func MergeHolder(project string, iid int) string {
+	return fmt.Sprintf("merge:%s!%d", project, iid)
+}
+
+func (l Lock) IsMergeReservation() bool {
+	return strings.HasPrefix(l.Holder, "merge:")
+}
+
 // IsMergeRequest reports whether a merge request holds the lock.
 func (l Lock) IsMergeRequest() bool {
-	return strings.HasPrefix(l.Holder, "mr:") && l.Project != "" && l.MergeRequestIID > 0
+	return (strings.HasPrefix(l.Holder, "mr:") || l.IsMergeReservation()) && l.Project != "" && l.MergeRequestIID > 0
 }
 
 // LockStore keeps runner workspace locks. Create is atomic, and Update and

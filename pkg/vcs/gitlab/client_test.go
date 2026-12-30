@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/zapier/tfbuddy/pkg/mocks"
+	"github.com/zapier/tfbuddy/pkg/utils"
 	gogitlab "gitlab.com/gitlab-org/api/client-go"
 	"go.uber.org/mock/gomock"
 )
@@ -42,13 +43,35 @@ func TestMergeMRAtSHAPinsCommitAndUsesGitLabAutoMerge(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	api, err := gogitlab.NewClient("token", gogitlab.WithBaseURL(server.URL+"/api/v4"))
-	if err != nil {
+	client := newNoRetryTestClient(t, server)
+	if err := client.MergeMRAtSHA(context.Background(), 101, "example/project", expectedSHA); err != nil {
 		t.Fatal(err)
 	}
-	client := &GitlabClient{client: api}
-	if err := client.MergeMRAtSHA(context.Background(), 101, "zapier/tfbuddy", expectedSHA); err != nil {
-		t.Fatal(err)
+}
+
+func TestMergeMRAtSHAOnlyExplicitRefusalIsPermanent(t *testing.T) {
+	for _, code := range []int{0, http.StatusTemporaryRedirect, http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway, http.StatusMethodNotAllowed} {
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if requests.Add(1) > 1 {
+				// A retry might be rejected because the first request was accepted.
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			if code == 0 {
+				panic(http.ErrAbortHandler) // connection lost after receiving the request
+			}
+			if code == http.StatusTemporaryRedirect {
+				w.Header().Set("Location", "/redirected")
+			}
+			w.WriteHeader(code)
+		}))
+		client := newNoRetryTestClient(t, server)
+		err := client.MergeMRAtSHA(t.Context(), 101, "example/project", "commit-123")
+		server.Close()
+		if err == nil || errors.Is(err, utils.ErrPermanent) != (code == http.StatusMethodNotAllowed) || requests.Load() != 1 {
+			t.Errorf("response %d: got %v after %d requests, want one request and only 405 permanent", code, err, requests.Load())
+		}
 	}
 }
 
@@ -58,12 +81,20 @@ func newNoRetryTestClient(t *testing.T, server *httptest.Server) *GitlabClient {
 	t.Helper()
 	api, err := gogitlab.NewClient("token",
 		gogitlab.WithBaseURL(server.URL+"/api/v4"),
+		gogitlab.WithHTTPClient(server.Client()),
 		gogitlab.WithoutRetries(),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &GitlabClient{client: api}
+	mergeClient, err := newMergeClient("token", api)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if api.BaseURL().Host != server.Listener.Addr().String() || mergeClient.BaseURL().String() != api.BaseURL().String() {
+		t.Fatalf("unexpected test endpoints: %s, %s", api.BaseURL(), mergeClient.BaseURL())
+	}
+	return &GitlabClient{client: api, mergeClient: mergeClient}
 }
 
 func TestRetriesStopWhenContextIsCancelled(t *testing.T) {

@@ -875,7 +875,7 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 		}
 	}
 
-	status := t.dispatchWorkspaces(ctx, triggeredWorkspaces, blocked, mr, repo)
+	status, dispatchErr := t.dispatchWorkspaces(ctx, triggeredWorkspaces, blocked, mr, repo)
 	if t.cfg.AutoMode && t.GetAction() == ApplyAction && len(status.Errored) > 0 {
 		// A workspace whose apply never started sends no run event, so no
 		// run event can put the MR in Manual Mode for it. Without this, a
@@ -918,7 +918,7 @@ func (t *TFCTrigger) TriggerTFCEvents(ctx context.Context) (*TriggeredTFCWorkspa
 			}
 		}
 	}
-	return status, nil
+	return status, dispatchErr
 }
 
 // refuseMergeOnlyApply refuses an Auto Mode apply of a merge-only class and
@@ -1174,7 +1174,7 @@ func (t *TFCTrigger) postWorkspaceStatus(ctx context.Context, ws *TFCWorkspace, 
 	}
 }
 
-func (t *TFCTrigger) dispatchWorkspaces(ctx context.Context, workspaces []*TFCWorkspace, blocked map[string]struct{}, mr vcs.DetailedMR, repo vcs.GitRepo) *TriggeredTFCWorkspaces {
+func (t *TFCTrigger) dispatchWorkspaces(ctx context.Context, workspaces []*TFCWorkspace, blocked map[string]struct{}, mr vcs.DetailedMR, repo vcs.GitRepo) (*TriggeredTFCWorkspaces, error) {
 	status := &TriggeredTFCWorkspaces{
 		Errored:  make([]*ErroredWorkspace, 0),
 		Executed: make([]string, 0),
@@ -1202,6 +1202,11 @@ func (t *TFCTrigger) dispatchWorkspaces(ctx context.Context, workspaces []*TFCWo
 			continue
 		}
 		if err := t.triggerRunForWorkspace(ctx, ws, mr, repo.GetLocalDirectory()); err != nil {
+			if errors.Is(err, errMergeReserved) {
+				// This MR is already merging. Refuse the competing command
+				// without overwriting the merge's statuses or forcing a replan.
+				return status, err
+			}
 			log.Error().Err(err).Str("ws", ws.Name).Msg("could not trigger Run for Workspace")
 			runnerHandled := isRunnerDispatchError(err)
 			err = fmt.Errorf("could not trigger Run for Workspace. %w", err)
@@ -1213,7 +1218,7 @@ func (t *TFCTrigger) dispatchWorkspaces(ctx context.Context, workspaces []*TFCWo
 		}
 		status.Executed = append(status.Executed, ws.Name)
 	}
-	return status
+	return status, nil
 }
 
 func (t *TFCTrigger) TriggerCleanupEvent(ctx context.Context) error {
@@ -1223,6 +1228,13 @@ func (t *TFCTrigger) TriggerCleanupEvent(ctx context.Context) error {
 	mr, err := t.gl.GetMergeRequest(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace())
 	if err != nil {
 		return fmt.Errorf("could not read MergeRequest data from VCS API: %w", err)
+	}
+	if t.GetVcsProvider() == "gitlab" {
+		// A delayed close webhook can arrive after a reopen. Do not release
+		// the new attempt's locks while the MR is open.
+		if state := mr.GetState(); state != "merged" && state != "closed" {
+			return nil
+		}
 	}
 	t.recordAutoMergeResult(mr)
 	t.forgetAutoModeState(mr)

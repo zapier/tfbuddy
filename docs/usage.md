@@ -880,45 +880,35 @@ pipelines that would change nothing:
 3. The runner's apply check passes: the MR targets the default branch, GitLab
    says it is approved under all of its approval rules, and its head is the
    commit that was planned.
-4. TFBuddy takes each affected workspace's runner lock for the MR, as an
-   apply does, and holds it until the MR merges or closes. Another open MR
-   that holds a lock may have applied changes it has not merged yet, and its
-   divergence check has already run, so it would not see this merge. A lock
-   held by another open MR, or by automation, refuses the merge. Nothing was
-   applied, so the MR stays in Auto Mode: approve it again or comment
-   `tfc apply` once the lock is released. A refused merge releases the locks
-   it took, so it never holds a workspace another MR waits for. A lock the MR
-   already held, from an apply, stays held, and so does one that another
-   attempt of the MR, such as a `tfc apply` at the same time, relied on since
-   the merge took it: each lock names the attempt that took it or last
-   relied on it.
+4. TFBuddy reserves every affected workspace exclusively in `RUNNER_LOCKS`.
+   A lock held by another open MR or by automation blocks the merge. So does
+   an apply or another no-change merge of **this MR**, even on an earlier
+   commit: an apply may be running before its first status arrives. If TFBuddy
+   cannot reserve every workspace, it releases only the reservations this
+   attempt took. The MR stays in Auto Mode. An apply can still reuse this
+   MR's apply lock on retry; it cannot reuse a merge reservation.
 5. With every lock held, TFBuddy runs the divergence check of step 2 again:
    an MR that held a lock may have merged since the first check, and no other
    MR can apply these workspaces now. A change it finds, or a check that
    cannot run, releases the locks the merge took, and the MR falls back to
    Manual Mode.
-6. Each workspace whose lock the merge took gets a `skipped`
-   `TFR/apply/<workspace>` status, "nothing to apply". An earlier plan of the
-   same commit with changes left a pending one, which a plan without changes
-   does not clear, and it would hold the merge. A workspace whose lock the MR
-   already held keeps its status: an apply of the MR may still run there. A
-   status that cannot be written refuses the merge and releases the locks
-   the merge took: approve it again. Another attempt of the MR, such as a
-   `tfc apply` at the same time, marks a lock as its own before it starts
-   its pipeline, and its apply may then be running. So the merge checks that
-   every lock is still its own before it writes these statuses and again
-   before it requests the merge. When one is not, the merge is refused, and
-   that attempt merges the MR once it has applied.
-7. Right after the last lock check, TFBuddy requests GitLab auto-merge
-   pinned to that commit, so GitLab still enforces approvals, conflicts and
-   required pipelines, and then posts a comment. A redelivery of the same approval merges nothing again. A merge
-   GitLab refuses is reported on the MR and releases the locks the merge
-   took: merge it by hand. A request that fails without an answer from
-   GitLab keeps them, since GitLab may have scheduled the merge.
+6. Every reserved workspace gets a `skipped` `TFR/apply/<workspace>` status,
+   "nothing to apply". This clears any pending status from an earlier plan
+   of the same commit with changes. A failed status write refuses the merge
+   and releases its reservations: approve it again.
+7. TFBuddy requests GitLab auto-merge pinned to that commit, so GitLab still
+   enforces approvals, conflicts and required pipelines. Redelivery of the
+   same approval does not request another merge. An explicit GitLab refusal
+   releases the reservations. An accepted request or an uncertain response
+   (such as a timeout) keeps them **until the MR merges or closes**: GitLab
+   may already have scheduled the merge. Check GitLab before merging by hand.
+   If the merge will not run, close the MR to release the reservations before
+   reopening it. `tfc unlock` cannot remove a merge reservation.
 
-No pipeline runs. A `tfc apply` comment on such an MR is a person asking for
-an apply, so it applies as usual, unless the class is merge-only: then the
-person takes the MR over, as below.
+A `tfc apply` comment that arrives before the reservation can apply as usual,
+unless the class is merge-only: then the person takes the MR over, as below.
+While a workspace is reserved, TFBuddy refuses a competing apply without
+starting its pipeline or replacing the merge's skipped status.
 
 #### `tfc apply` on an Auto Mode MR
 
@@ -936,6 +926,11 @@ nothing runs.
 
 #### Known limits
 
+* Replanning the same commit without changes after a plan with changes can
+  leave a pending `TFR/apply` linked to the earlier plan. TFBuddy clears it
+  only after approval, under the exclusive merge reservation. An automatic
+  approver that requires a matching plan link may decline this MR. Review
+  the latest plans and approve by hand, or push a new commit to replan.
 * A transient error on a class plan or an Auto Mode apply, or a lock another
   MR or automation holds when an Auto Mode apply starts, puts the MR in
   Manual Mode for good. How long an Auto Mode apply should wait for a lock is

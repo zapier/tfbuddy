@@ -31,13 +31,10 @@ const autoModeMergeAction = "merge"
 // until it merges. Another MR that holds one has applied its own changes and
 // not merged them yet; merging this MR in between would change the target
 // branch of a workspace whose state is ahead of it, and that MR's divergence
-// check has already run. A lock someone else holds refuses the merge, and
-// the MR stays in Auto Mode: nothing was applied. A refused merge releases
-// the locks it took, so it never holds a workspace another MR waits for;
-// a lock the MR already held, from an apply, stays held, and so does one
-// another attempt of the MR relied on since the merge took it. So does a merge
-// GitLab refuses for good. A merge request that failed otherwise may still
-// have been scheduled, so it keeps its locks.
+// check has already run. Even an apply or another merge of this same MR
+// excludes this merge. A refused merge releases only its own reservations.
+// Once GitLab may have scheduled the merge, the reservations stay until the
+// MR merges or closes, even if the merge response was lost.
 //
 // The divergence check runs again once the merge holds every lock: an MR
 // that held one may have merged since the first check, and no other MR can
@@ -109,88 +106,56 @@ func (t *TFCTrigger) mergeUnchangedAutoModeMR(ctx context.Context, workspaces []
 		return true, utils.CreatePermanentError(fmt.Errorf("refusing to merge this MR without an apply: %w", err))
 	}
 
-	var taken []*TFCWorkspace
-	// A lock another attempt of this MR, such as a concurrent `tfc apply`,
-	// relied on since this merge took it stays held: that attempt needs it.
-	release := func() {
-		for _, ws := range taken {
-			if _, err := t.releaseOwnRunnerLock(b.Locks(), ws); err != nil {
-				logger.Error().Err(err).Str("workspace", ws.Name).Msg("could not release a runner lock the refused merge took")
+	locks := b.Locks()
+	var attempted []*TFCWorkspace
+	keepReservations := false
+	defer func() {
+		if keepReservations {
+			return
+		}
+		for _, ws := range attempted {
+			if err := t.releaseMergeReservation(locks, ws); err != nil {
+				logger.Error().Err(err).Str("workspace", ws.Name).Msg("could not release a refused merge's reservation")
 			}
 		}
-	}
-	for _, ws := range workspaces {
-		took, err := t.acquireRunnerLock(ctx, b.Locks(), ws)
-		if err != nil {
-			// The refusal is permanent. Nothing was applied, so the MR stays
-			// in Auto Mode: a new approval or `tfc apply` tries again.
-			release()
+	}()
+	for i, ws := range workspaces {
+		// Include the current workspace in rollback in case Create wrote the
+		// lock but lost its reply. Rollback checks the attempt and revision.
+		attempted = workspaces[:i+1]
+		if err := t.acquireRunnerLock(ctx, locks, ws, forMerge); err != nil {
 			span.RecordError(err)
 			return true, fmt.Errorf("refusing to merge this MR without an apply: %w", err)
 		}
-		if took {
-			taken = append(taken, ws)
-		}
 	}
 	if blocked, err := recheck(ctx); err != nil || len(blocked) > 0 {
-		release()
 		span.RecordError(err)
 		return true, t.refuseDivergedMerge(ctx, blocked, err)
 	}
-
-	// Every lock now names this merge's attempt. Another attempt of this MR,
-	// such as a concurrent `tfc apply`, that relies on one marks it as its
-	// own before it starts its pipeline, and its apply may then be running:
-	// this merge must neither set that apply's status to skipped nor merge
-	// under it. That attempt merges the MR once it has applied. The locks
-	// are checked before the statuses are written and again before the
-	// merge is requested.
-	ownLocks := func() error {
-		ws, err := t.runnerLocksNotOwn(b.Locks(), workspaces)
-		switch {
-		case err != nil:
-			return fmt.Errorf("could not read the runner locks, so this MR was not merged: %w", err)
-		case ws != "":
-			return fmt.Errorf("refusing to merge this MR without an apply: another attempt of the MR, such as a `tfc apply`, relied on the runner lock of %s since this merge took it, and it merges the MR when it finishes", ws)
-		}
-		return nil
-	}
-	if err := ownLocks(); err != nil {
-		release()
+	if err := t.checkMergeReservations(locks, workspaces); err != nil {
 		span.RecordError(err)
 		return true, utils.CreatePermanentError(err)
 	}
 
-	// An earlier plan of this commit with changes posted a pending
-	// TFR/apply/<workspace> status, and a later plan without changes does
-	// not clear it. Left pending, it would hold the merge GitLab schedules
-	// below. No apply of this MR runs in a workspace whose lock this merge
-	// took, so its apply status becomes skipped. One whose lock the MR
-	// already held keeps its status: an apply of the MR may still run there.
-	// A status that cannot be written refuses the merge and releases the
-	// locks, so that a new approval writes it again.
-	for _, ws := range taken {
+	// Clear any pending apply left by an earlier plan of this commit with
+	// changes. Every workspace is now reserved, so no apply is using it.
+	for _, ws := range workspaces {
 		if err := t.setRunnerStatusForAction(ctx, ws, ApplyAction, vcs.CommitStateSkipped, "nothing to apply: every class plan passed without changes"); err != nil {
-			release()
 			span.RecordError(err)
 			return true, utils.CreatePermanentError(fmt.Errorf("could not set the TFR/apply status of %s to skipped, so this MR was not merged: %w. Approve it again", ws.Name, err))
 		}
 	}
-	// The merge is requested right after this last check, with no other
-	// call in between, and the comment follows it.
-	if err := ownLocks(); err != nil {
-		release()
+	if err := t.checkMergeReservations(locks, workspaces); err != nil {
 		span.RecordError(err)
 		return true, utils.CreatePermanentError(err)
 	}
+	// From this point on only a definitive refusal proves GitLab has not
+	// scheduled a merge. Neither a timeout nor an accepted request does.
+	keepReservations = true
 	if err := t.gl.MergeMRAtSHA(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace(), sha); err != nil {
+		keepReservations = !errors.Is(err, utils.ErrPermanent)
 		span.RecordError(err)
-		if errors.Is(err, utils.ErrPermanent) {
-			// GitLab refused the merge, so nothing will merge. Any other
-			// error may come after GitLab scheduled it, and the locks stay.
-			release()
-		}
-		return true, utils.CreatePermanentError(fmt.Errorf("could not merge this MR, whose class plans planned no changes: %w. Merge it by hand", err))
+		return true, utils.CreatePermanentError(fmt.Errorf("could not merge this MR, whose class plans planned no changes: %w. Check GitLab's auto-merge state before merging by hand", err))
 	}
 	if err := t.gl.CreateMergeRequestComment(ctx, t.GetMergeRequestIID(), t.GetProjectNameWithNamespace(), fmt.Sprintf(
 		":white_check_mark: **Auto Mode**: every class plan of `%s` (class `%s`) passed without changes, so there is nothing to apply. Merging this MR.",
